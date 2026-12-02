@@ -89,7 +89,7 @@ const calls = [];
 const bridge = {
   async apiGet(p, q) {
     if (p === "overview") return {
-      version: "0.3.2", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
+      version: "0.3.3", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
       dota: {state: "部分同步成功", sources: {
         public: {state: "同步成功", date: "2026-11-23", weighted_win_rate_pct: 50.00001},
         weekly: {state: "同步失败，保留旧数据", date: "2026-11-22", reason: "选取率总和异常",
@@ -207,8 +207,8 @@ function allNodes(node,condition) {
 async function main() {
   const {ui} = context;
   await ui.renderOverview(0);
-  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.2");
-  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.2");
+  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.3");
+  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.3");
   const overview = ids.get("page").textContent;
   assert.ok(overview.includes("OpenDota · 公开/段位胜率"));
   assert.ok(overview.includes("加权 50.00%"));
@@ -504,7 +504,14 @@ async function main() {
   assert.ok(timeoutField.textContent.includes("范围 5 ～ 300"));
   const help=findNode(timeoutField,n=>n.className==="help-trigger");
   assert.equal(help.textContent,"?");
-  assert.ok(findNode(timeoutField,n=>n.role==="tooltip"&&n.textContent.includes("超时后不自动重复")));
+  assert.ok(allNodes(p,n=>n.className==="help-trigger").every(n=>!n.title),
+    "help buttons must not display a competing native title tooltip");
+  const helpBubble=findNode(timeoutField,n=>n.role==="tooltip"&&n.textContent.includes("超时后不自动重复"));
+  assert.ok(helpBubble);
+  assert.equal(help["aria-describedby"],helpBubble.id);
+  assert.equal(help["aria-label"],"查看配置说明");
+  help.fire("mouseenter");
+  help.fire("focus");
   help.fire("click");
   assert.equal(help["aria-expanded"],"true");
   help.events.keydown({key:"Escape"});

@@ -1152,7 +1152,8 @@ function helpTip(description) {
     wrapper.className = "field-help dismissed";
     trigger.setAttribute("aria-expanded","false");
   }
-  const trigger = h("button", {type:"button", class:"help-trigger", title:"查看说明",
+  // Avoid a native browser title tooltip competing with the real explanation.
+  const trigger = h("button", {type:"button", class:"help-trigger",
     "aria-label":"查看配置说明", "aria-describedby":id, "aria-expanded":"false",
     onmouseenter: () => { if (wrapper.className !== "field-help open") wrapper.className = "field-help"; place(); },
     onfocus: () => { if (wrapper.className !== "field-help open") wrapper.className = "field-help"; place(); },

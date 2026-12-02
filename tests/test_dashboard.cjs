@@ -256,6 +256,11 @@ async function main() {
     await openTab("config");
     const search = page.getByPlaceholder("搜索名称、字段、描述…");
     await search.waitFor();
+    const help = page.locator(".field .help-trigger").first();
+    assert.equal(await page.locator(".help-trigger[title]").count(),0);
+    await help.hover();
+    await help.locator("..").locator("[role=tooltip]").waitFor({state:"visible"});
+    await search.hover();
     const category = page.locator(".category-picker select");
     assert.equal(await category.locator("option").count(),7);
     await search.fill("记忆");
