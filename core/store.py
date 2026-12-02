@@ -9,6 +9,7 @@ import sqlite3
 import shutil
 import tempfile
 import threading
+from datetime import date, timedelta
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 from . import identity
 from .util import MAX_REPLY_CHARS, clean, day_key, dump, entity_key, lexical, normalized, now, user_ref, parse_time
 from .personality import legacy_title, legacy_reference, replace_legacy, familiarity
+from .avatars import avatar_key, verified_avatar
 
 KINDS = ("core", "profile", "experience", "ordinary", "temporary", "habit")
 STATES = ("active", "archived", "expired")
@@ -433,6 +435,10 @@ class Store:
                 db.close()
 
     async def call(self, method: str, *args, **kwargs):
+        from .clock import clock_scope
+        if clock := getattr(self, "clock", None):
+            with clock_scope(clock):
+                return await asyncio.to_thread(getattr(self, method), *args, **kwargs)
         return await asyncio.to_thread(getattr(self, method), *args, **kwargs)
 
     @staticmethod
@@ -714,6 +720,17 @@ class Store:
             result = identity.assemble(rows,members,relations)
             for item in result:
                 item["bound_accounts"] = identity.bound_accounts(db,item["identity_id"])
+                item["avatar_url"]=""
+                for member in item["memberships"]:
+                    if member.get("blocked"):
+                        continue
+                    avatar=db.execute("SELECT value FROM kv WHERE key=?",(avatar_key(member["platform"],member["platform_id"],member["uid"]),)).fetchone()
+                    if avatar:
+                        try:url=verified_avatar(member["platform"],json.loads(avatar[0]))
+                        except (ValueError,TypeError):url=""
+                        if url:
+                            item["avatar_url"]=url
+                            break
                 item["profiles"] = []
                 for raw_profile in db.execute(
                     "SELECT * FROM identity_profiles WHERE identity_id=? ORDER BY persona", (item["identity_id"],)):
@@ -1277,6 +1294,10 @@ class Store:
                     (scope, uid, ref, name, seen),
                 )
                 shared=identity.ensure_member(db,scope,ref)
+                if (not old or seen >= old["last_seen"]) and (avatar:=verified_avatar(meta["platform"],msg.get("avatar_url"))):
+                    db.execute("""INSERT INTO kv(key,value) VALUES(?,?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE kv.value!=excluded.value""",
+                        (avatar_key(meta["platform"],meta["platform_id"],uid),dump(avatar)))
                 self._record_alias(db, scope, ref, incoming, "observed", seen)
                 for kind, key in (("mentioned", "mentioned_uids"), ("quoted", "quoted_uids")):
                     # Ground mentions and quotes in real adapter IDs, only for known people in this scope.
@@ -1393,6 +1414,24 @@ class Store:
                 (count, min_count, now() - max_age, int(urgent)),
             )
             return [dict(r) for r in rows]
+
+    def learning_queue(self):
+        """Same row/age criteria as pending(), without reading message text."""
+        with self.connection() as db:
+            result = []
+            for module, condition in (("memory","m.memory_done=0"),
+                                      ("style","m.style_done=0 AND m.bot=0 AND s.kind='group'")):
+                rows = db.execute(f"""SELECT s.*, COUNT(m.seq) n, MIN(m.ts) oldest,
+                    MAX(m.explicit) urgent, SUM(CASE WHEN m.bot=0 THEN 1 ELSE 0 END) user_count
+                    FROM sessions s JOIN messages m ON m.scope=s.scope WHERE {condition}
+                    GROUP BY s.scope ORDER BY oldest""")
+                for row in rows:
+                    r = dict(row)
+                    last = db.execute("SELECT value FROM kv WHERE key=?",
+                                      ("learning_last:" + module + ":" + r["scope"],)).fetchone()
+                    r.update(module=module, last_success=json.loads(last[0]) if last else None)
+                    result.append(r)
+            return result
 
     def batch(self, scope: str, module: str, count: int, max_chars: int) -> list[dict]:
         col = {"memory": "memory_done", "style": "style_done"}[module]
@@ -2172,12 +2211,14 @@ class Store:
             }
 
     def usage_rows(self, days=15) -> list[dict]:
+        today=day_key()
+        since=(date.fromisoformat(today)-timedelta(days=days-1)).isoformat()
         with self.connection() as db:
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT * FROM usage WHERE day>=? ORDER BY day DESC,module,provider",
-                    (day_key(now() - (days - 1) * 86400),),
+                    "SELECT * FROM usage WHERE day>=? AND day<=? ORDER BY day DESC,module,provider",
+                    (since,today),
                 )
             ]
 

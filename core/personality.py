@@ -5,7 +5,7 @@ import math
 import re
 from datetime import datetime
 
-from .util import CN_TZ, clean, entity_key, lexical, normalized, now
+from .util import app_timezone, clean, entity_key, lexical, normalized, now
 
 SCENES = ("casual", "banter", "support", "question", "technical", "game", "correction", "coordination")
 LEGACY_TITLES = ("老大", "主人", "主人大人", "owner", "管理员")
@@ -198,7 +198,7 @@ def cooling_phrases(settings, rows, at=None):
 
 
 def baseline(at):
-    h = datetime.fromtimestamp(at, CN_TZ).hour
+    h = datetime.fromtimestamp(at, app_timezone()).hour
     return 0.38 if h < 6 else 0.56 if h < 12 else 0.64 if h < 18 else 0.76
 
 

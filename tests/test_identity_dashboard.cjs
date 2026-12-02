@@ -35,6 +35,10 @@ class NodeFixture {
     if(selector==="button[data-module]")return this.children.filter(n=>n.tag==="button"&&n["data-module"]);
     throw Error("unsupported fixture selector "+selector);
   }
+  querySelector(selector) {
+    const m=selector.match(/^\[data-field="([^"]+)"\]$/);
+    return findNode(this,n=>m?n["data-field"]===m[1]:n.tag===selector);
+  }
   setCustomValidity(v) { this.validationMessage = v; }
   fire(k, v) {
     if (k === "change" && this.type === "checkbox") this.checked = v;
@@ -209,7 +213,7 @@ const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js")
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 assert.ok(beforeBoot > 0);
 vm.runInContext(source.slice(0, beforeBoot) + `
-showDialog = (title, fields, submit) => { $("dialog").open = true; globalThis.dialog = {title, fields:fields.filter(node=>node!==null&&node!==undefined), submit}; };
+showDialog = (title, fields, submit, button, options={}) => { $("dialog").open = true; globalThis.dialog = {title, fields:[...(options.pinned||[]),...fields.filter(node=>node!==null&&node!==undefined)], submit, options}; };
 globalThis.ui = {state, renderOverview, renderExternal, renderUsers, renderMemory, editUser, editGlobalUser, editMemory, scopeName, directoryOptions,
   drawConfig, currentConfig, saveConfig, renderResearch, renderRelay, editLegacyTitles, pageChange, openModule, modules};
 `, context);
@@ -391,7 +395,7 @@ async function main() {
   ui.drawConfig();
   let p=ids.get("page");
   const picker=findNode(p,n=>n.tag==="select"&&n.textContent.includes("全部模块"));
-  const search=findNode(p,n=>n.tag==="input"&&n.placeholder==="搜索名称、字段、描述…");
+  const search=findNode(p,n=>n.tag==="input"&&n.placeholder==="搜索模块、分区、功能…");
   assert.ok(picker&&search);
   search.fire("input","记忆");
   assert.ok(p.textContent.includes("memory.enabled")&&p.textContent.includes("models.memory_provider"));
@@ -411,16 +415,20 @@ async function main() {
   picker.fire("change","persona");
   search.fire("input","反例");
   assert.ok(p.textContent.includes("social.negative_examples")&&!p.textContent.includes("dota.skill_aliases"));
-  const neg = findNode(p,n=>n.tag==="textarea");
   const rule=[{scene:"casual",user:"困",avoid:"守着",prefer:"晚安"}];
-  neg.fire("input",JSON.stringify(rule));
+  findNode(p,n=>n.tag==="button"&&n.textContent==="新增条目").fire("click");
+  const neg=findNode(p,n=>n.className==="structured-row");
+  const edit=(root,title,value)=>findNode(root,n=>n.className==="form-line"&&n.children[0].textContent===title).children[1].fire("input",value);
+  edit(neg,"用户","困");edit(neg,"反例","守着");edit(neg,"推荐表达","晚安");
   assert.deepEqual(copy(ui.currentConfig().social.negative_examples),rule);
   search.fire("input","");
   picker.fire("change","knowledge");
   search.fire("input","技能别名");
   assert.ok(p.textContent.includes("dota.skill_aliases")&&!p.textContent.includes("dota.knowledge_auto_sync"));
   const aliases={antimage_mana_break:["烧蓝"]};
-  findNode(p,n=>n.tag==="textarea").fire("input",JSON.stringify(aliases));
+  findNode(p,n=>n.tag==="button"&&n.textContent==="新增条目").fire("click");
+  const aliasRow=findNode(p,n=>n.className==="structured-row");
+  edit(aliasRow,"技能代码","antimage_mana_break");edit(aliasRow,"别名","烧蓝");
   assert.deepEqual(copy(ui.currentConfig().dota.skill_aliases),aliases);
   assert.deepEqual(copy(ui.currentConfig().memory),draft.memory);
   // The new pages separate facts and opinions, use a whitelisted citation link,
@@ -488,7 +496,7 @@ async function main() {
   assert.equal(groups.length,7);
   assert.equal(findNode(p,n=>n.className==="config-subnav").hidden,true);
   assert.equal(findNode(p,n=>n.className==="config-subnav").children.length,0);
-  assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.flatMap(f=>
+  assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.filter(f=>!f.legacy).flatMap(f=>
     f.children?.length ? f.children.filter(c=>!c.backend || c.backend===f.default.backend)
       .map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
   assert.ok(paths.includes("budget.chat_daily_tokens")&&paths.includes("budget.aux_daily_tokens"));
@@ -498,7 +506,7 @@ async function main() {
   categories.fire("change","conversation");
   assert.deepEqual(allNodes(p,n=>n.className==="config-section").map(n=>n.id),
     ["config-section-decision","config-section-reply","config-section-interrupt","config-section-sessions"]);
-  const filter=findNode(p,n=>n.tag==="input"&&n.placeholder==="搜索名称、字段、描述…");
+  const filter=findNode(p,n=>n.tag==="input"&&n.placeholder==="搜索模块、分区、功能…");
   filter.fire("input","reply.split_chars");
   assert.equal(allNodes(p,n=>n.className==="key").length,1);
   findNode(p,n=>n.type==="number").fire("input","420");
@@ -559,7 +567,7 @@ async function main() {
   findNode(provider,n=>n.tag==="select").fire("change","Qwen/wan2.7-image");
   assert.equal(ui.currentConfig().media.image.provider,"Qwen/wan2.7-image");
   // Searching text hidden behind the help icon still finds the field.
-  findNode(p,n=>n.placeholder==="搜索名称、字段、描述…").fire("input","超时后不自动重复");
+  findNode(p,n=>n.placeholder==="搜索模块、分区、功能…").fire("input","超时后不自动重复");
   assert.ok(findNode(p,n=>n["data-field"]==="media.image.timeout_seconds"));
 
   // The two backend slots are independent. A legacy native ASR selection
@@ -619,7 +627,7 @@ async function main() {
   switchBackend("tts","插件原生");
   assert.ok(mediaField("media.tts.native_voice"));
 
-  findNode(p,n=>n.placeholder==="搜索名称、字段、描述…").fire("input","access.private_users");
+  findNode(p,n=>n.placeholder==="搜索模块、分区、功能…").fire("input","access.private_users");
   const usersField=findNode(p,n=>n["data-field"]==="access.private_users");
   assert.ok(findNode(usersField,n=>n.tag==="select").textContent.includes("小蓝 · test-a"));
   findNode(usersField,n=>n.tag==="select").fire("change","test-a");
@@ -736,7 +744,13 @@ async function main() {
   cooldown().fire("input","33");
   await findNode(p,n=>n.tag==="button"&&n.textContent==="处理流程").fire("click");
   assert.ok(p.textContent.includes("结束冷却 33 秒"));
-  await findNode(p,n=>n.className==="flow-node"&&n.textContent.includes("固定关注窗口 / 独立冷却")).fire("click");
+  await findNode(p,n=>n.className?.includes("flow-node")&&n.textContent.includes("关注窗口 / 冷却 / 动态采样")).fire("click");
+  assert.equal(String(findNode(findNode({children:context.dialog.fields},n=>n["data-field"]==="decision.attention_cooldown_seconds"),n=>n.type==="number").value),"33");
+  assert.equal(ui.state.editMode,"flow");
+  ids.get("dialog").open=false;
+  context.dialog.options.onClose?.();
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="列表配置").fire("click");
+  await ui.state.uiWrite;
   assert.equal(String(cooldown().value),"33");
   await findNode(p,n=>n.tag==="button"&&n.textContent==="场景预设与会话覆盖").fire("click");
   field("名称").fire("input","测试自建预设");

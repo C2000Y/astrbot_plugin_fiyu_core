@@ -149,8 +149,11 @@ class ChatHistory:
             pending=[dict(r) for r in db.execute("""SELECT s.scope,s.kind,COUNT(m.seq) pending,MIN(m.ts) oldest
                 FROM sessions s JOIN messages m ON m.scope=s.scope AND m.memory_done=0 AND m.bot=0
                 GROUP BY s.scope""")]
+            records=[dict(r) for r in db.execute("""SELECT s.scope,s.kind,COUNT(m.seq) records,MIN(m.ts) oldest
+                FROM sessions s LEFT JOIN messages m ON m.scope=s.scope GROUP BY s.scope
+                ORDER BY COUNT(m.seq) DESC,s.scope""")]
         return {"enabled":cfg["persona"]["history_enabled"],"days":cfg["persona"]["raw_retention_days"],
-            "assets":r[0],"bytes":size,"cap_mb":cfg["persona"]["history_cache_mb"],"memory_pending":pending}
+            "assets":r[0],"bytes":size,"cap_mb":cfg["persona"]["history_cache_mb"],"memory_pending":pending,"records":records}
 
     def cleanup(self, cfg):
         with self.store.lock:

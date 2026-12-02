@@ -15,7 +15,7 @@ from .dota_details import (PATCH, ATTRIBUTES, NUM_FIELDS, ability_type, filter_m
                            talents_of, with_english_names)
 from .dota_knowledge import (KnowledgeStore, api_rows, latest_patch, patch_key,
                              patch_history, validate_detail, validate_roster)
-from .dota_matches import DotaMatches, PATCHES
+from .dota_matches import DotaMatches, PATCHES, TEAMS
 from .dota_public import PublicSamples, PUBLIC_MATCHES
 from .opendota_quota import OpenDotaQuota
 from .research_sources import HTTPFailure, PRO_LIST
@@ -593,6 +593,12 @@ def fit_stats_payload(data, maximum):
         rows = out.get(key)
         if isinstance(rows, list):
             while len(rows) > 1 and len(dump(out)) > maximum:
+                if key=="rows" and all(isinstance(r,dict) and "phase" in r for r in rows):
+                    counts={phase:sum(r["phase"]==phase for r in rows) for phase in {r["phase"] for r in rows}}
+                    phase=max(counts,key=counts.get)
+                    if counts[phase]>1:
+                        rows.pop(max(i for i,r in enumerate(rows) if r["phase"]==phase))
+                        continue
                 rows.pop()
             if key == "rows" and "purchase_count" in out and "offset" in out:
                 next_offset = out["offset"] + len(rows)
@@ -643,7 +649,7 @@ class DotaService:
         self.sync_state = self._load_sync_state()
         self.knowledge = KnowledgeStore(self, root / "knowledge", log)
         self.matches = DotaMatches(root, lambda url, cfg: self._fetch(url, cfg), log)
-        self.quota = OpenDotaQuota(root)
+        self.quota = OpenDotaQuota(root,self.log)
         self.public_samples = PublicSamples(root, lambda url,cfg:self._fetch(url,cfg), log)
 
     def _load_sync_state(self):
@@ -876,8 +882,8 @@ class DotaService:
                     if len(data) > 32 * 1024 * 1024:
                         raise InvalidStatsFormat("接口数据过大")
                 result = json.loads(data)
-                list_endpoint = url.split("?",1)[0] in (PUBLIC_STATS_URL, PRO_LIST, PATCHES, PUBLIC_MATCHES) or bool(re.fullmatch(
-                    r"https://api\.opendota\.com/api/heroes/[1-9]\d{0,3}/matches", url
+                list_endpoint = url.split("?",1)[0] in (PUBLIC_STATS_URL, PRO_LIST, PATCHES, PUBLIC_MATCHES,TEAMS) or bool(re.fullmatch(
+                    r"https://api\.opendota\.com/api/(?:heroes/[1-9]\d{0,3}|teams/[1-9]\d{0,10})/matches", url
                 ))
                 if not isinstance(result, list if list_endpoint else dict):
                     raise InvalidStatsFormat("统计接口 JSON 根节点类型错误")
@@ -1344,7 +1350,20 @@ class DotaService:
             if error:
                 return error
             options["hero_id"] = row["id"]
-        return await self.matches.pro(cfg, **options)
+        # Prefer a locally validated localized roster; the visible BP needs
+        # no extra OpenDota request just to resolve names.
+        current=await self.latest(cfg,source="public") or await self.latest(cfg)
+        index=current.index if current else None
+        if index is None:
+            catalog=self.catalog_cache
+            if not catalog and self.catalog_path.is_file():
+                try:
+                    catalog=await asyncio.to_thread(read_json,self.catalog_path)
+                except (OSError,ValueError):
+                    catalog=None
+            if isinstance(catalog,dict) and catalog.get("heroes"):
+                index=AliasIndex(catalog["heroes"],self.aliases["heroes"])
+        return await self.matches.pro(cfg, index=index, **options)
 
     async def item_builds(self, cfg, hero, **options):
         row, error = await self.match_hero(cfg, hero)
@@ -1352,7 +1371,7 @@ class DotaService:
             return error
         return await self.matches.item_builds(cfg, {
             "id": row["id"], "name": row["display"], "english": row["english"],
-        }, **options)
+        }, item_aliases=self.aliases["items"], **options)
 
     async def public_lane_stats(self, cfg, *, hero="", **options):
         current = await self.latest(cfg, source="public") or await self.latest(cfg)
@@ -1368,7 +1387,9 @@ class DotaService:
             if error:
                 return error
             options["hero_id"] = row["id"]
-        return self.public_samples.query(cfg,index,**options)
+        catalog=await asyncio.to_thread(self.matches.cached_item_catalog) if options.get("items") else {}
+        return self.public_samples.query(cfg,index,item_catalog={r["key"]:r for r in catalog.values()},
+                                         item_aliases=self.aliases["items"],**options)
 
     async def catalog(self, cfg):
         async with self.catalog_lock:

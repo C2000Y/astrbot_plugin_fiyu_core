@@ -231,10 +231,13 @@ class AdapterBoundaryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(BalanceCheckError, "401"):
                 await host.balance("test", "CNY")
             response.status = 200
-            response.json = AsyncMock(return_value={"balance_infos": [{"currency":"USD", "total_balance":"5.4"}]})
+            payload={"balance_infos": [{"currency":"USD", "total_balance":"5.4"}]}
+            async def chunks(_size):
+                yield json.dumps(payload).encode()
+            response.content.iter_chunked=chunks
             with self.assertRaisesRegex(BalanceCheckError, "所选币种"):
                 await host.balance("test", "CNY")
             self.assertEqual((await host.balance("test", "USD"))["amount"], 5.4)
-            response.json.return_value = {"balance_infos":[{"currency":"CNY","total_balance":"sensitive detail"}]}
+            payload = {"balance_infos":[{"currency":"CNY","total_balance":"sensitive detail"}]}
             with self.assertRaisesRegex(BalanceCheckError, "^余额响应格式或数值无效$"):
                 await host.balance("test", "CNY")

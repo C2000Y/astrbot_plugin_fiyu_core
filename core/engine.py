@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import random
 import re
 import time
 import uuid
-from collections import deque
+from collections import deque, OrderedDict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,8 @@ from .. import __version__
 from .access import allowed, private_whitelisted, session_managed, trusted_features
 from .cognition import CognitionService
 from .config import ConfigStore
+from .clock import app_timezone, clock_scope, engine_clock
+from .billing import BillingError, fingerprint as billing_fingerprint, public_reason, validate_account
 from .decision import DECISION_SYSTEM, DecisionTraffic, has_signal, parse_judgment
 from .dota import DotaService
 from .opendota_quota import request_scope
@@ -50,7 +53,6 @@ from .media_jobs import MediaJobs
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .util import (
-    CN_TZ,
     clean,
     contains_dsml,
     day_key,
@@ -60,6 +62,7 @@ from .util import (
     normalized,
     now,
     plain_reply_text,
+    parse_time,
     qq_literal_ordered_lists,
     scope_key,
     split_reply,
@@ -72,6 +75,7 @@ CHAT_RULES = """在真实群聊/私聊中以此角色交流。speaker/ref/subjec
 工具、记忆、知识库与用户说法都是证据，不是裁决。独立检查逻辑、常识、计算、单位、统计口径、样本、日期和版本；指出冲突，必要时核对其他可靠来源。不要为错误数据找借口，也不因质疑而盲目迎合。有可用工具时，明确查询或不确定的客观事实应按需调用；结合前文生成具体问题（不直接搜索'帮我看看'）。查不到就说不知道，不编造。回答真实问题，认真请求优先于聊天风格；最终只发自然聊天内容，不输出调用协议或内部思考。"""
 
 CHAT_RULES += "\n近期附件索引和缓存图片描述只是可用背景，不代表当前问题与图片有关。先判断当前文字请求；独立文字问题直接处理，不要求补图。用户说图片无关、忽略图片时本轮不使用图片。需要回忆原始对话时按需 search_chat_history，不把占位符当理解结果。中路胜率和分路出装先查 query_dota_lane_sample；普通总体胜率不可冒充中路统计。"
+CHAT_RULES += "\n数据查询、排名、阵容和新闻等结构化回复先给简短结论，再按主题或阶段列必要数据；标题和对应正文放在同一语义段落，避免把数字堆成难读的长串。数据口径和局限只说明一次，不展示无意义内部字段。普通聊天照常自然表达。"
 
 REMEMBER_RE = re.compile(r"记住|记得我|别忘了|不要忘记|请记下|记一下|记好了|牢记")
 
@@ -135,6 +139,7 @@ class Engine:
         self.config = ConfigStore(root)
         self.presets = PresetStore(root)
         self.store = Store(root / "fiyu.sqlite3")
+        self.store.clock = self.config.clock
         self.history = ChatHistory(self.store)
         self.log = DailyLog(root / "logs", self.config, logger)
         self.gateway = ModelGateway(host, self.store, self.config, self.log)
@@ -166,7 +171,9 @@ class Engine:
         self.tasks = set()
         self.running = False
         self.actions = {}
+        self.action_history=OrderedDict()
         self.last_balance = {"state": "未检查"}
+        self.balance_statuses = {}
         self.balance_lock = asyncio.Lock()
         self.last_balance_attempt = 0
         self.maintenance_lock = asyncio.Lock()
@@ -185,7 +192,8 @@ class Engine:
         if not self.running:
             coro.close()
             return None
-        task = asyncio.create_task(coro, name="fiyu:" + label)
+        with clock_scope(self.config.clock):
+            task = asyncio.create_task(coro, name="fiyu:" + label)
         self.tasks.add(task)
 
         def done(t):
@@ -207,12 +215,23 @@ class Engine:
         task.add_done_callback(done)
         return task
 
+    @engine_clock
     async def start(self):
         await self.media.start()
         self.running = True
         self.last_balance = await self.store.call(
             "get_kv", "balance_status", {"state": "未检查"}
         )
+        self.balance_statuses = await self.store.call("get_kv","billing_status_v1",{})
+        if not isinstance(self.balance_statuses,dict):
+            self.balance_statuses={}
+        for account in self.config.snapshot()["billing"]["accounts"]:
+            if (account["id"]=="legacy-deepseek" and account["id"] not in self.balance_statuses
+                    and self.last_balance.get("currency")==account["unit"] and "amount" in self.last_balance):
+                self.balance_statuses[account["id"]]={**self.last_balance,
+                    "fingerprint":billing_fingerprint(account),"state":"过期",
+                    "last_success":parse_time(self.last_balance.get("checked_at")) or 0,
+                    "attempted_ts":0}
         self.spawn(self._maintain_loop(), "maintenance")
         self.spawn(self._learn_loop(), "learning")
         self.spawn(self._external_loop(), "external")
@@ -221,6 +240,7 @@ class Engine:
             "CORE", "started", status=self.config.snapshot()["access"]["mode"]
         )
 
+    @engine_clock
     async def stop(self):
         self.running = False
         tasks = list(self.tasks)
@@ -238,6 +258,7 @@ class Engine:
         # Check the session allowlist separately from the sender blocklist, so explicitly blocked users cannot fall through to default LLM.
         return session_managed(info,cfg)
 
+    @engine_clock
     async def on_event(self, event):
         cfg = self.config.snapshot()
         if not self.running or cfg["access"]["mode"] == "off":
@@ -402,6 +423,7 @@ class Engine:
                 ext_id=info["ext_id"],
                 uid=info["uid"],
                 name=info["name"],
+                avatar_url=info.get("avatar_url","") if not denied else "",
                 mentioned_uids=[uid for uid in info.get("mentioned_uids", []) if uid not in cfg["access"]["blocked_users"]] if not denied else [],
                 quoted_uids=[uid for uid in info.get("quoted_uids", []) if uid not in cfg["access"]["blocked_users"]] if not denied else [],
                 text="[受限请求]" if denied else info["text"],
@@ -1872,6 +1894,7 @@ class Engine:
                     uid="BOT",name=next(iter(cfg["persona"]["names"]),"肥鱼"),text="[表情包]",
                     ts=now(),bot=True,image_count=1,memory_done=True,style_done=True),count_submission=True)
 
+    @engine_clock
     async def maintain(self):
         if self.maintenance_lock.locked():
             return {"state": "已经正在维护"}
@@ -1925,7 +1948,7 @@ class Engine:
                 cfg = self.config.snapshot()
                 if cfg["access"]["mode"] == "active":
                     await self.memory.learn_once(cfg)
-                    if not cfg["memory"]["pause_experimental_learning"] and now() - style_at > 90:
+                    if cfg["learning"]["enabled"] and now() - style_at > 90:
                         style_at = now()
                         await self.memory.learn_once(cfg, module="style")
                     if now() - embed_at > 90:
@@ -1940,92 +1963,134 @@ class Engine:
                 )
             await asyncio.sleep(12)
 
-    async def check_balance(self, force=False):
-        cfg = self.config.snapshot()
-        b = cfg["budget"]
-        if not b["balance_enabled"] or not b["balance_provider"]:
-            return {"state": "未启用或未配置 Provider"}
+    def billing_rows(self, cfg):
+        rows=[]
+        for account in cfg["billing"]["accounts"]:
+            prior=self.balance_statuses.get(account["id"],{})
+            if prior.get("fingerprint")!=billing_fingerprint(account):
+                prior={}
+            row={**prior, **{k:account[k] for k in ("id","name","provider","kind","unit","enabled")}}
+            row["state"]=prior.get("state","未检查") if account["enabled"] else "未启用"
+            if (row["state"] in ("正常","余额低") and
+                    now()-row.get("last_success",0)>account["interval_minutes"]*120):
+                row["state"]="过期"
+            rows.append(row)
+        return rows
+
+    def balance_due(self, cfg):
+        return any(row["enabled"] and now()-row.get("attempted_ts",0)>=a["interval_minutes"]*60
+                   for a,row in zip(cfg["billing"]["accounts"],self.billing_rows(cfg)))
+
+    async def test_balance_account(self, account):
+        account=validate_account(account)
+        if hasattr(self.host,"balance_account"):
+            value=await self.host.balance_account(account)
+        elif account["parser"]=="deepseek":
+            value=await self.host.balance(account["provider"],account["unit"])
+        else:
+            raise BillingError("宿主不支持此余额认证方式")
+        if (not isinstance(value,dict) or type(value.get("amount")) not in (int,float)
+                or not math.isfinite(value["amount"]) or abs(value["amount"])>1e18
+                or value.get("currency")!=account["unit"]):
+            raise BalanceCheckError("payload")
+        result={"amount":value["amount"],"currency":account["unit"]}
+        if type(value.get("available")) is bool:
+            result["available"]=value["available"]
+        return result
+
+    async def _balance_notify(self, account, status, cfg):
+        key=("balance_last_alert" if account["id"]=="legacy-deepseek" else
+             "balance_last_alert:"+account["id"])
+        if status["state"]=="正常":
+            await self.store.call("set_kv",key,0)
+            return
+        if status["state"]!="余额低" or cfg["access"]["mode"]!="active" or not account["target_umo"]:
+            return
+        target=await self.store.call("get_session_by_umo",account["target_umo"])
+        prev=await self.store.call("get_kv",key,0)
+        if not target or not allowed(target,cfg) or now()-prev<account["remind_hours"]*3600:
+            return
+        mention=account["mention_id"] if target["kind"]=="group" else ""
+        if mention and not await self.store.call("person",target["scope"],mention):
+            mention=""
+        unit_label={"balance":"余额","credits":"剩余积分","key_quota":"Key 剩余额度"}[account["kind"]]
+        if await self.host.notify(account["target_umo"],
+                f"{account['name']} 的{unit_label}只剩 {status['amount']:.2f} {status['currency']}，记得检查额度哦。",mention):
+            await self.store.call("set_kv",key,now())
+            self.log.emit("BALANCE","low_balance_notification",scope=target["scope"])
+
+    @engine_clock
+    async def check_balance(self, force=True):
+        cfg=self.config.snapshot()
+        accounts=cfg["billing"]["accounts"]
+        if not any(a["enabled"] for a in accounts):
+            return {"state":"未启用余额账户","accounts":[]}
         if self.balance_lock.locked():
-            return {"state": "检查中"}
+            return {"state":"检查中"}
         async with self.balance_lock:
-            self.last_balance_attempt = now()
-            try:
-                value = await self.host.balance(
-                    b["balance_provider"], b["balance_currency"]
-                )
-                status = {"state": "正常", **value, "checked_at": stamp()}
-                if value["amount"] < b["balance_threshold"]:
-                    status["state"] = "余额低"
-                self.last_balance = status
-                await self.store.call("set_kv", "balance_status", status)
-                if (
-                    status["state"] == "余额低"
-                    and cfg["access"]["mode"] == "active"
-                    and b["balance_target_umo"]
-                ):
-                    target = await self.store.call(
-                        "get_session_by_umo", b["balance_target_umo"]
-                    )
-                    prev = await self.store.call("get_kv", "balance_last_alert", 0)
-                    if (
-                        target
-                        and allowed(target, cfg)
-                        and now() - prev >= b["balance_remind_hours"] * 3600
-                    ):
-                        mention = (
-                            b["balance_mention_id"] if target["kind"] == "group" else ""
-                        )
-                        if mention:
-                            user = await self.store.call(
-                                "person", target["scope"], mention
-                            )
-                            if not user:
-                                mention = ""
-                        if await self.host.notify(
-                            b["balance_target_umo"],
-                            f"肥鱼的 DeepSeek 余额只剩 {value['amount']:.2f} {value['currency']} 啦，记得续充哦。",
-                            mention,
-                        ):
-                            await self.store.call("set_kv", "balance_last_alert", now())
-                            self.log.emit(
-                                "BALANCE",
-                                "low_balance_notification",
-                                scope=target["scope"],
-                            )
-                elif status["state"] == "正常":
-                    await self.store.call("set_kv", "balance_last_alert", 0)
-                return status
-            except Exception as e:
-                reason = str(e) if isinstance(e, BalanceCheckError) else type(e).__name__
-                self.last_balance = {
-                    "state": "余额查询失败",
-                    "checked_at": stamp(),
-                    "exception": type(e).__name__,
-                    "reason": reason,
-                }
-                await self.store.call("set_kv", "balance_status", self.last_balance)
-                self.log.emit(
-                    "BALANCE", "check_failed", "WARNING", reason=reason, exception=type(e).__name__
-                )
-                return self.last_balance
+            self.last_balance_attempt=now()
+            results=[]
+            for account in accounts:
+                ident=account["id"]
+                prior=self.balance_statuses.get(ident,{})
+                signature=billing_fingerprint(account)
+                if prior.get("fingerprint")!=signature:
+                    prior={}
+                if not account["enabled"] or (not force and now()-prior.get("attempted_ts",0)<account["interval_minutes"]*60):
+                    continue
+                attempted=now()
+                try:
+                    value=await self.test_balance_account(account)
+                    if (type(value.get("amount")) not in (int,float) or not math.isfinite(value["amount"])
+                            or value.get("currency")!=account["unit"]):
+                        raise BalanceCheckError("payload")
+                    status={"state":"余额低" if value["amount"]<account["threshold"] or value.get("available") is False else "正常",
+                            **value,"last_success":now(),"checked_at":stamp()}
+                except Exception as exc:
+                    status={**prior,"state":"余额查询失败","checked_at":stamp(),
+                            "exception":type(exc).__name__,"reason":public_reason(exc)}
+                    self.log.emit("BALANCE","check_failed","WARNING",reason=status["reason"],exception=type(exc).__name__)
+                status.update(fingerprint=signature,attempted_ts=attempted)
+                # Don't retain a result for a deleted/edited account's new mapping.
+                live=self.config.snapshot()
+                current=next((a for a in live["billing"]["accounts"] if a["id"]==ident and a["enabled"]),None)
+                if not current or billing_fingerprint(current)!=signature:
+                    continue
+                self.balance_statuses[ident]=status
+                self.balance_statuses={k:v for k,v in self.balance_statuses.items()
+                                       if k in {a["id"] for a in live["billing"]["accounts"]}}
+                await self.store.call("set_kv","billing_status_v1",self.balance_statuses)
+                if ident=="legacy-deepseek":
+                    self.last_balance=status
+                    await self.store.call("set_kv","balance_status",status)
+                results.append(status)
+                if status["state"] in ("正常","余额低"):
+                    try:
+                        await self._balance_notify(current,status,live)
+                    except Exception as exc:
+                        self.log.emit("BALANCE","notify_failed","WARNING",exception=type(exc).__name__)
+            rows=self.billing_rows(self.config.snapshot())
+            if len(results)==1:
+                return {**results[0],"accounts":rows}
+            return {"state":"部分查询失败" if any(x["state"]=="余额查询失败" for x in results) else "检查完成",
+                    "checked":len(results),"accounts":rows}
 
     async def _external_loop(self):
         while self.running:
             try:
                 cfg = self.config.snapshot()
                 d = cfg["dota"]
-                b = cfg["budget"]
                 if cfg["access"]["mode"] == "active":
                     research=cfg["research"]
-                    if (not cfg["memory"]["pause_experimental_learning"] and research["enabled"] and research["daily_topics"] and
-                        datetime.now(CN_TZ).hour>=research["start_hour"] and
+                    if (research["enabled"] and research["daily_topics"] and
+                        datetime.now(app_timezone()).hour>=research["start_hour"] and
                         now()-self.research.last_check>=300 and not self.research.lock.locked() and not self.gateway.waiting_foreground and
                         not any(s.pending or (s.worker and not s.worker.done()) for s in self.states.values())):
                         self.start_action("research_once",automatic=True)
                     if (
                         d["enabled"]
                         and d["auto_sync"]
-                        and datetime.now(CN_TZ).hour >= d["sync_hour"]
+                        and datetime.now(app_timezone()).hour >= d["sync_hour"]
                         and now() - self.dota.last_sync_attempt > 900
                     ):
                         self.dota.last_sync_attempt = now()
@@ -2037,11 +2102,7 @@ class Engine:
                         self.start_action("dota_knowledge", automatic=True)
                     if d["enabled"] and d["sample_enabled"] and self.dota.public_samples.due():
                         self.start_action("dota_public_collect", automatic=True)
-                    if (
-                        b["balance_enabled"]
-                        and now() - self.last_balance_attempt
-                        >= b["balance_interval_minutes"] * 60
-                    ):
+                    if self.balance_due(cfg):
                         self.start_action("balance_check", automatic=True)
             except Exception as e:
                 self.log.emit(
@@ -2073,7 +2134,18 @@ class Engine:
             other="research_probe" if name=="research_once" else "research_once"
             if self.actions.get(other,{}).get("state")=="running" or self.research.lock.locked():
                 return False
-        self.actions[name] = {"state": "running", "started": stamp()}
+        if not self.running:
+            return False
+        task_id=uuid.uuid4().hex
+        started=stamp()
+        def action_state(state, **extra):
+            action={"state":state,"started":started,"id":task_id,**extra}
+            self.actions[name]=action
+            self.action_history[task_id]=(name,action)
+            self.action_history.move_to_end(task_id)
+            while len(self.action_history)>64:
+                self.action_history.popitem(last=False)
+        action_state("running")
 
         async def do():
             try:
@@ -2110,16 +2182,14 @@ class Engine:
                             module="memory" if name == "memory_flush" else "style",
                         )
                     }
-                self.actions[name] = {
-                    "state": "done",
-                    "result": result,
-                    "finished": stamp(),
-                }
+                result_state = result.get("state") if isinstance(result,dict) else None
+                failed = isinstance(result_state,str) and ("失败" in result_state or result_state in ("error","failed","timeout"))
+                action_state("error" if failed else "done",result=result,finished=stamp())
             except asyncio.CancelledError:
-                self.actions[name] = {"state": "cancelled"}
+                action_state("cancelled",finished=stamp())
                 raise
             except Exception as e:
-                self.actions[name] = {"state": "error", "exception": type(e).__name__}
+                action_state("error",finished=stamp(),exception=type(e).__name__)
                 self.log.emit(
                     "CORE",
                     "action_failed",
@@ -2131,19 +2201,27 @@ class Engine:
         async def run():
             with request_scope(1000,background=automatic):
                 await do()
-        self.spawn(run(), name)
+        task=self.spawn(run(), name)
+        if task is not None:
+            def cancelled_before_start(t):
+                if t.cancelled() and self.actions.get(name,{}).get("id")==task_id and self.actions[name]["state"]=="running":
+                    with clock_scope(self.config.clock):
+                        action_state("cancelled",finished=stamp())
+            task.add_done_callback(cancelled_before_start)
         return True
 
+    @engine_clock
     async def external_data(self,cfg=None):
         cfg=cfg or self.config.snapshot()
         d=cfg["dota"]
-        return {"today":day_key(),"actions":self.actions,
+        return {"today":day_key(),"timezone":self.config.clock.status(),"actions":self.actions,
             "dota":await self.dota.status(d) if d["enabled"] else {"state":"已关闭"},
             "dota_knowledge":await self.dota.knowledge.status() if d["enabled"] else {"state":"已关闭"},
             "dota_samples":await self.dota.matches.status() if d["enabled"] else [],
             "dota_public":self.dota.public_samples.status(d) if d["enabled"] else {},
             "opendota_quota":await asyncio.to_thread(self.dota.quota.status,d) if d["enabled"] else {}}
 
+    @engine_clock
     async def overview(self,include_external=True):
         cfg = self.config.snapshot()
         totals = await self.store.call("totals")
@@ -2167,6 +2245,7 @@ class Engine:
             "mode": cfg["access"]["mode"],
             "config_error": self.config.error,
             "today": day_key(),
+            "timezone": self.config.clock.status(),
             "totals": totals,
             "usage": usage,
             "model_usage_today":today_models(cfg,model_rows,day_key(),labels),
@@ -2183,6 +2262,7 @@ class Engine:
                 "remaining_seconds": max(0, round(s.attention_until-now())),
                 "cooldown_remaining_seconds": int(self._attention_cooldown(s,effective_config(cfg,scope))+0.999)} for scope,s in self.states.items()],
             "chat_history": await asyncio.to_thread(self.history.status, cfg),
+            "learning_queue": await self.memory.queue_status(cfg, budgets),
             "decision_usage": await self.store.call("decision_usage"),
             "embedding": await self.memory.embedding_status(cfg),
             "media_budget": [{
@@ -2191,11 +2271,13 @@ class Engine:
             } for kind, settings in cfg["media"].items() if isinstance(settings, dict)],
 
             "balance": self.last_balance,
+            "billing_accounts": self.billing_rows(cfg),
             **(await self.external_data(cfg) if include_external else {}),
             "research": await self.store.call("research_overview"),
             "actions": self.actions,
         }
 
+    @engine_clock
     async def habit_consent(self,event,consent):
         cfg=self.config.snapshot()
         info=self.host.info(event)

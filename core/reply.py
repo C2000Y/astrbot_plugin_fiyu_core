@@ -88,6 +88,7 @@ class ReplyService:
         recovery_used = False
         recovering = False
         media_recovery = False
+        item_recovery = False
         force_summary = False
         scope, turn_id = meta["scope"], turn.turn_id
         fallback = fallback_reply(cfg, silent=turn.can_silent, seed=turn_id)
@@ -116,6 +117,8 @@ class ReplyService:
                 ready = [spec for spec in ready if spec["name"] in DEFINITIONS]
                 if not ready:
                     return fallback
+            if item_recovery:
+                ready = [spec for spec in ready if spec["name"]=="query_dota_item_builds"]
             system = turn.system
             rules = domain_rules(plan.selected, can_call=bool(ready))
             if rules:
@@ -128,6 +131,8 @@ class ReplyService:
                 system += ("\n已确认本人明确请求、实际素材可用、当前已授权。"
                            "上一轮遗漏了执行步骤。请依据原请求提交实际媒体工具，"
                            "不要重复追问已提供的内容，不要虚构能力或结果。")
+            if item_recovery and ready:
+                system += "\n用户明确询问英雄实际常见购买装备；上一轮没有执行出装工具。已有足够信息时请一次调用 query_dota_item_builds，不要把展开工具当作查到数据。若信息不足则自然追问。"
             prompt, history = turn.prompt, tool_results
             if not ready:
                 system += "\n\n" + FINAL_REPLY_RULES
@@ -202,6 +207,12 @@ class ReplyService:
                     self.log.emit("REPLY", "media_tool_retry", scope=scope, turn_id=turn_id,
                                   offered_tools=len(ready))
                     continue
+                if (getattr(plan,"item_lookup",False) and not recovery_used
+                        and any(s["name"]=="query_dota_item_builds" for s in ready)
+                        and not any(x["tool"] in ("query_dota_item_builds","query_dota_lane_sample") for x in evidence)):
+                    recovery_used=recovering=item_recovery=True
+                    self.log.emit("REPLY","item_tool_retry",scope=scope,turn_id=turn_id)
+                    continue
                 if SILENT in last:
                     if last == SILENT and turn.can_silent and not used:
                         self.log.emit("REPLY", "casual_silent", scope=meta["scope"])
@@ -211,6 +222,7 @@ class ReplyService:
             # A real tool round after the one bounded omission recovery
             # proceeds normally; never force further calls.
             media_recovery = False
+            item_recovery = False
             if raw_protocol:
                 # A valid structured call remains authoritative. The host also
                 # omits the malformed text from its next assistant tool message.
@@ -241,6 +253,7 @@ class ReplyService:
                     elif name == "open_tools":
                         result = await self.tools.expand(plan, ready, arg, meta, turn.current, turn.batch_rows)
                     else:
+                        self.log.emit("TOOL","executing","DEBUG",scope=scope,tool=name,turn_id=turn_id)
                         result = await self.tools.execute(
                             ready,
                             name,

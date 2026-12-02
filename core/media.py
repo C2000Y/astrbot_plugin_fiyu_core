@@ -8,6 +8,7 @@ import sqlite3
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date,timedelta
 
 from .media_policy import MEDIA_UNITS, configured_allowance, media_target
 from .access import allowed, private_whitelisted
@@ -117,10 +118,11 @@ class MediaLedger:
                        (LEDGER_PREFIX + "%", LEDGER_PREFIX + day_key(now() - 90 * 86400)))
 
     def overview(self, days):
-        since = day_key(now() - (days - 1) * 86400)
+        today=day_key()
+        since=(date.fromisoformat(today)-timedelta(days=days-1)).isoformat()
         with self.store.connection() as db:
-            records = db.execute("SELECT key,value FROM kv WHERE key LIKE ? AND key >= ? ORDER BY key DESC",
-                                 (LEDGER_PREFIX + "%", LEDGER_PREFIX + since)).fetchall()
+            records = db.execute("SELECT key,value FROM kv WHERE key LIKE ? AND key >= ? AND key <= ? ORDER BY key DESC",
+                                 (LEDGER_PREFIX + "%", LEDGER_PREFIX + since,LEDGER_PREFIX+today)).fetchall()
         # Dashboard aggregates per provider. Scope IDs are only needed to enforce quotas.
         aggregated = {}
         for key, payload in records:

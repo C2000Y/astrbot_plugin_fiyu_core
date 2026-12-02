@@ -211,10 +211,13 @@ class ToolRouter:
                 )
             )
         if cfg["dota"]["enabled"]:
-            specs.append(tool("query_dota_lane_sample", "查询本地经模式核验的高分普通排位对局：按分路统计英雄胜率/选取占比，或指定英雄的物品关联胜率。中单问答先查lane=2。matches是同补丁已验证比赛数，eligible_matches是实际用于此统计的比赛数；missing_*_players是玩家条数，绝不是比赛场数。样本不足必须说明；分路不等于1至5号位，装备结果不是完整路线。此工具只读缓存。",
+            specs.append(tool("query_dota_lane_sample", "查询本地经模式核验的高分普通排位：分路胜率/选取占比，或指定英雄分阶段物品购买率及关联胜率。中单先查lane=2。仅有效样本；missing_*_players为玩家条数而非场数。分路不等于位置1至5，装备不是完整路线或因果。此工具只读缓存。",
                 {"hero":prop("可选英雄名称或别名",maxLength=80),
                  "lane":prop("0全部分路、1优势路、2中路、3劣势路、4野区；英雄默认中路，装备默认全部","integer",minimum=0,maximum=4),
                  "items":prop("查该英雄的物品关联胜率；需要提供hero","boolean"),
+                 "phase":prop("装备阶段，all=前中后期，start=出门，overall=全局曾购买",enum=["all","start","early","mid","late","overall"]),
+                 "sort_by":prop("装备默认购买率，明确问胜率用win_rate",enum=["purchase_rate","win_rate"]),
+                 "raw":prop("明确要求原始数据时保留小件","boolean"),
                  "min_games":prop("最少有效对局数，默认5","integer",minimum=1,maximum=10000),
                  "patch_id":prop("具体OpenDota补丁编号，省略为样本内最新补丁","integer",minimum=0,maximum=10000),
                  "limit":LIMIT}))
@@ -273,8 +276,9 @@ class ToolRouter:
                     ),
                     tool(
                         "query_dota_pro_matches",
-                        "查询 OpenDota 近期职业比赛样本；可按队名、联赛、英雄、最近天数过滤，或查询具体比赛 ID。include_draft 最多查最新三份明细；补丁只按实际明细核实。",
+                        "查询 OpenDota 职业比赛、阵容与BP；指定战队优先战队比赛接口。可按队名/已核实team_id、联赛、英雄、最近天数过滤或查比赛ID。include_draft 最多查最新三份明细，补丁按实际明细核实。",
                         {"hero": HERO, "team": prop("公开战队完整名称", maxLength=100),
+                         "team_id":prop("已核实的公开战队 ID","integer",minimum=1,maximum=10**10),
                          "league": prop("公开联赛名称", maxLength=100),
                          "days": prop("最近天数", "integer", minimum=1, maximum=90),
                          "patch": PATCH, "match_id": prop("OpenDota 比赛 ID", "integer", minimum=1, maximum=10**15),
@@ -283,8 +287,9 @@ class ToolRouter:
                     ),
                     tool(
                         "query_dota_item_builds",
-                        "查询指定英雄的 OpenDota 聚合分阶段购买次数，或给定比赛 ID 查实际购买顺序及游戏秒数。位置、段位、补丁、日期交叉分层数据不可用。",
-                        {"hero": HERO, "phase": prop("四个购买阶段", enum=["all","start","early","mid","late"]),
+                        "查询指定英雄的 OpenDota 聚合购买次数；默认一次all返回前中后期各5件代表装备。非购买率或完整路线。明确出门装用start；比赛ID查实际事件。位置、段位、补丁、日期交叉分层不可用。",
+                        {"hero": HERO, "phase": prop("all=前中后期，start=出门装", enum=["all","start","early","mid","late"]),
+                         "raw":prop("明确要求原始完整购买频次时保留全部物品","boolean"),
                          "match_id": prop("指定比赛 ID，只查这一场", "integer", minimum=1, maximum=10**15),
                          "position": prop("如被要求核对的数据维度", "integer", minimum=1, maximum=5),
                          "bracket": prop("如被要求核对的数据维度", "integer", minimum=1, maximum=8),
@@ -518,7 +523,7 @@ class ToolRouter:
             return dump({"error": "该用户已被屏蔽"})
         latest = self.specs(meta, live, any(r["explicit"] and r["ref"] == current for r in batch))
         result = plan.expand(args["groups"], latest)
-        self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=result["expanded"])
+        self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=",".join(result["expanded"]))
         return dump(result)
 
     async def execute(self, specs, name, args, meta, cfg, event, current, batch):

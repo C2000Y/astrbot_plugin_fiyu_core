@@ -9,6 +9,13 @@ const state = {
   invalidJson: {},
   mappingDrafts: {},
   editMode: "form",
+  usersView: "list",
+  uiLoaded: new Set(),
+  uiInstance: "",
+  uiWrite: Promise.resolve(),
+  configDetailsLoaded: false,
+  backgroundExpanded: false,
+  timezone: {offset_minutes:480,label:"GMT+08:00"},
   configSearch: "",
   configCategory: "",
   activeSubblock: "",
@@ -130,8 +137,8 @@ const i18n = {
 };
 const names = {
   overview: ["运行总览", "回复、记忆与工具统一运行状态"],
-  config: ["配置中心", "可视化设置和同一份 JSON 配置"],
-  users: ["用户管理", "一个真实 ID 对应一个人物档案，会话规则与人格关系分别维护"],
+  config: ["配置中心", ""],
+  users: ["用户管理", "一个人物档案可以对应多个账号"],
   groups: ["群聊管理", "同一群聊共用名称，按人格查看会话、成员、统计与权限"],
   memory: ["记忆管理", "分层记忆、语义要旨、原始证据和历史版本"],
   learning: ["语言学习", "表达方式与黑话审核，独立于核心人格"],
@@ -162,7 +169,7 @@ const configFamilies = [
   { key: "memory", label: "记忆与学习", sections: ["memory", "habits", "learning", "research"] },
   { key: "knowledge", label: "知识与工具", sections: ["tools", "dota"] },
   { key: "stickers", label: "表情包", sections: ["stickers"] },
-  { key: "system", label: "模型、预算与日志", sections: ["models", "budget", "logs", "media"] },
+  { key: "system", label: "模型、预算与日志", sections: ["models", "budget", "billing", "logs", "media"] },
 ];
 
 // UI-02: Fine-grained sub-block grouping per section, each with title and concise description.
@@ -232,7 +239,7 @@ const configSubblocks = {
   memory: [
     { id: "memory_extract", title: "记忆提取与捕获", desc: "控制批量语义提取节奏、置信度下限及私聊长期记忆开关",
       fields: ["enabled", "batch_messages", "batch_chars", "flush_minutes", "explicit_immediate",
-               "minimum_confidence", "capture_private", "pause_experimental_learning"] },
+               "minimum_confidence", "capture_private"] },
     { id: "memory_lifecycle", title: "清晰度与归档周期", desc: "管理核心事实、重要经历、普通琐事与临时约定的留存周期",
       fields: ["core_blur_after_days", "important_threshold", "experience_clear_days", "experience_fuzzy_days",
                "experience_archive_days", "ordinary_days", "ordinary_archive_days", "default_task_days"] },
@@ -286,9 +293,11 @@ const configSubblocks = {
   budget: [
     { id: "budget_pools", title: "双池预算与模块限次", desc: "独立控制主聊天与辅助任务每日 Token 预算及模块调用次数",
       fields: ["chat_daily_tokens", "aux_daily_tokens", "soft_ratio", "module_call_limits"] },
-    { id: "budget_balance", title: "估算单价与余额监测", desc: "配置每百万 Token 估算价及 DeepSeek 官方余额提醒",
-      fields: ["pricing", "balance_enabled", "balance_provider", "balance_threshold", "balance_currency",
-               "balance_interval_minutes", "balance_target_umo", "balance_mention_id", "balance_remind_hours"] },
+    { id: "budget_pricing", title: "可选费用估算", desc: "手动价格仅用于按需估算",
+      fields: ["pricing"] },
+  ],
+  billing: [
+    {id:"billing_accounts",title:"余额查询",desc:"配置实际计费账户及只读接口",fields:["accounts"]},
   ],
   media: [
     { id: "media_global", title: "媒体全局凭证、依赖与时限", desc: "配置百炼备用凭证、FFmpeg 目录、并行任务与参考图保留时长",
@@ -299,7 +308,7 @@ const configSubblocks = {
   ],
   logs: [
     { id: "logs_main", title: "独立日志与轮转", desc: "控制独立运行日志等级、保留天数与单日分片体积上限",
-      fields: ["level", "retention_days", "max_file_mb"] },
+      fields: ["timezone_offset", "level", "retention_days", "max_file_mb"] },
   ],
   stickers: [
     {id:"sticker_collect",title:"自动收藏与评分",desc:"实际群聊图片按人格后台评分，默认关闭。",fields:["collect_enabled","allowed_groups","personas","provider","likes","dislikes","minimum_score","max_count","max_mb","max_image_kb","daily_evaluations"]},
@@ -320,20 +329,15 @@ function configGroups(schema) {
 }
 
 async function goToConfig(section,subblock="") {
-  if(state.tab==="config"&&state.editMode==="json"){
-    try{state.draft=currentConfig();}catch(e){notice(e.message,"error");return;}
-  }
+  if (state.tab !== "config") await pageChange("config");
+  if (state.tab !== "config" || !state.config) return;
+  if (state.editMode==="flow") return openModuleConfig(section,subblock);
   state.configCategory = configFamilies.find(group => group.sections.includes(section))?.key ?? "other";
   state.configSearch = "";
-  state.editMode = "form";
   state.activeSubblock = subblock;
-  if (state.tab === "config" && state.config && state.draft) {
-    drawConfig();
-    $(subblock ? "config-subblock-"+subblock : "config-section-"+section)?.scrollIntoView?.({block:"start"});
-    return;
-  }
-  await pageChange("config");
-  if (state.tab === "config") $(subblock ? "config-subblock-"+subblock : "config-section-"+section)?.scrollIntoView?.({block: "start"});
+  await ensureConfigDetails();
+  drawConfig();
+  $(subblock ? "config-subblock-"+subblock : "config-section-"+section)?.scrollIntoView?.({block:"start"});
 }
 
 function openModule(key) {
@@ -357,13 +361,33 @@ function drawSectionTabs(module, tab) {
 const label = (v) => i18n[v] || v || "—";
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const fmt = (v) => Number(v || 0).toLocaleString("zh-CN");
-const dt = (v) =>
-  v
-    ? new Date(v * 1000).toLocaleString("zh-CN", {
-        timeZone: "Asia/Shanghai",
-        hour12: false,
-      })
-    : "—";
+const dt = (v) => {
+  if (!v) return "—";
+  const ms=typeof v==="number"?v*1000:Date.parse(v);
+  if (!Number.isFinite(ms)) return "—";
+  return new Date(ms+Number(state.timezone.offset_minutes??480)*60000).toLocaleString("zh-CN",{timeZone:"UTC",hour12:false});
+};
+const timezoneLabel=()=>state.timezone?.label||"GMT+08:00";
+function updateTimezone(data){
+  if(data?.timezone&&typeof data.timezone==="object"&&Number.isInteger(data.timezone.offset_minutes))state.timezone=data.timezone;
+}
+function timezoneNotice(){
+  return state.timezone?.target?h("p",{class:"help timezone-notice"},timezoneLabel()+" → "+state.timezone.target+" · "+
+    dt(state.timezone.switch_at)+" 后生效；当前通知及日额度沿用原统计日。"):null;
+}
+function readPreference(key,allowed,data,fallback){
+  if(data?.instance_id)state.uiInstance=data.instance_id;
+  if(state.uiLoaded.has(key))return key==="config_view"?state.editMode:state.usersView;
+  let value;
+  try{value=window.localStorage?.getItem("fiyu.webui."+state.uiInstance+"."+key);}catch{}
+  if(!allowed.includes(value))value=data?.ui_preferences?.[key];
+  state.uiLoaded.add(key);
+  return allowed.includes(value)?value:fallback;
+}
+function writePreference(key,value){
+  try{window.localStorage?.setItem("fiyu.webui."+state.uiInstance+"."+key,value);}catch{}
+  state.uiWrite=state.uiWrite.catch(()=>{}).then(()=>post("ui/preferences",{key,value})).catch(()=>{});
+}
 
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -391,6 +415,39 @@ function btn(text, action, cls = "secondary") {
     { type: "button", class: "button " + cls, onclick: action },
     text,
   );
+}
+const ICONS={
+  refresh:["M20 11a8 8 0 1 0-2 6","M20 4v7h-7"],
+  save:["M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z","M7 3v6h10V3","M7 21v-8h10v8"],
+  code:["M9 5 2 12l7 7","m15 5 7 7-7 7","m14 3-4 18"],
+  list:["M8 5h13M8 12h13M8 19h13","M3 5h.01M3 12h.01M3 19h.01"],
+  grid:["M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"],
+  flow:["M9 2h6v5H9zM3 17h7v5H3zM14 17h7v5h-7zM12 7v5M6.5 17v-5h11V17"],
+  close:["m6 6 12 12M18 6 6 18"],search:["M21 21l-5-5","M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z"],
+  copy:["M8 8h13v13H8zM16 8V3H3v13h5"],upload:["M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5"],
+  download:["M12 3v13m-5-5 5 5 5-5M4 16v5h16v-5"],
+  plus:["M12 5v14M5 12h14"],chevron:["m6 9 6 6 6-6"],
+  message:["M3 4h18v13H9l-6 5zM7 8h10M7 12h7"],shield:["M12 2 3 5v7c0 5 6 9 9 10 3-1 9-5 9-10V5zM8 12l3 3 5-6"],
+  archive:["M3 4h18v4H3zM5 8v13h14V8M9 13h6"],
+  branch:["M12 3v6M12 9H5v8M12 9h7v8M2 17h6v4H2zM16 17h6v4h-6z"],
+  clock:["M12 3a9 9 0 1 0 .01 0M12 7v6l4 2"],merge:["M4 4v4q0 5 8 5v7M20 4v4q0 5-8 5M9 17l3 3 3-3"],
+  brain:["M9 4c-4-2-7 3-4 6-3 2-2 7 2 7 1 4 5 4 5 0V6c0-2-2-3-3-2Zm6 0c4-2 7 3 4 6 3 2 2 7-2 7-1 4-5 4-5 0"],
+  tools:["M14 3a5 5 0 0 0-5 6L3 15l6 6 6-6a5 5 0 0 0 6-5l-4 3-4-4z"],
+  image:["M3 4h18v16H3zM3 16l5-5 4 4 3-3 6 5M15 8h.01"],send:["M3 3l18 9-18 9 4-9zM7 12h14"],
+  check:["m5 12 4 4 10-10"],stop:["M6 6h12v12H6z"],smile:["M12 3a9 9 0 1 0 .01 0M8 10h.01M16 10h.01M8 14q4 5 8 0"],
+  user:["M12 2a4 4 0 1 0 .01 0M4 22v-3a8 8 0 0 1 16 0v3"],coin:["M12 3a9 9 0 1 0 .01 0M9 8h6l-6 8h6"],
+};
+function icon(name){
+  if(!document.createElementNS)return h("span",{class:"ui-icon","aria-hidden":"true"},"");
+  const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");
+  for(const [k,v] of Object.entries({viewBox:"0 0 24 24",class:"ui-icon",fill:"none",stroke:"currentColor",
+    "stroke-width":"1.8","stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true"}))svg.setAttribute(k,v);
+  for(const d of ICONS[name]||ICONS.check){const p=document.createElementNS(ns,"path");p.setAttribute("d",d);svg.append(p);}
+  return svg;
+}
+function iconBtn(name,title,action,cls="secondary",showText=false){
+  return h("button",{type:"button",class:"button "+cls+(showText?" icon-label":" icon-only"),title,
+    "aria-label":title,onclick:action},icon(name),h("span",{class:showText?"":"sr-only"},title));
 }
 function badge(v, cls = "") {
   return h("span", { class: "badge " + cls }, label(v));
@@ -433,12 +490,13 @@ function notice(text, kind = "") {
 }
 async function get(path, params = {}) {
   if (!bridge) throw new Error("请在 AstrBot 插件可视化视图中打开此页面。");
-  return await bridge.apiGet(path, params);
+  const result=await bridge.apiGet(path, params);updateTimezone(result);return result;
 }
 async function post(path, body) {
   if (!bridge) throw new Error("AstrBot 未连接");
   const r = await bridge.apiPost(path, body);
   if (r?.ok === false) throw new Error(r.error || "操作未完成");
+  updateTimezone(r);
   return r;
 }
 async function safe(fn) {
@@ -609,6 +667,7 @@ function pageChange(tab, force = false) {
   if (changed) window.scrollTo?.(0, 0);
   $("pageTitle").textContent = names[tab][0];
   $("pageDesc").textContent = names[tab][1];
+  $("pageDesc").hidden = !names[tab][1];
   notice("");
   const token = ++state.epoch;
   const preserveExisting = !changed && page.children.length && !page.children[0]?.className?.includes("loading");
@@ -662,21 +721,82 @@ function refresh() {
 }
 
 async function runAction(name, scope, triggerBtn = null) {
-  if (state.asyncBusy[name]) return;
-  state.asyncBusy[name] = true;
-  if (triggerBtn) triggerBtn.disabled = true;
+  if (state.asyncBusy[name]?.token===state.epoch) return;
   const token = state.epoch;
+  const ticket={token,id:"",manual:true};
+  state.asyncBusy[name] = ticket;
+  const buttonText=triggerBtn?.textContent;
+  if (triggerBtn) {triggerBtn.disabled=true;triggerBtn.textContent=buttonText+"（进行中…）";}
   try {
-    await post("action", { name, scope: scope || undefined });
-    notice("任务已开始，正在执行中…", "success");
-    if (state.tab === "overview" && still(token)) await renderOverview(token);
-    if (state.tab === "external" && still(token)) await renderExternal(token);
+    const response=await post("action", { name, scope: scope || undefined });
+    const action=response.action||{state:"unknown"};
+    if(!still(token)) return;
+    ticket.id=action.id||"";
+    notice(response.accepted===false?"已有任务正在执行…":"任务正在执行…");
+    await watchAction(name,action,ticket,triggerBtn);
   } catch (e) {
-    notice(e?.message || String(e), "error");
+    if(still(token))notice(e?.message || String(e), "error");
   } finally {
-    delete state.asyncBusy[name];
-    if (triggerBtn && still(token)) triggerBtn.disabled = false;
+    if(state.asyncBusy[name]===ticket)delete state.asyncBusy[name];
+    if (triggerBtn && still(token)) {triggerBtn.disabled=false;triggerBtn.textContent=buttonText;}
   }
+}
+async function refreshActionView(token){
+  if(!still(token))return;
+  const render={overview:renderOverview,external:renderExternal,memory:renderMemory,
+    learning:renderLearning,research:renderResearch,logs:renderLogs}[state.tab];
+  if(render)await render(token);
+}
+async function watchAction(name,initial,ticket,triggerBtn=null){
+  const token=ticket.token,start=Date.now();
+  let action=initial;
+  try{
+    while(still(token)&&(action.state==="running"||!action.state)&&Date.now()-start<300000){
+      await new Promise(resolve=>setTimeout(resolve,2000));
+      if(!still(token))return;
+      action=await get("action/status",{name,id:ticket.id});
+      if(!action||action.state==="unknown")break;
+    }
+    if(!still(token))return;
+    if(state.asyncBusy[name]===ticket)delete state.asyncBusy[name];
+    if(triggerBtn)triggerBtn.disabled=false;
+    // Refresh once on actual terminal state, after clearing the frontend
+    // busy flag, so newly rendered buttons reflect backend state.
+    if(["done","error","cancelled"].includes(action?.state)){
+      await refreshActionView(token);
+      if(ticket.manual&&still(token)){
+        const message=action.state==="done"?"任务已结束":action.state==="cancelled"?"任务已取消":"任务失败";
+        const reason=action.result?.reason||action.result?.state||action.exception||"";
+        notice(message+(typeof reason==="string"&&reason?" · "+reason:""),action.state==="done"?"success":"error");
+      }
+    }else if(ticket.manual&&still(token)){
+      notice("任务状态暂未确认，请稍后手动刷新。","warning");
+    }
+  }catch(e){
+    if(ticket.manual&&still(token))notice("无法确认任务状态："+(e?.message||"请刷新"),"error");
+  }finally{
+    if(state.asyncBusy[name]===ticket)delete state.asyncBusy[name];
+    if(triggerBtn&&still(token))triggerBtn.disabled=false;
+  }
+}
+function followRunningActions(actions, token, predicate=()=>true){
+  for(const [name,action] of Object.entries(actions||{})){
+    if(action.state!=="running"||!action.id||!predicate(name))continue;
+    const prior=state.asyncBusy[name];
+    if(prior?.token===token)continue;
+    const ticket={token,id:action.id,manual:false};
+    state.asyncBusy[name]=ticket;
+    watchAction(name,action,ticket);
+  }
+}
+function activeAction(name,actions){
+  return actions[name]?.state==="running"||state.asyncBusy[name]?.token===state.epoch;
+}
+function taskButton(title,name,scope,actions={},cls="small"){
+  const busy=activeAction(name,actions);
+  const b=btn(busy?title+"（进行中…）":title,()=>runAction(name,scope,b),cls);
+  b.disabled=busy;
+  return b;
 }
 
 function budgetBars(budgets) {
@@ -750,28 +870,24 @@ async function renderOverview(token) {
     { class: "panel" },
     h("h2", {}, "Token 预算 · " + s.today),
     budgetBars(s.budgets),
-    h(
-      "p",
-      { class: "help" },
-      "两池独立计数。辅助池接近软预算时暂缓后台学习；主聊天不会借用辅助额度。用量缺失时按估算计入。",
-    ),
     btn("配置预算", () => goToConfig("budget"), "small"),
     btn("查看完整用量", () => pageChange("usage"), "small"),
   );
   const actions = s.actions || {};
-  const actionRunning = (key) => actions[key]?.state === "running" || !!state.asyncBusy[key];
+  const actionRunning = (key) => activeAction(key,actions);
   const actionBtn = (text, key, scope) => {
     const b = btn(actionRunning(key) ? text + "（进行中…）" : text, () => runAction(key, scope, b));
     b.disabled = actionRunning(key);
     return b;
   };
+  const accounts=s.billing_accounts||[];
   const external=panel("服务状态",
-    h("p",{},"DeepSeek：",statusPill(s.balance?.state||"未检查"),
-      s.balance?.amount!==undefined?" "+s.balance.amount+" "+s.balance.currency:"",
-      s.balance?.reason?" · "+s.balance.reason:""),
-    h("div",{class:"toolbar"},actionBtn("检查余额","balance_check"),btn("查看外部数据",()=>pageChange("external"),"small")),
-    h("p",{class:"help"},"Dota 与后续网站数据统一归入学习中心的外部数据页。")
-  );
+    accounts.length?h("div",{class:"billing-overview"},accounts.map(a=>h("div",{class:"billing-account-status"},
+      h("strong",{},a.name),statusPill(a.state),h("span",{},a.amount===undefined?"—":fmt(a.amount)+" "+a.unit),
+      h("small",{class:"muted",title:a.reason||""},({balance:"余额",key_quota:"Key 剩余额度",credits:"积分"}[a.kind]||"")+" · "+dt(a.last_success)),
+      a.reason?h("small",{class:"warning"},a.reason):null))):h("p",{class:"muted"},"尚未配置余额账户"),
+    h("div",{class:"toolbar"},accounts.some(a=>a.enabled)?actionBtn("检查余额","balance_check"):null,
+      iconBtn("coin","配置余额查询",()=>goToConfig("billing","billing_accounts"),"small",true)));
   const actionRows = Object.entries(actions).filter(([key])=>!key.startsWith("dota_")).map(([key, val]) => [
     label(key),
     statusPill(
@@ -789,6 +905,7 @@ async function renderOverview(token) {
     ...(welcome ? [welcome] : []),
     ...(s.config_error ? [h("div", { class: "warning" }, s.config_error)] : []),
     cards,
+    ...(state.timezone?.target?[timezoneNotice()]:[]),
     h("div", { class: "grid-two" }, budget, external),
     todayUsagePanel(s),
     ...(s.embedding ? [panel("语义向量索引",
@@ -801,18 +918,18 @@ async function renderOverview(token) {
       table(["会话", "活动档位", "有效采样率", "近期发言人数"],
         s.decision_activity.map(x => [scopeName(x.scope), label(x.activity), `${(100 * x.probability).toFixed(1)}%`, fmt(x.speakers)])),
     )] : []),
-    panel("今日读空气消耗",table(["判断来源","调用","输入","缓存输入","输出","回复","失败","估算调用"],
+    panel("今日读空气消耗",table(["判断来源","调用","未缓存输入","缓存输入","输出","总Token","回复","失败"],
       Object.entries(s.decision_usage||{}).map(([mode,v])=>[
         ({attention:"全群续聊关注",sampled:"普通采样",named:"名字触发"})[mode]||mode,
-        fmt(v.calls),fmt(v.input_other),fmt(v.input_cached),fmt(v.output),fmt(v.replies),fmt(v.failed),fmt(v.estimated_calls)])),
+        fmt(v.calls),fmt(v.input_other),fmt(v.input_cached),fmt(v.output),tokenTotal({...v,estimated:v.estimated_calls}),fmt(v.replies),fmt(v.failed)])),
       h("p",{class:"help"},"按供应商用量记录；未返回用量时标记估算。关注窗口内合并新消息后才判断，自动回复不延长窗口。")),
     ...((s.attention_usage||[]).some(x=>x.remaining_seconds||x.cooldown_remaining_seconds)?[panel("续聊与冷却状态",
       table(["会话","关注剩余","冷却剩余"],(s.attention_usage||[]).filter(x=>x.remaining_seconds||x.cooldown_remaining_seconds).map(x=>[scopeName(x.scope),fmt(x.remaining_seconds)+" 秒",fmt(x.cooldown_remaining_seconds)+" 秒"])))]:[]),
     ...(s.chat_history ? [panel("聊天档案与记忆进度",
       h("p",{},`保留 ${fmt(s.chat_history.days)} 天 · 附件 ${fmt(s.chat_history.assets)} 个 · 图片 ${(Number(s.chat_history.bytes||0)/1048576).toFixed(1)} / ${fmt(s.chat_history.cap_mb)} MB`),
       h("p",{class:"help"},"聊天档案可按需回查；容量与每会话条数上限可能提前清理。语音/视频仅保留实际理解结果，未触发则为占位符。"),
-      table(["会话","类型","待提取条数","最早待提取"],(s.chat_history.memory_pending||[]).map(x=>[
-        scopeName(x.scope),x.kind==="private"?"私聊":"群聊",fmt(x.pending),dt(x.oldest)])))] : []),
+      table(["会话","类型","记录条目","最早记录条目"],(s.chat_history.records||[]).map(x=>[
+        scopeName(x.scope),x.kind==="private"?"私聊":"群聊",fmt(x.records),dt(x.oldest)])))] : []),
 
     panel(
       "数据维护",
@@ -821,6 +938,9 @@ async function renderOverview(token) {
         { class: "muted" },
         `已记录 ${fmt(t.sessions)} 个会话、${fmt(t.people)} 位独立用户（${fmt(t.memberships ?? t.people)} 条会话身份）。待记忆整理 ${fmt(t.pending_memory)} 条，待语言学习 ${fmt(t.pending_style)} 条。`,
       ),
+      (s.learning_queue||[]).length?h("details",{class:"queue-details"},h("summary",{},"待整理详情"),
+        table(["会话","功能","待处理（用户）","批次阈值","最早时间","最近完成","等待原因"],s.learning_queue.map(r=>[
+          scopeName(r.scope),label(r.module),fmt(r.n)+" / "+fmt(r.user_count),fmt(r.threshold),dt(r.oldest),dt(r.last_success),r.reason]))):null,
       h(
         "div",
         { class: "toolbar" },
@@ -832,27 +952,37 @@ async function renderOverview(token) {
       table(["任务", "状态", "结果", "完成时间"], actionRows),
     ),
   );
+  followRunningActions(actions,token,key=>!key.startsWith("dota_"));
 }
 
 
 function todayUsagePanel(s) {
   const rows=s.model_usage_today||[];
   return panel("今日模型用量 · "+(s.today||""),
-    h("p",{class:"help"},"账本按实际 Provider 分行；启用但未调用显示0，历史路由仍计入当天。人物认知等共用记忆模块账本，不重复加总；北京时间。模型标签为当前可取得的 Provider 信息，历史模型未另行记录。"),
-    table(["功能","Provider / 模型","状态","调用 / 失败","未缓存输入","缓存输入","输出","估算调用","估算费用 CNY"], rows.map(r=>[
-      label(r.module),r.provider_label||r.provider||"未配置",r.route_state,`${fmt(r.calls)} / ${fmt(r.failures)}`,fmt(r.input_other),fmt(r.input_cached),fmt(r.output),fmt(r.estimated),r.cost_cny_estimate??"未配置"])),
+    h("p",{class:"help"},"功能按照实际使用的 Provider 分别统计；历史路由仍计入当天，但历史模型不额外记录。 ",badge(timezoneLabel())),
+    table(["功能","Provider / 模型","状态","调用 / 失败","未缓存输入","缓存输入","输出","总Token"], rows.map(r=>[
+      label(r.module),r.provider_label||r.provider||"未配置",r.route_state,`${fmt(r.calls)} / ${fmt(r.failures)}`,fmt(r.input_other),fmt(r.input_cached),fmt(r.output),tokenTotal(r)])),
     (s.media_usage_today||[]).length?h("div",{},h("h3",{},"媒体任务独立用量"),
-      table(["能力","Provider / 模型","状态","用量 / 单位","成功 / 失败 / 未知","估算用量","估算费用 CNY"],s.media_usage_today.map(r=>[
-        label(r.kind),r.provider_label||r.provider||"未配置",r.route_state,fmt(r.used)+" "+label(r.unit),
-        `${fmt(r.success)} / ${fmt(r.failed)} / ${fmt(r.unknown)}`,fmt(r.estimated_units),r.cost_cny_estimate??"未配置"]))) : null,
+      table(["能力","Provider / 模型","状态","用量 / 单位","成功 / 失败 / 未知"],s.media_usage_today.map(r=>[
+        label(r.kind),r.provider_label||r.provider||"未配置",r.route_state,mediaTotal(r),
+        `${fmt(r.success)} / ${fmt(r.failed)} / ${fmt(r.unknown)}`]))) : null,
     btn("查看历史每日用量",()=>pageChange("usage"),"small"));
+}
+function tokenTotal(r){
+  const total=Number(r.input_other||0)+Number(r.input_cached||0)+Number(r.output||0);
+  return h("span",{title:r.estimated?fmt(r.estimated)+" 次含估算用量":""},fmt(total),
+    r.estimated?h("small",{class:"muted"}," ≈"):null);
+}
+function mediaTotal(r){
+  return h("span",{title:r.estimated_units?fmt(r.estimated_units)+" "+label(r.unit)+" 为估算":""},
+    fmt(r.used)+" "+label(r.unit),r.estimated_units?h("small",{class:"muted"}," ≈"):null);
 }
 async function renderExternal(token){
   const s=await get("external_data");
   if(!still(token))return;
   const dotaEnabled=s.dota?.state!=="已关闭";
   const actions = s.actions || {};
-  const actionRunning = (key) => actions[key]?.state === "running" || !!state.asyncBusy[key];
+  const actionRunning = (key) => activeAction(key,actions);
   const actionBtn = (text, key, scope) => {
     const b = btn(actionRunning(key) ? text + "（进行中…）" : text, () => runAction(key, scope, b));
     b.disabled = actionRunning(key);
@@ -957,7 +1087,8 @@ async function renderExternal(token){
     panel("预留数据来源",h("div",{class:"grid-two"},
       card("Reddit","未接入","后续讨论内容阅读范围与更新规则"),
       card("哔哩哔哩","未接入","后续讨论 API、视频内容理解及授权")),
-      h("p",{class:"help"},"本页只管理已接入的独立外部数据。不恢复已暂停的自主学习，不自动访问上述网站。")));
+      h("p",{class:"help"},"本页只管理已接入的独立外部数据。")));
+  followRunningActions(actions,token,key=>key.startsWith("dota_"));
 }
 function markDirty() {
   state.dirty = true;
@@ -965,13 +1096,6 @@ function markDirty() {
   if (e) e.textContent = "未保存修改";
 }
 function currentConfig() {
-  if (state.editMode === "json" && $("jsonEditor")) {
-    const text = $("jsonEditor").value;
-    const result = JSON.parse(text);
-    if (!result || Array.isArray(result) || typeof result !== "object")
-      throw new Error("JSON 根必须是对象");
-    return result;
-  }
   const bad = Object.keys(state.invalidJson);
   if (bad.length)
     throw new Error("以下字段格式不完整或无效：" + bad.join("、"));
@@ -991,26 +1115,35 @@ function currentConfig() {
   return clone(state.draft);
 }
 async function loadConfig() {
-  const [c, directory, mediaStatus] = await Promise.all([
-    get("config"),
-    get("directory").catch(() => ({sessions: [], users: []})),
-    get("media/status").catch(() => ({items: [], jobs: []})),
-  ]);
+  const c=await get("config");
   state.config = c;
   state.draft = clone(c.config);
   state.options = c.options || {};
-  state.directory = directory || {sessions: [], users: []};
-  state.mediaStatus = mediaStatus || {items: [], jobs: []};
+  state.editMode=readPreference("config_view",["form","flow"],c,"form");
+  state.configDetailsLoaded=false;
   state.dirty = false;
   state.invalidJson = {};
   state.mappingDrafts = {};
   modeText(c.config.access.mode);
   setVersion(c.version);
+  if(state.editMode==="form")await ensureConfigDetails();
+}
+async function ensureConfigDetails(){
+  if(state.configDetailsLoaded)return;
+  const [directory,mediaStatus]=await Promise.all([
+    get("directory").catch(()=>({sessions:[],users:[]})),
+    get("media/status").catch(()=>({items:[],jobs:[]})),
+  ]);
+  state.directory=directory||{sessions:[],users:[]};
+  state.mediaStatus=mediaStatus||{items:[],jobs:[]};
+  state.configDetailsLoaded=true;
 }
 async function saveConfig() {
   const token = state.epoch;
   await safe(async () => {
     const draft = currentConfig();
+    if(draft.logs?.timezone_offset!==state.config.config.logs?.timezone_offset &&
+       !confirm("修改 GMT 时区将在安全日界生效，保留原有统计日期和当前日额度。继续保存？"))return;
     const save = $("saveConfig");
     if (save) save.disabled = true;
     try {
@@ -1024,11 +1157,10 @@ async function saveConfig() {
       state.invalidJson = {};
       state.mappingDrafts = {};
       modeText(r.config.access.mode);
-      [state.mediaStatus, state.directory] = await Promise.all([
-        get("media/status").catch(() => state.mediaStatus), get("directory").catch(() => state.directory),
-      ]);
+      state.configDetailsLoaded=false;
+      if(state.editMode==="form")await ensureConfigDetails();
       if (still(token)) {
-        notice("配置已保存并生效（旧配置已备份）。", "success");
+        notice(state.timezone.target?"配置已保存；时区将在 "+dt(state.timezone.switch_at)+" 切换。":"配置已保存（旧配置已备份）。", "success");
         drawConfig();
       }
     } finally {
@@ -1036,66 +1168,78 @@ async function saveConfig() {
     }
   });
 }
-function copyJson() {
-  safe(async () => {
-    const text = JSON.stringify(currentConfig(), null, 2);
-    try {
-      await navigator.clipboard.writeText(text);
-      notice("已复制完整 JSON。", "success");
-    } catch {
-      state.draft = currentConfig();
-      state.editMode = "json";
-      drawConfig();
-      $("jsonEditor").select();
-      notice("已选中完整 JSON，请按 Ctrl+C / 复制。");
-    }
-  });
-}
-function exportJson() {
-  safe(async () => {
-    const text = JSON.stringify(currentConfig(), null, 2);
-    const url = URL.createObjectURL(
-      new Blob([text], { type: "application/json" }),
-    );
-    const a = h("a", { href: url, download: "Fiyu-Core-config.json" });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
-  });
-}
 function switchMode(mode) {
-  if (mode === state.editMode) return;
-  safe(async () => {
-    state.draft = currentConfig();
-    state.mappingDrafts = {};
-    state.invalidJson = {};
+  if(mode==="json")return safe(openJsonEditor);
+  if (!["form","flow"].includes(mode)||mode === state.editMode) return;
+  return safe(async () => {
     state.editMode = mode;
+    writePreference("config_view",mode);
+    if(mode==="form")await ensureConfigDetails();
     drawConfig();
   });
 }
-function chooseFile() {
-  const f = h("input", {
-    type: "file",
-    accept: ".json,application/json",
-    onchange: () =>
-      safe(async () => {
-        const file = f.files[0];
-        if (!file) return;
-        if (file.size > 250000) throw new Error("配置文件过大");
-        const obj = JSON.parse(await file.text());
-        if (!obj || typeof obj !== "object" || Array.isArray(obj))
-          throw new Error("JSON 根必须是对象");
-        state.draft = obj;
-        state.invalidJson = {};
-        state.mappingDrafts = {};
-        state.editMode = "json";
-        markDirty();
-        drawConfig();
-        notice("已载入草稿，检查无误后点击保存。");
-      }),
-  });
-  f.click();
+function parseStrictJson(text){
+  if(text.length>250000)throw new Error("配置 JSON 过大");
+  const result=JSON.parse(text);
+  if(!result||Array.isArray(result)||typeof result!=="object")throw new Error("JSON 根必须是对象");
+  // JSON.parse silently keeps the last duplicate key; scan the already valid
+  // document to reject duplicates (including escaped equivalent keys).
+  let i=0;
+  const skip=()=>{while(i<text.length&&/\s/.test(text[i]))i++;};
+  const str=()=>{const start=i++;while(i<text.length){if(text[i]==="\\"){i+=2;continue;}if(text[i++]==='"')break;}return JSON.parse(text.slice(start,i));};
+  function walk(depth){
+    if(depth>64)throw new Error("JSON 嵌套过深");
+    skip();
+    if(text[i]==="{"){
+      i++;skip();const seen=new Set();
+      while(text[i]!=="}"){
+        const key=str();if(seen.has(key))throw new Error("JSON 对象中存在重复键："+key);
+        seen.add(key);skip();i++;walk(depth+1);skip();if(text[i]!==",")break;i++;skip();
+      }i++;
+    }else if(text[i]==="["){
+      i++;skip();while(text[i]!=="]"){walk(depth+1);skip();if(text[i]!==",")break;i++;skip();}i++;
+    }else if(text[i]==='"'){str();}
+    else{while(i<text.length&&!/[\s,}\]]/.test(text[i]))i++;}
+  }
+  walk(0);
+  return result;
+}
+function exportText(text){
+  const url=URL.createObjectURL(new Blob([text],{type:"application/json"}));
+  const a=h("a",{href:url,download:"Fiyu-Core-config.json"});
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+async function openJsonEditor(){
+  const draft=currentConfig();
+  const editor=textarea(JSON.stringify(draft,null,2),()=>{},20,"code json-editor");
+  editor.id="jsonEditor";editor.spellcheck=false;
+  const feedback=h("small",{class:"muted"});
+  const file=h("input",{type:"file",accept:".json,application/json",onchange:()=>safe(async()=>{
+    const selectedFile=file.files?.[0];if(!selectedFile)return;
+    if(selectedFile.size>250000)throw new Error("配置文件过大");
+    editor.value=JSON.stringify(parseStrictJson(await selectedFile.text()),null,2);
+    feedback.textContent="已载入，尚未应用。";
+  })});
+  file.hidden=true;
+  showDialog("JSON 编辑",[
+    h("div",{class:"toolbar"},
+      iconBtn("copy","复制 JSON",()=>safe(async()=>{
+        try{await navigator.clipboard.writeText(editor.value);feedback.textContent="已复制";}catch{editor.select?.();feedback.textContent="请按 Ctrl+C 复制";}
+      }),"small"),
+      iconBtn("upload","导入 JSON",()=>file.click(),"small"),
+      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(JSON.stringify(parseStrictJson(editor.value),null,2))),"small"),
+      btn("加载默认草稿",()=>safe(async()=>{
+        if(confirm("在本弹窗加载默认配置？应用前不影响原草稿。"))
+          editor.value=JSON.stringify((await get("config/defaults")).config,null,2);
+      }),"small"),file,feedback),
+    editor,
+  ],async()=>{
+    const proposed=parseStrictJson(editor.value);
+    const checked=await post("config/validate",{config:proposed});
+    state.draft=clone(checked.config||proposed);
+    state.invalidJson={};state.mappingDrafts={};markDirty();
+    drawConfig();notice("JSON 已应用到草稿，保存配置后生效。","success");
+  },"应用到草稿",{wide:true});
 }
 function optBinding(group, field, value, change) {
   const opts = state.options[field.widget] || [];
@@ -1347,6 +1491,210 @@ function materializeSttBackend(kind, section) {
   }
   section.backend = backend;
 }
+function validOffset(value){
+  const m=String(value).trim().match(/^(?:GMT)?([+-]?)(\d{1,2})(?::(\d{2}))?$/i);
+  if(!m||(!m[1]&&(Number(m[2])||Number(m[3]||0)))||Number(m[3]||0)>59)return false;
+  const minutes=(Number(m[2])*60+Number(m[3]||0))*(m[1]==="-"?-1:1);
+  return minutes>=-720&&minutes<=840;
+}
+const SCENE_OPTIONS=[["casual","闲聊"],["banter","玩梗"],["support","安慰"],["question","问答"],
+  ["technical","技术"],["game","游戏"],["correction","纠错"],["coordination","协调"]];
+function numericValue(value, low, high, integer=true, optional=false){
+  if(optional&&String(value??"").trim()==="")return undefined;
+  const v=Number(value);
+  if(String(value??"").trim()===""||!Number.isFinite(v)||v<low||v>high||integer&&!Number.isInteger(v))
+    throw new Error("请输入 "+low+"～"+high+(integer?" 的整数":" 的数值"));
+  return v;
+}
+function providerChoices(current="",kind=""){
+  const entries=kind?(state.options[kind]||[]):[
+    ...(state.options.chat_provider||[]),...(state.options.embedding_provider||[]),
+    ...(state.options.tts_provider||[]),...(state.options.stt_provider||[])];
+  const list=[["","请选择 Provider"],...Array.from(new Map(entries.map(x=>[x.id,x.label||x.id])).entries())];
+  if(current&&!list.some(([id])=>id===current))list.push([current,current+"（历史配置）"]);
+  return list;
+}
+function moduleLimitsControl(f,val,update,path){
+  const current={...f.default,...val};
+  const rows=Object.keys(f.default).map(key=>{
+    const e=h("input",{type:"number",min:0,max:100000,step:1,required:true,value:current[key],
+      "aria-label":label(key)+"每日调用上限",oninput:ev=>{
+        current[key]=ev.target.value;
+        const out={};let bad=false;
+        for(const k of Object.keys(f.default)){
+          try{out[k]=numericValue(current[k],0,100000);}catch{out[k]=current[k];bad=true;}
+        }
+        e.setCustomValidity((()=>{try{numericValue(e.value,0,100000);return "";}catch{return "请输入 0～100000 的整数";}})());
+        if(bad)state.invalidJson[path]="无效调用次数";else delete state.invalidJson[path];
+        update(out);
+      }});
+    try{numericValue(current[key],0,100000);}catch{e.setCustomValidity("请输入 0～100000 的整数");}
+    return [label(key),e];
+  });
+  return h("div",{class:"structured-limits"},table(["模块","每日上限"],rows),h("small",{class:"muted"},"0 = 不限制"));
+}
+function keyedRowsEditor(path,val,update,kind){
+  const makeRows=()=>{
+    if(kind==="examples"||kind==="negative_examples")return clone(val||[]);
+    if(kind==="skill_slots")return Object.entries(val||{}).flatMap(([hero,slots])=>
+      Object.entries(slots).map(([slot,ability])=>({hero,slot,ability})));
+    return Object.entries(val||{}).map(([key,value])=>kind==="pricing"||kind==="embedding_limits"?
+      {key,...value}:kind==="skill_aliases"?{key,value:(value||[]).join("、")}:{key,value});
+  };
+  const rows=state.mappingDrafts[path]||(state.mappingDrafts[path]=makeRows());
+  const box=h("div",{class:"structured-editor"}),error=h("small",{class:"error-text"});
+  const scene=kind==="examples"||kind==="negative_examples";
+  const fields=kind==="pricing"?[["input","未缓存输入",0,100000],["cached","缓存输入",0,100000],["output","输出",0,100000]]:
+    kind==="embedding_limits"?[["max_texts","单批文本数",1,256],["max_text_tokens","单文本 Token",1,250000],
+      ["max_batch_tokens","单批 Token",1,1000000],["expected_dimension","向量维度",1,8192]]:[];
+  const exampleKeys=kind==="negative_examples"?[["user","用户"],["avoid","反例"],["prefer","推荐表达"]]:
+    [["user","用户"],["assistant","回复示例"]];
+  const newRow=()=>scene?{scene:"casual",...Object.fromEntries(exampleKeys.map(([k])=>[k,""]))}:
+    kind==="skill_slots"?{hero:"",slot:"Q",ability:""}:
+    kind==="pricing"?{key:"",input:0,cached:0,output:0}:
+    kind==="embedding_limits"?{key:"",max_texts:"",max_text_tokens:"",max_batch_tokens:"",expected_dimension:""}:
+    {key:kind==="rank_labels"?String([0,1,2,3,4,5,6].find(i=>!rows.some(x=>String(x.key)===String(i)))??0):"",value:""};
+  const max=kind==="rank_labels"?7:scene?80:kind==="pricing"?100:kind==="embedding_limits"?40:kind==="skill_aliases"?1600:1200;
+  function compile(){
+    if(rows.length>max)throw new Error("条目超过上限");
+    if(scene)return rows.map(r=>{
+      const item={scene:r.scene};
+      if(!SCENE_OPTIONS.some(([id])=>id===r.scene))throw new Error("场景无效");
+      for(const [key,title] of exampleKeys){
+        if(!String(r[key]||"").trim()||r[key].length>250)throw new Error(title+"需填写 1～250 字");
+        item[key]=r[key].trim();
+      }return item;
+    });
+    const out=Object.create(null);
+    for(const r of rows){
+      if(kind==="skill_slots"){
+        const hero=String(r.hero||"").trim(),ability=String(r.ability||"").trim();
+        if(!/^[A-Za-z0-9_]{1,80}$/.test(hero)||!/^[QWERDF]$/.test(r.slot)||!/^[A-Za-z0-9_]{1,100}$/.test(ability))throw new Error("请填写合法英雄、技能代码及按键");
+        const mapping=out[hero]||(out[hero]=Object.create(null));
+        if(Object.prototype.hasOwnProperty.call(mapping,r.slot))throw new Error("同一英雄按键重复");
+        mapping[r.slot]=ability;continue;
+      }
+      const key=String(r.key??"").trim();
+      if(!key||Object.prototype.hasOwnProperty.call(out,key))throw new Error(key?"键名重复":"请选择或填写键名");
+      if(kind==="pricing"||kind==="embedding_limits"){
+        const value=Object.create(null);
+        for(const [k,title,low,high] of fields){
+          const n=numericValue(r[k],low,high,kind==="embedding_limits",kind==="embedding_limits");
+          if(n!==undefined)value[k]=n;
+        }
+        if(!Object.keys(value).length)throw new Error("至少填写一项能力上限");
+        out[key]=value;
+      }else if(kind==="rank_labels"){
+        if(!/^[0-6]$/.test(key)||!String(r.value||"").trim()||r.value.length>60)throw new Error("段位编号0～6，标签1～60字");
+        out[key]=r.value.trim();
+      }else{
+        if(!/^[A-Za-z0-9_]{1,100}$/.test(key))throw new Error("技能内部代码无效");
+        const aliases=String(r.value||"").split(/[、,，\n]/).map(s=>s.trim()).filter(Boolean);
+        if(!aliases.length||aliases.length>20||aliases.some(s=>s.length>80))throw new Error("每项填写1～20个短别名");
+        out[key]=[...new Set(aliases)];
+      }
+    }
+    return out;
+  }
+  const commit=()=>{
+    try{const result=compile();delete state.invalidJson[path];error.textContent="";update(result);}
+    catch(e){state.invalidJson[path]=e.message;error.textContent=e.message;markDirty();}
+  };
+  const change=(r,k,v)=>{r[k]=v;commit();};
+  const number=(r,k,low,high)=>h("input",{type:"number",min:low,max:high,step:kind==="pricing"?"any":1,value:r[k]??"",
+    oninput:e=>change(r,k,e.target.value)});
+  const draw=()=>{
+    box.replaceChildren(...rows.map((r,i)=>{
+      let controls=[];
+      const text=(k,placeholder)=>input(r[k],v=>change(r,k,v),placeholder);
+      if(scene)controls=[line("场景",selected(r.scene,SCENE_OPTIONS,v=>change(r,"scene",v))),
+        ...exampleKeys.map(([k,title])=>line(title,textarea(r[k]||"",v=>change(r,k,v),2)))];
+      else if(kind==="skill_slots")controls=[line("英雄代码",text("hero","npc_dota_hero_antimage")),line("按键",selected(r.slot,["Q","W","E","R","D","F"],v=>change(r,"slot",v))),
+        line("技能代码",text("ability","antimage_mana_break"))];
+      else if(fields.length)controls=[line("Provider",selected(r.key,providerChoices(r.key,kind==="embedding_limits"?"embedding_provider":""),v=>change(r,"key",v))),
+        ...fields.map(([k,title,low,high])=>line(title,number(r,k,low,high)))];
+      else controls=[line(kind==="rank_labels"?"编号":"技能代码",kind==="rank_labels"?selected(String(r.key),["0","1","2","3","4","5","6"],v=>change(r,"key",v)):text("key","skill_code")),
+        line(kind==="rank_labels"?"标签":"别名",text("value",kind==="rank_labels"?"已核实标签":"多个别名用顿号分隔"))];
+      return h("div",{class:"structured-row"},h("div",{class:"structured-row-head"},h("strong",{},"条目 "+(i+1)),
+        btn("移除",()=>{rows.splice(i,1);commit();draw();},"small danger")),h("div",{class:"structured-fields"},controls));
+    }),iconBtn("plus","新增条目",()=>{if(rows.length>=max)return;rows.push(newRow());commit();draw();},"small",true),error);
+  };
+  draw();
+  if(path in state.invalidJson)error.textContent=state.invalidJson[path];
+  return box;
+}
+const BILLING_NEW={id:"",name:"",enabled:false,provider:"",endpoint:"",parser:"json",auth:"provider",secret_ref:"",
+  value_path:"",subtract_path:"",multiplier:1,unit:"CNY",kind:"balance",interval_minutes:30,threshold:5,target_umo:"",mention_id:"",remind_hours:12};
+function billingEditor(val,update,path){
+  const rows=state.mappingDrafts[path]||(state.mappingDrafts[path]=clone(val||[]));
+  const box=h("div",{class:"billing-editor"}), error=h("small",{class:"error-text"});
+  const openIds=new Set(rows.length<=1?rows.map(r=>r.id):[]);
+  let serial=0;
+  const commit=()=>{
+    const seen=new Set(),ids=new Set();
+    try{
+      for(const r of rows){
+        if(!r.name.trim()||seen.has(r.name.trim().toLowerCase())||ids.has(r.id))throw Error("账户名称或标识为空/重复");
+        seen.add(r.name.trim().toLowerCase());ids.add(r.id);
+        if(r.auth==="provider"&&!r.provider)throw Error("请选择 Provider");
+        if(!/^https:\/\/.+|^\/(?!\/)[^?#]+$/.test(r.endpoint)||/[?#\s]/.test(r.endpoint))throw Error("填写无参数 HTTPS 地址或相对路径");
+        if(r.auth==="read_only_env"&&!/^FIYU_BALANCE_[A-Z0-9_]{1,64}$/.test(r.secret_ref))throw Error("独立凭据填写 FIYU_BALANCE_ 环境变量名");
+        if(r.parser==="json"&&!r.value_path.trim())throw Error("请填写 JSON 余额取值路径");
+        if(!r.unit.trim())throw Error("请输入币种或额度单位");
+        numericValue(r.threshold,0,1e12,false);numericValue(r.interval_minutes,5,1440);numericValue(r.remind_hours,1,168);numericValue(r.multiplier,1e-12,1e12,false);
+      }
+      delete state.invalidJson[path];error.textContent="";
+    }catch(e){state.invalidJson[path]=e.message;error.textContent=e.message;}
+    update(clone(rows));
+  };
+  const change=(r,k,v)=>{r[k]=v;commit();};
+  function add(template){
+    if(rows.length>=16){notice("余额账户最多16个","error");return;}
+    let id="bill-"+Date.now().toString(36)+"-"+(++serial);
+    const r={...BILLING_NEW,id,name:"账户 "+(rows.length+1)};
+    if(template==="deepseek")Object.assign(r,{name:"DeepSeek",parser:"deepseek",endpoint:"/user/balance"});
+    if(template==="openrouter")Object.assign(r,{name:"OpenRouter",endpoint:"https://openrouter.ai/api/v1/credits",auth:"read_only_env",
+      secret_ref:"FIYU_BALANCE_OPENROUTER",value_path:"data.total_credits",subtract_path:"data.total_usage",unit:"USD",kind:"credits"});
+    rows.push(r);openIds.add(id);commit();draw();
+  }
+  function draw(){
+    box.replaceChildren(...rows.map(r=>{
+      const txt=(k,placeholder="")=>input(r[k],v=>change(r,k,v),placeholder);
+      const numeric=(k,min,max,step=1)=>h("input",{type:"number",min,max,step,value:r[k],oninput:e=>{
+        const raw=e.target.value;change(r,k,raw===""?"":Number(raw));}});
+      const testing=h("small",{class:"muted"});
+      const test=btn("测试接口",()=>safe(async()=>{
+        test.disabled=true;testing.textContent="检查中…";
+        try{const result=await post("billing/test",{account:r});
+          testing.textContent="成功 · "+fmt(result.amount)+" "+result.currency;
+        }catch(e){testing.textContent=e.message||"查询失败";throw e;}finally{test.disabled=false;}
+      }),"small");
+      const detail=h("details",{class:"billing-account",open:openIds.has(r.id)?"":null,ontoggle:e=>{
+        if(e.target.open)openIds.add(r.id);else openIds.delete(r.id);
+      }},h("summary",{},h("strong",{},r.name||"新账户"),badge(r.enabled?"启用":"停用",r.enabled?"good":"")),
+        h("div",{class:"structured-fields"},
+          line("名称",txt("name")),line("启用",check("启用余额监测",r.enabled,v=>change(r,"enabled",v))),
+          line("Provider",selected(r.provider,providerChoices(r.provider),v=>change(r,"provider",v))),
+          line("认证",selected(r.auth,[["provider","复用 Provider Bearer"],["read_only_env","独立只读凭据引用"]],v=>{change(r,"auth",v);draw();})),
+          r.auth==="read_only_env"?line("凭据环境变量",txt("secret_ref","FIYU_BALANCE_...")):null,
+          line("查询路径 / HTTPS 地址",txt("endpoint","/user/balance")),
+          line("解析方式",selected(r.parser,[["json","通用 JSON"],["deepseek","DeepSeek 官方余额"]],v=>{change(r,"parser",v);draw();})),
+          r.parser==="json"?line("金额取值路径",txt("value_path","data.balance")):null,
+          r.parser==="json"?line("减去字段（可选）",txt("subtract_path","data.used")):null,
+          r.parser==="json"?line("转换倍率",numeric("multiplier",1e-12,1e12,"any")):null,
+          line("单位",txt("unit","CNY / USD / credits")),
+          line("额度类型",selected(r.kind,[["balance","账户余额"],["key_quota","Key 剩余额度"],["credits","积分"]],v=>change(r,"kind",v))),
+          line("查询间隔（分钟）",numeric("interval_minutes",5,1440)),line("低额度阈值",numeric("threshold",0,1e12,"any")),
+          line("提醒目标",directoryPicker("session_umo",r.target_umo,v=>change(r,"target_umo",v),false)),
+          line("提醒 @ 用户（选填）",directoryPicker("user_id",r.mention_id,v=>change(r,"mention_id",v),false)),
+          line("重复提醒间隔（小时）",numeric("remind_hours",1,168))),
+        h("div",{class:"toolbar"},test,testing,btn("删除账户",()=>{if(!confirm("移除此余额查询配置？"))return;rows.splice(rows.indexOf(r),1);commit();draw();},"small danger")));
+      return detail;
+    }),h("div",{class:"toolbar"},iconBtn("plus","自定义账户",()=>add("json"),"small",true),btn("DeepSeek 模板",()=>add("deepseek"),"small"),btn("OpenRouter 模板",()=>add("openrouter"),"small")),error);
+    if(path in state.invalidJson)error.textContent=state.invalidJson[path];
+  }
+  draw();return box;
+}
 function fieldControl(group, f, parent = null, refresh = drawConfig) {
   const top = (state.draft[group.key] ||= {});
   const section = parent ? (top[parent.key] ||= clone(parent.default)) : top;
@@ -1357,6 +1705,27 @@ function fieldControl(group, f, parent = null, refresh = drawConfig) {
     section[f.key] = v;
     markDirty();
   };
+  const path=fieldPath(group,f,parent);
+  if(f.widget==="platform_choices"){
+    const choices=state.config.platform_choices||[["qq_official","QQ 官方"],["qq_official_webhook","QQ 官方 Webhook"],
+      ["aiocqhttp","OneBot"],["weixin_oc","个人微信（仅私聊）"]];
+    const checked=new Set(val||[]);
+    return h("div",{class:"platform-choices"},choices.map(([id,title])=>check(title,checked.has(id),on=>{
+      if(on)checked.add(id);else checked.delete(id);update(choices.filter(([k])=>checked.has(k)).map(([k])=>k));
+    })));
+  }
+  if(f.widget==="gmt_offset"){
+    const e=input(val,v=>{update(v);e.setCustomValidity(validOffset(v)?"":"GMT-12:00～GMT+14:00（如 +8、-5、+05:30）");
+      if(validOffset(v))delete state.invalidJson[path];else state.invalidJson[path]="无效时区";},"+8 / -5 / +05:30");
+    if(!validOffset(val))e.setCustomValidity("请输入有效 GMT 时区");
+    return e;
+  }
+  if(f.widget==="billing_accounts")return billingEditor(val,update,path);
+  if(group.key==="budget"&&f.key==="module_call_limits")return moduleLimitsControl(f,val,update,path);
+  if(["pricing","embedding_limits","rank_labels","skill_aliases","skill_slots","examples","negative_examples"].includes(f.key)&&!parent)
+    return keyedRowsEditor(path,val,update,f.key);
+  if(group.key==="sessions"&&f.key==="overrides")return h("div",{class:"toolbar"},
+    h("small",{},fmt(Object.keys(val||{}).length)+" 个会话"),btn("管理会话覆盖",()=>safe(editScenario),"small"));
   if (f.widget === "media_backend") {
     const active = activeMediaBackend(parent.key, section);
     return h("div", {class:"backend-switch", role:"group", "aria-label":f.label},
@@ -1422,25 +1791,8 @@ function fieldControl(group, f, parent = null, refresh = drawConfig) {
       3,
     );
   if (f.widget === "json" || f.type === "object" || f.type === "array") {
-    const path = fieldPath(group, f, parent);
-    const e = textarea(
-      state.invalidJson[path] ?? JSON.stringify(val, null, 2),
-      (v) => {
-        try {
-          update(JSON.parse(v));
-          delete state.invalidJson[path];
-          e.setCustomValidity("");
-        } catch {
-          state.invalidJson[path] = v;
-          e.setCustomValidity("JSON 格式错误");
-          markDirty();
-        }
-      },
-      4,
-      "mono",
-    );
-    if (path in state.invalidJson) e.setCustomValidity("JSON 格式错误");
-    return e;
+    return h("div",{class:"toolbar"},h("small",{},fmt(Object.keys(val||{}).length)+" 项"),
+      iconBtn("code","高级 JSON 编辑",()=>safe(openJsonEditor),"small",true));
   }
   if (f.widget === "textarea") return textarea(val, update, 4);
   if (f.type === "integer" || f.type === "number") {
@@ -1513,7 +1865,8 @@ function helpTip(description) {
 }
 function fieldRow(group, f, parent = null, refresh) {
   const path = fieldPath(group, f, parent);
-  const wide = ["kb_bindings","group_labels","relay_groups"].includes(f.widget);
+  const wide = ["kb_bindings","group_labels","relay_groups","billing_accounts"].includes(f.widget)||
+    ["pricing","embedding_limits","skill_aliases","skill_slots","examples","negative_examples"].includes(f.key);
   return h("div", {class:"field" + (wide ? " wide" : ""), "data-field": path},
     h("div", {},
       h("div", {class:"field-title"}, h("span", {class:"label"}, f.label), helpTip(f.description)),
@@ -1649,26 +2002,27 @@ function renderSectionField(group, f, q, matches, refresh) {
   return matches(f) ? fieldRow(group,f,null,refresh) : null;
 }
 
-function configSection(group, q, refresh, navItems) {
+function configSection(group, q, refresh, navItems, prefix="") {
   const matches = (f, parent=null) => !q || [
     group.label, group.key, f.label, f.key, fieldPath(group,f,parent), f.description,
   ].join(" ").toLowerCase().includes(q);
   const defs = configSubblocks[group.key];
   const nodes = [];
   if (defs?.length) {
-    const byKey = new Map(group.fields.map(f => [f.key, f]));
+    const byKey = new Map(group.fields.filter(f=>!f.legacy).map(f => [f.key, f]));
     const assigned = new Set();
     const blocks = defs.map(def => ({
       ...def,
       items: def.fields.map(k => { assigned.add(k); return byKey.get(k); }).filter(Boolean),
     }));
-    const extra = group.fields.filter(f => !assigned.has(f.key));
+    const extra = group.fields.filter(f => !f.legacy&&!assigned.has(f.key));
     if (extra.length) blocks.push({ id: group.key + "_extra", title: "其他设置", desc: "本模块其余配置字段", items: extra });
     for (const block of blocks) {
-      const rendered = block.items.map(f => renderSectionField(group, f, q, matches, refresh)).filter(Boolean);
+      const blockMatches=!q||[block.title,block.id].join(" ").toLowerCase().includes(q);
+      const rendered = block.items.map(f => renderSectionField(group, f, q, blockMatches?()=>true:matches, refresh)).filter(Boolean);
       if (!rendered.length) continue;
       navItems?.push({ id: block.id, title: block.title });
-      nodes.push(h("div", { class: "config-subblock", id: "config-subblock-" + block.id, "data-subblock": block.id },
+      nodes.push(h("div", { class: "config-subblock", id: prefix+"config-subblock-" + block.id, "data-subblock": block.id },
         h("div", { class: "config-subblock-head" },
           h("h4", {}, block.title),
           block.desc ? h("p", { class: "subblock-desc" }, block.desc) : null),
@@ -1676,16 +2030,27 @@ function configSection(group, q, refresh, navItems) {
     }
   } else {
     for (const f of group.fields) {
-      const node = renderSectionField(group, f, q, matches, refresh);
+      const node = !f.legacy&&renderSectionField(group, f, q, matches, refresh);
       if (node) nodes.push(node);
     }
   }
   if (!nodes.length) return null;
-  return h("section", { class: "config-section", id: "config-section-" + group.key },
+  return h("section", { class: "config-section", id: prefix+"config-section-" + group.key },
            h("h3", {}, group.label), group.key==="relay"?btn("查看最近转达记录",()=>pageChange("relay"),"small"):null,
            nodes);
 }
 
+function drawPartitionNav(subnav,items,active,onSelect,prefix=""){
+  if(!subnav)return;
+  subnav.hidden=!items.length;
+  subnav.replaceChildren(...items.map(item=>h("button",{
+    type:"button",class:"config-subnav-btn"+(active===item.id?" active":""),
+    "data-jump-subblock":item.id,onclick:()=>{
+      onSelect(item.id);
+      for(const el of subnav.children)el.className="config-subnav-btn"+((el.getAttribute?.("data-jump-subblock")||el["data-jump-subblock"])===item.id?" active":"");
+      $(prefix+"config-subblock-"+item.id)?.scrollIntoView?.({block:"start"});
+    }},item.title)));
+}
 function drawFields(container, subnav = null) {
   container.replaceChildren();
   const navItems = [];
@@ -1708,18 +2073,124 @@ function drawFields(container, subnav = null) {
     if (!navItems.some(item => item.id === state.activeSubblock)) {
       state.activeSubblock = navItems[0]?.id || "";
     }
-    subnav.replaceChildren(...navItems.map(item => h("button", {
-      type: "button",
-      class: "config-subnav-btn" + (state.activeSubblock === item.id ? " active" : ""),
-      "data-jump-subblock": item.id,
-      onclick: () => {
-        state.activeSubblock = item.id;
-        for (const el of subnav.children) el.className = "config-subnav-btn" + (el["data-jump-subblock"] === item.id ? " active" : "");
-        $("config-subblock-" + item.id)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
-      },
-    }, item.title)));
-    subnav.hidden = !navItems.length;
+    drawPartitionNav(subnav,navItems,state.activeSubblock,id=>state.activeSubblock=id);
   }
+}
+function configSearchIndex(schema){
+  const entries=[];
+  for(const family of configGroups(schema)){
+    const base={family:family.key,section:family.sections[0].key,block:"",field:""};
+    entries.push({...base,title:family.label,kind:"模块",trail:family.key,match:family.label+" "+family.key});
+    for(const group of family.sections){
+      const groupBase={...base,section:group.key};
+      if(group.label!==family.label)entries.push({...groupBase,title:group.label,kind:"模块",trail:family.label,match:group.label+" "+group.key});
+      const blocks=configSubblocks[group.key]||[];
+      for(const block of blocks)
+        entries.push({...groupBase,block:block.id,title:block.title,kind:"分区",trail:family.label+" / "+group.label,
+          match:block.title+" "+block.id+" "+block.desc});
+      for(const f of group.fields.filter(f=>!f.legacy)){
+        const b=blocks.find(b=>b.fields.includes(f.key));
+        const block=b?.id||(blocks.length?group.key+"_extra":"");
+        for(const child of f.children?.length?[f,...f.children]:[f]){
+          const path=child===f?group.key+"."+f.key:fieldPath(group,child,f);
+          entries.push({...groupBase,block,field:path,title:child.label,kind:"功能",
+            trail:[family.label,b?.title,child!==f?f.label:""].filter(Boolean).join(" / "),
+            match:[child.label,path,child.description,b?.title,group.label].filter(Boolean).join(" ")});
+        }
+      }
+    }
+  }return entries;
+}
+const searchNorm=s=>String(s||"").normalize("NFKC").toLowerCase().replace(/[\s_\-/.·：:()（）]+/g,"");
+function suggestionScore(row,query){
+  const q=searchNorm(query),title=searchNorm(row.title),body=searchNorm(row.match+" "+row.trail);
+  if(!q)return 0;
+  if(q===title)return 120;
+  if(title.includes(q))return 100+(title.startsWith(q)?5:0)-Math.min(20,title.length-q.length);
+  if(body.includes(q))return 65;
+  const parts=String(query).toLowerCase().trim().split(/\s+/);
+  if(parts.length>1&&parts.every(t=>body.includes(searchNorm(t))))return 55;
+  if(q.length>=3){
+    const grams=Array.from({length:q.length-1},(_,i)=>q.slice(i,i+2));
+    const share=grams.filter(g=>body.includes(g)).length/grams.length;
+    if(share>=0.5)return 25+share*20;
+    let j=0;for(const ch of title){if(ch===q[j])j++;}
+    if(j===q.length)return 28;
+  }
+  return 0;
+}
+function configSearchBox({value="",family="",onInput=()=>{},onPick,placeholder="搜索模块、分区、功能…"}){
+  const entries=configSearchIndex(state.config.schema).filter(x=>!family||x.family===family);
+  const menu=h("div",{class:"config-suggestions",role:"listbox"});menu.hidden=true;
+  const selectList=[];let index=-1;
+  const choose=row=>{menu.hidden=true;field.setAttribute("aria-expanded","false");onPick(row);};
+  const render=()=>{
+    const query=String(field.value||"").trim();
+    selectList.splice(0,selectList.length,...entries.map(r=>({r,score:suggestionScore(r,query)}))
+      .filter(x=>x.score>0).sort((a,b)=>b.score-a.score||a.r.title.length-b.r.title.length).slice(0,6).map(x=>x.r));
+    index=-1;menu.hidden=!query;
+    field.setAttribute("aria-expanded",String(!!query));
+    menu.replaceChildren(...(selectList.length?selectList.map(row=>h("button",{type:"button",role:"option",
+      class:"config-suggestion",onmousedown:e=>e.preventDefault(),onclick:()=>choose(row)},
+      h("span",{},h("strong",{},row.title),h("small",{},row.trail)),badge(row.kind))):
+      [h("div",{class:"help"},"没有匹配项")]));
+  };
+  const field=input(value,v=>{onInput(v);render();},placeholder);
+  field.setAttribute("role","combobox");field.setAttribute("aria-label",family?"模块内搜索":"全局配置搜索");
+  field.setAttribute("aria-expanded","false");field.setAttribute("autocomplete","off");
+  field.addEventListener("focus",render);
+  field.addEventListener("blur",()=>{setTimeout(()=>{menu.hidden=true;field.setAttribute("aria-expanded","false");},150);});
+  field.addEventListener("keydown",e=>{
+    if(e.key==="Escape"){menu.hidden=true;field.setAttribute("aria-expanded","false");return;}
+    if(!selectList.length||menu.hidden)return;
+    if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+      e.preventDefault();index=(index+(e.key==="ArrowDown"?1:selectList.length-1))%selectList.length;
+      for(let i=0;i<menu.children.length;i++)menu.children[i].className="config-suggestion"+(i===index?" selected":"");
+    }else if(e.key==="Enter"){e.preventDefault();choose(selectList[Math.max(0,index)]);}
+  });
+  return h("div",{class:"config-search"},field,menu);
+}
+function focusConfigResult(result,prefix="",container=page){
+  const field=result.field?container.querySelector?.('[data-field="'+result.field+'"]'):null;
+  const target=field||$(prefix+(result.block?"config-subblock-"+result.block:"config-section-"+result.section));
+  target?.scrollIntoView?.({block:"start"});
+  if(field)field.classList?.add?.("config-focus");
+}
+async function chooseConfigResult(result){
+  if(state.editMode==="flow")return openModuleConfig(result.section,result.block,result.field);
+  state.configCategory=result.family;state.configSearch="";state.activeSubblock=result.block;
+  drawConfig();focusConfigResult(result);
+}
+async function openModuleConfig(section,block="",field=""){
+  const token=state.epoch;
+  const family=configGroups(state.config.schema).find(f=>f.sections.some(g=>g.key===section));
+  if(!family)throw new Error("配置模块不存在");
+  await ensureConfigDetails();
+  if(!still(token)||state.tab!=="config")return;
+  const container=h("div",{class:"module-config-body"});
+  const nav=h("div",{class:"config-subnav","aria-label":"模块分区"});
+  let query="",active=block;
+  const redraw=()=>{
+    const items=[];
+    container.replaceChildren(...family.sections.map(g=>configSection(g,query.trim().toLowerCase(),redraw,items,"modal-")).filter(Boolean));
+    if(!container.children.length)container.append(h("p",{class:"empty"},"当前模块没有匹配项"));
+    if(!items.some(x=>x.id===active))active=items[0]?.id||"";
+    drawPartitionNav(nav,items,active,id=>active=id,"modal-");
+  };
+  const search=configSearchBox({family:family.key,placeholder:"搜索当前模块…",onInput:v=>{query=v;redraw();},onPick:r=>{
+    query="";active=r.block;redraw();
+    const control=search.querySelector?.("input");if(control)control.value="";
+    focusConfigResult(r,"modal-",container);
+  }});
+  redraw();
+  showDialog(family.label,[container],null,"",{wide:true,pinned:[search,nav],
+    onClose:()=>{
+      if(still(token)&&state.tab==="config"&&state.editMode==="flow"){
+        const old=$("flowScroll"),pos=old?.scrollLeft||0,scroll=window.scrollY||0;
+        drawConfig();if($("flowScroll"))$("flowScroll").scrollLeft=pos;window.scrollTo?.(0,scroll);
+      }
+    },cancelLabel:"关闭"});
+  focusConfigResult({section,block,field},"modal-",container);
 }
 async function editScenario(initialScope = "") {
   const draft=clone(currentConfig());
@@ -1841,52 +2312,107 @@ function processingFlow(){
   const c=state.draft,d=c.decision||{},a=c.access||{},r=c.reply||{},p=c.persona||{},m=c.memory||{},
     s=c.stickers||{},media=c.media||{};
   const yes=x=>x?"启用":"关闭";
-  const node=(title,detail,section,block="",status="条件触发")=>h("button",{
-    type:"button",class:"flow-node",onclick:()=>goToConfig(section,block)},h("strong",{},title),
-    h("span",{class:"flow-status"},status),h("small",{},detail));
-  const row=(...nodes)=>h("div",{class:"flow-row"},nodes);
-  return panel("消息处理流程 · 当前配置草稿",
-    h("p",{class:"help"}, "静态配置视图。点击节点定位实际设置；不代表实时运行状态。"+(state.dirty?"含未保存修改。":"当前已保存。")),
-    h("div",{class:"flow-layout"},
-      h("div",{class:"flow-main"},
-        row(node("01 新消息接入","AstrBot 平台 / 指令 / 群或私聊","access","access_mode",label(a.mode||"off"))),
-        row(node("02 权限和过滤","平台白名单、用户屏蔽、会话授权；未授权停止接管","access","access_groups","必经")),
-        row(node("03 消息存储 / 附件索引","文字与附件索引 · 保留 "+p.raw_retention_days+" 天；实际图片异步落盘","persona","persona_context",yes(p.history_enabled))),
-        row(node("04 合并 / 触发检查","普通合并 "+d.merge_wait_seconds+" 秒 · 关注期 "+d.attention_merge_seconds+" 秒；先检查限频","decision","decision_trigger","必经")),
-        h("div",{class:"flow-split"},
-          h("div",{class:"flow-branch"},h("span",{class:"flow-branch-title"},"明确请求"),
-            node("@ / 引用 / 点名 / 私聊","直接触发或智能点名；明确请求跳过普通冷却，硬限频仍有效","decision","decision_trigger","明确")),
-          h("div",{class:"flow-branch"},h("span",{class:"flow-branch-title"},"普通群聊"),
-            node("固定关注窗口 / 独立冷却","关注 "+d.continuation_seconds+" 秒；结束冷却 "+d.attention_cooldown_seconds+" 秒","decision","decision_limits",yes(d.enabled)),
-            node("普通概率抽样 / 读空气判断","基础 "+Math.round((d.ordinary_check_probability||0)*100)+"% · 动态 "+yes(d.dynamic_enabled)+"；关注期直接判断整群","decision","decision_dynamic","有新消息才判断"),
-            h("div",{class:"flow-exit"},"未抽中 / 冷却 / 不适合接话 → 静默（保留记录）"))),
-        row(node("05 人格 / 上下文 / 记忆与可选视觉","上下文 "+p.context_messages+" 条；记忆 "+yes(m.enabled)+"；识图 "+label(r.vision_strategy)+"。明确媒体指令或已满足的参考图任务可直接进入独立媒体任务。","persona","persona_core","选中回复")),
-        row(node("06 主聊天模型","按会话或指定 Provider · 有权限才加载工具","models","models_routing","按需")),
-        h("div",{class:"flow-split"},
-          h("div",{class:"flow-branch"},node("普通文本 / 按需工具","工具最多 "+r.max_tool_calls+" 次；工具结果返回主模型","reply","reply_tools","可选循环")),
-          h("div",{class:"flow-branch"},node("媒体任务 / 先应答","绘图、TTS、音视频等独立任务；缺素材先追问，长任务 "+yes(media.acknowledge_long_tasks),"media","","异步可选"))),
-        row(node("07 内容整理 / 多段输出","每段 "+r.split_chars+" 字 · 最多 "+r.max_parts+" 段；可打断","reply","reply_delivery",yes(r.split_enabled))),
-        row(node("08 正常文字提交 / 附图选择","表情包自动 "+yes(s.send_enabled)+"；完整文字提交、语境适合且素材授权才附一张","stickers","sticker_send","按需")),
-        row(node("09 发送记录 / 计数更新","提交适配器后记录；普通续聊不延长原窗口，明确回复可新开窗口","decision","decision_limits","结束"))),
-      h("aside",{class:"flow-background"},h("h3",{},"独立后台分支"),
-        h("p",{class:"help"},"与当前回复并行；不为这些工作主动插话。"),
-        node("原图归档 / 缓存清理","保留 "+p.raw_retention_days+" 天 · "+p.history_cache_mb+" MB","persona","persona_context",yes(p.history_enabled)),
-        node("表情包收藏 / 评分","每日评估 "+s.daily_evaluations+" 次，独立磁盘容量","stickers","sticker_collect",yes(s.collect_enabled)),
-        node("长期记忆批处理","条数 "+m.batch_messages+" 或 "+m.flush_minutes+" 分钟","memory","memory_extract",yes(m.enabled)),
-        node("人物认知卡 / 实验性学习","自动认知 "+yes(m.profile_auto_enabled)+"；表达、习惯、自主研究 "+(m.pause_experimental_learning?"暂停":"按配置"),"memory","memory_profile","有界整理"),
-        node("外部数据 / Dota","高分局每小时最多 "+c.dota?.sample_hourly_matches+" 次明细；配额闸门独立","dota","dota_quota",yes(c.dota?.enabled)),
-        node("预算、持久账本与维护","主聊天 / 辅助 / 媒体分别计量","budget","","持续边界"))));
+  const node=(title,detail,section,block,ico="check",cls="",style="")=>h("button",{
+    type:"button",class:"flow-node "+cls,style,title:"配置 · "+title,
+    onclick:()=>safe(()=>openModuleConfig(section,block))},
+    h("span",{class:"flow-title"},icon(ico),h("strong",{},title)),
+    detail?h("small",{},detail):null);
+  // Static coordinates: no client-side graph engine or layout loop.
+  // Each edge explicitly represents a real possible branch; the two
+  // optional media routes and tool-return loop are not mandatory steps.
+  const descriptors=[
+    ["new",500,16,210,64,"收到新消息",label(a.mode||"off"),"access","access_mode","message"],
+    ["access",500,118,230,68,"接入权限检查","白名单 / 黑名单","access","access_groups","shield","decision-node"],
+    ["reject",155,118,174,68,"不接管","","access","access_mode","stop","terminal-node"],
+    ["archive",500,222,260,68,"聊天记录及附件归档","保留 "+p.raw_retention_days+" 天","persona","persona_context","archive"],
+    ["trigger",500,326,210,64,"触发判断","","decision","decision_trigger","branch","decision-node"],
+    ["direct",254,441,196,68,"明确请求","@ / 引用 / 点名 / 私聊","decision","decision_trigger","message"],
+    ["ordinary",700,441,300,68,"关注窗口 / 冷却 / 动态采样","关注 "+d.continuation_seconds+" 秒 · 结束冷却 "+d.attention_cooldown_seconds+" 秒","decision","decision_limits","clock"],
+    ["merge",500,550,210,68,"消息合并",d.merge_wait_seconds+" / "+d.attention_merge_seconds+" 秒","decision","decision_trigger","merge"],
+    ["skip",808,550,184,68,"本地跳过","保留记录","decision","decision_limits","stop","terminal-node"],
+    ["decide",500,654,240,72,"是否参与对话","普通群聊：读空气 "+Math.round((d.ordinary_check_probability||0)*100)+"%","decision","decision_dynamic","branch","decision-node"],
+    ["silent",155,654,174,68,"静默结束","保留记录","decision","decision_limits","stop","terminal-node"],
+    ["context",500,762,300,70,"组装人格、上下文、记忆","上下文 "+p.context_messages+" 条 · 记忆 "+yes(m.enabled),"persona","persona_core","user"],
+    ["media",790,875,192,76,"媒体独立任务","长任务先应答 "+yes(media.acknowledge_long_tasks),"media","media_caps","image"],
+    ["model",500,875,218,68,"主聊天模型",c.models?.chat_provider||"跟随会话 Provider","models","models_routing","brain"],
+    ["needtool",500,981,212,64,"需要工具？","最多 "+r.max_tool_calls+" 次","reply","reply_tools","branch","decision-node"],
+    ["tool",172,1084,270,68,"知识查询 / 视觉 / 工具","结果返回主模型","tools","tools_general","tools"],
+    ["reply",500,1084,220,68,"回复整理 / 分段",r.split_enabled?r.split_chars+" 字 · "+r.max_parts+" 段":"不分段","reply","reply_delivery","list"],
+    ["send",500,1190,210,64,"发送文字消息","","reply","reply_delivery","send"],
+    ["sticker",500,1291,250,68,"可选表情包附图",yes(s.send_enabled)+" · 文字完整提交后","stickers","sticker_send","smile"],
+    ["finish",500,1398,250,68,"计数更新与续聊关注","","decision","decision_limits","check","terminal-node"],
+  ];
+  const nodes=Object.fromEntries(descriptors.map(v=>[v[0],v]));
+  const bottom=id=>nodes[id][2]+nodes[id][4],top=id=>nodes[id][2],x=id=>nodes[id][1];
+  const down=(a,b)=>"M"+x(a)+" "+bottom(a)+" V"+top(b);
+  const edges=[
+    [down("new","access")],
+    ["M385 152 H242","拒绝",315,141],
+    [down("access","archive"),"通过",530,201],[down("archive","trigger")],
+    ["M452 390 V411 Q452 420 443 420 H263 Q254 420 254 429 V441","明确请求",350,409],
+    ["M548 390 V411 Q548 420 557 420 H691 Q700 420 700 429 V441","普通群聊",640,409],
+    ["M254 509 V528 Q254 536 262 536 H440 Q448 536 448 544 V550"],
+    ["M700 509 V528 Q700 536 692 536 H560 Q552 536 552 544 V550"],
+    ["M808 509 V550","冷却 / 未抽中",808,530],
+    [down("merge","decide")],["M380 688 H242","否",310,675],[down("decide","context"),"是",530,744],
+    [down("context","model")],
+    ["M650 797 H782 Q790 797 790 805 V875","明确媒体任务",770,785],
+    [down("model","needtool")],
+    ["M394 1013 H180 Q172 1013 172 1021 V1084","是",340,1000],
+    ["M37 1118 H27 Q19 1118 19 1110 V917 Q19 909 27 909 H391","返回模型",114,895],
+    [down("needtool","reply"),"否",532,1065],
+    ["M606 1013 H738 V951","媒体执行",685,1000],
+    [down("reply","send")],[down("send","sticker"),"授权且适合",550,1273],[down("sticker","finish")],
+    ["M605 1222 H675 Q685 1222 685 1232 V1424 Q685 1432 675 1432 H625","无附图",686,1273],
+    ["M836 951 V1441 Q836 1450 827 1450 H625","媒体结果发送",836,1378],
+  ];
+  const canvas=h("div",{class:"flow-canvas",style:"width:940px;height:1490px"});
+  if(document.createElementNS){
+    const ns="http://www.w3.org/2000/svg";
+    function svgEl(tag,attrs){const e=document.createElementNS(ns,tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);return e;}
+    const svg=svgEl("svg",{class:"flow-lines",viewBox:"0 0 940 1490","aria-hidden":"true"});
+    const defs=svgEl("defs",{}),marker=svgEl("marker",{id:"flow-arrow-v1",viewBox:"0 0 10 10",refX:"8",refY:"5",markerWidth:"6",markerHeight:"6",orient:"auto-start-reverse"});
+    marker.append(svgEl("path",{d:"M0 0 L10 5 L0 10",fill:"none",stroke:"currentColor","stroke-width":"1.6"}));defs.append(marker);svg.append(defs);
+    for(const [path] of edges)svg.append(svgEl("path",{d:path,fill:"none",stroke:"currentColor","stroke-width":"1.4","marker-end":"url(#flow-arrow-v1)"}));
+    canvas.append(svg);
+  }
+  for(const [,text,left,top] of edges)if(text)canvas.append(h("span",{class:"flow-edge-label",style:"left:"+left+"px;top:"+top+"px"},text));
+  for(const [id,cx,y,w,height,title,detail,section,block,ico,cls] of descriptors)
+    canvas.append(node(title,detail,section,block,ico,"main-flow-node "+(cls||""),
+      "left:"+(cx-w/2)+"px;top:"+y+"px;width:"+w+"px;height:"+height+"px"));
+  const background=h("div",{class:"flow-background-content"});background.hidden=true;
+  const toggle=iconBtn("chevron","独立后台分支",()=>{
+    state.backgroundExpanded=!state.backgroundExpanded;drawBackground();
+  },"flow-background-toggle",true);
+  function drawBackground(){
+    const open=state.backgroundExpanded;
+    toggle.setAttribute("aria-expanded",String(open));
+    background.hidden=!open;
+    background.replaceChildren(...(open?[
+      node("原图归档 / 缓存清理",p.raw_retention_days+" 天 · "+p.history_cache_mb+" MB","persona","persona_context","archive"),
+      node("表情包收藏 / 评分",yes(s.collect_enabled)+" · 每日 "+s.daily_evaluations+" 次","stickers","sticker_collect","smile"),
+      node("长期记忆批处理",m.batch_messages+" 条或 "+m.flush_minutes+" 分钟","memory","memory_extract","brain"),
+      node("人物认知卡",yes(m.profile_auto_enabled),"memory","memory_profile","user"),
+      node("表达学习",yes(c.learning?.enabled),"learning","learning_style","message"),
+      node("习惯归纳",yes(c.habits?.enabled),"habits","habits_main","user"),
+      node("自主研究",yes(c.research?.enabled),"research","research_schedule","search"),
+      node("外部数据 / Dota",yes(c.dota?.enabled)+" · "+c.dota?.sample_hourly_matches+" 次/小时","dota","dota_quota","download"),
+      node("预算、账本及运维",timezoneLabel(),"budget","budget_pools","coin")]:[]));
+  }
+  drawBackground();
+  return panel("消息处理流程",h("div",{class:"flow-layout"},
+    h("div",{class:"flow-background"},toggle,background),
+    h("div",{class:"flow-scroll",id:"flowScroll"},canvas)));
 }
 function drawConfig() {
   const form = state.editMode === "form";
-  const json = state.editMode === "json";
   const groupContainer = h("div");
   const subnav = h("div", { class: "config-subnav", "aria-label": "当前模块子区块导航" });
   const picker = selected(state.configCategory,
     [["", "全部模块"], ...configGroups(state.config.schema).map(group => [group.key, group.label])],
     value => { state.configCategory = value; state.activeSubblock = ""; drawFields(groupContainer, subnav); });
   picker.setAttribute("aria-label", "配置模块分类");
-  const b = btn(
+  const b = iconBtn("save",
     "保存配置",
     () => {
       for (const x of page.querySelectorAll("textarea,input"))
@@ -1910,57 +2436,21 @@ function drawConfig() {
     h(
       "div",
       { class: "toolbar" },
-      btn("可视化配置", () => switchMode("form"), form ? "active" : "secondary"),
-      btn(
-        "JSON 编辑",
-        () => switchMode("json"),
-        json ? "active" : "secondary",
-      ),
-      btn("处理流程",()=>switchMode("flow"),state.editMode==="flow"?"active":"secondary"),
+      iconBtn("list","列表配置", () => switchMode("form"), form ? "active" : "secondary",true),
+      iconBtn("flow","处理流程",()=>switchMode("flow"),!form?"active":"secondary",true),
+      iconBtn("code","JSON 编辑",()=>safe(openJsonEditor)),
       btn("场景预设与会话覆盖", () => safe(editScenario), "secondary"),
       form
         ? h("div", { class: "category-picker" }, picker)
         : null,
-      form
-        ? h(
-            "div",
-            { class: "grow search" },
-            input(
-              state.configSearch,
-              (v) => {
-                state.configSearch = v;
-                drawFields(groupContainer, subnav);
-              },
-              "搜索名称、字段、描述…",
-            ),
-          )
-        : h("div", { class: "spacer" }),
+      h("div",{class:"grow search"},configSearchBox({value:state.configSearch,onInput:v=>{
+        state.configSearch=v;if(form)drawFields(groupContainer,subnav);
+      },onPick:r=>safe(()=>chooseConfigResult(r))})),
       dirty,
       b,
     ),
-    // UI-02: Visual mode shows sub-block quick navigation; JSON operations appear ONLY in JSON edit mode.
-    form
-      ? subnav
-      : json ? h(
-          "div",
-          { class: "toolbar" },
-          btn("复制完整 JSON", copyJson, "small"),
-          btn("导入 JSON 文件", chooseFile, "small"),
-          btn("导出 JSON", exportJson, "small"),
-          btn(
-            "加载默认草稿",
-            () =>
-              safe(async () => {
-                if (!confirm("加载默认配置到草稿？保存前不会生效。")) return;
-                state.draft = (await get("config/defaults")).config;
-                state.invalidJson = {};
-                state.mappingDrafts = {};
-                markDirty();
-                drawConfig();
-              }),
-            "small",
-          ),
-        ) : null,
+    form?subnav:null,
+    timezoneNotice(),
   );
   const backups = state.config.backups || [];
   const restoreSelect = selected("", [
@@ -1996,43 +2486,39 @@ function drawConfig() {
   if (form) {
     drawFields(groupContainer, subnav);
     page.replaceChildren(controls, groupContainer, backupPanel);
-  } else if (!json) {
-    page.replaceChildren(controls,processingFlow(),backupPanel);
   } else {
-    const editor = textarea(
-      JSON.stringify(state.draft, null, 2),
-      markDirty,
-      22,
-      "code",
-    );
-    editor.id = "jsonEditor";
-    editor.spellcheck = false;
-    page.replaceChildren(
-      controls,
-      panel(
-        "完整 JSON 配置",
-        h(
-          "p",
-          { class: "help" },
-          "可直接全选、复制、替换粘贴。保存时检查字段与值；缺少字段使用默认值。未授权的群聊不会被接管。",
-        ),
-        editor,
-      ),
-      backupPanel,
-    );
+    page.replaceChildren(controls,processingFlow(),backupPanel);
   }
 }
 async function renderConfig(force, token) {
   if (force || !state.config) await loadConfig();
+  else if(state.editMode==="form")await ensureConfigDetails();
   if (still(token)) drawConfig();
 }
 
-function showDialog(title, fields, submit, button = "保存") {
+let dialogCloseCallback=null,dialogSerial=0;
+function finishDialogClose(){
+  const callback=dialogCloseCallback;dialogCloseCallback=null;
+  if(callback)callback();
+}
+function closeDialog(){
+  $("dialog").close();finishDialogClose();
+}
+function showDialog(title, fields, submit, button = "保存", options={}) {
   const dlg = $("dialog");
+  if (dlg.open) closeDialog();
+  const serial=++dialogSerial;
+  dlg.className=options.wide?"wide-dialog":"";
+  dialogCloseCallback=options.onClose||null;
   $("dialogTitle").textContent = title;
-  $("dialogBody").replaceChildren(...fields.filter(node=>node!==null&&node!==undefined));
+  const pinned=options.pinned||[],top=$("dialogTop");
+  if(top){top.hidden=!pinned.length;top.replaceChildren(...pinned);}
+  $("dialogBody").replaceChildren(...(!top?pinned:[]),...fields.filter(node=>node!==null&&node!==undefined));
+  $("dialogBody").scrollTop=0;
   $("dialogSubmit").textContent = button;
   $("dialogSubmit").hidden = !submit;
+  $("dialogSubmit").disabled=false;
+  $("dialogCancel").textContent=options.cancelLabel||"取消";
   $("dialogForm").onsubmit = async (e) => {
     e.preventDefault();
     if (!submit) return;
@@ -2040,11 +2526,12 @@ function showDialog(title, fields, submit, button = "保存") {
     b.disabled = true;
     try {
       await submit();
-      dlg.close();
+      if(serial===dialogSerial&&dlg.open)closeDialog();
     } catch (err) {
+      if(serial!==dialogSerial||!dlg.open)return;
       notice(err?.message || String(err), "error");
       const prior = $("dialogError");
-      if (prior) prior.remove();
+      if (prior) prior.remove?.();
       $("dialogBody").prepend(
         h(
           "p",
@@ -2053,10 +2540,9 @@ function showDialog(title, fields, submit, button = "保存") {
         ),
       );
     } finally {
-      b.disabled = false;
+      if(serial===dialogSerial)b.disabled = false;
     }
   };
-  if (dlg.open) dlg.close();
   dlg.showModal();
 }
 function line(title, control, help) {
@@ -2104,7 +2590,7 @@ function filterToolbar(name, extra = []) {
     { class: "toolbar" },
     h("div", { class: "grow" }, sc),
     h("div", { class: "grow" }, q),
-    ...extra,
+    ...(name==="memory"&&extra.length===3?[h("div",{class:"memory-filter-row"},...extra)]:extra),
     btn("查询", go),
   );
 }
@@ -2133,7 +2619,7 @@ async function copyGroupUMO(umo) {
 }
 
 async function groupScenario(scope) {
-  await goToConfig("sessions");
+  await pageChange("config");
   if (state.tab === "config" && state.config?.presets) await editScenario(scope);
 }
 
@@ -2246,30 +2732,59 @@ async function renderUsers(token) {
   const f = filterFor("users");
   const res = await get("users/identities", f);
   if (!still(token)) return;
-  const rows=(res.items||[]).map(r=>identityCard(r,f.scope));
-  page.replaceChildren(
-    panel(
-      "用户档案",
-      h(
-        "p",
-        { class: "help" },
-        "同平台身份自动关联；跨平台账号仅由管理员确认绑定。通用称呼与同人格关系共用，聊天记录和会话权限仍隔离。展开管理账号与会话，认知卡按人格单独查看。",
-      ),
+  state.usersView=readPreference("users_view",["list","cards"],res,"list");
+  const draw=()=>{
+    const cards=state.usersView==="cards";
+    const rows=(res.items||[]).map(r=>cards?identityTile(r,f.scope):identityCard(r,f.scope));
+    const change=view=>{state.usersView=view;writePreference("users_view",view);draw();};
+    page.replaceChildren(panel("用户档案",
+      h("div",{class:"toolbar user-view-toolbar"},
+        iconBtn("list","列表",()=>change("list"),cards?"secondary":"active",true),
+        iconBtn("grid","人物卡片",()=>change("cards"),cards?"active":"secondary",true)),
       filterToolbar("users"),
-      h("div",{class:"identity-list"},rows.length?rows:h("div",{class:"empty"},"没有匹配的用户档案")),
-      pager(f, rows.length, () => pageChange("users")),
-    ),
-  );
+      h("div",{class:cards?"identity-grid":"identity-list"},
+        rows.length?rows:h("div",{class:"empty"},"没有匹配的用户档案")),
+      pager(f,rows.length,()=>pageChange("users"))));
+  };
+  draw();
 }
 
 function membershipName(m) {
   const session = state.sessions.find(s => s.scope === m.scope);
   return sessionLabel(session || m);
 }
-function identityCard(r, selectedScope) {
+function activeIdentityRelations(r) {
+  const active=new Set(r.active_personas||[]);
+  return (r.relationships||[]).filter(rel=>active.has(rel.persona));
+}
+function identityName(r){return r.display_name||(r.name!==r.identity_id?r.name:"未提供昵称");}
+function avatarView(r){
+  const name=identityName(r)||"用户";
+  const fallback=h("span",{class:"avatar-initial","aria-hidden":"true"},Array.from(name)[0]||"?");
+  const holder=h("span",{class:"person-avatar"},fallback);
+  if(typeof r.avatar_url==="string"&&/^https:\/\/(?:[a-z0-9-]+\.)*qlogo\.cn\//i.test(r.avatar_url)){
+    const img=h("img",{src:r.avatar_url,alt:"",loading:"lazy",referrerpolicy:"no-referrer",
+      onload:()=>{fallback.hidden=true;},onerror:()=>{img.hidden=true;fallback.hidden=false;}});
+    holder.append(img);
+  }
+  return holder;
+}
+function identityTile(r, scope) {
+  const name=identityName(r),rels=activeIdentityRelations(r);
+  const platforms=[...new Set([r.platform,...(r.bound_accounts||[]).map(a=>a.platform)].filter(Boolean))];
+  return h("button",{type:"button",class:"person-tile","data-user":r.identity_id,title:"查看 "+name+" 的完整档案",
+    onclick:()=>showDialog("人物档案 · "+name,[identityCard(r,scope,true)],null,"",{wide:true,cancelLabel:"关闭"})},
+    h("div",{class:"person-tile-top"},avatarView(r),h("div",{},h("strong",{},name),h("small",{},platforms.join(" · ")||"未知平台"))),
+    h("div",{class:"person-tile-stats"},badge(fmt((r.bound_accounts||[]).length+1)+" 个账号"),
+      badge(fmt(r.membership_count??r.memberships?.length??0)+" 个会话"),r.blocked_count?badge("有屏蔽","warn"):null),
+    h("div",{class:"person-tile-relations"},rels.length?rels.map(rel=>h("div",{},
+      h("span",{},rel.persona+" · "+rel.familiarity),h("small",{},"近7天 "+fmt(rel.recent_interactions)+" 次"))):
+      h("small",{class:"muted"},r.active_personas?.length?"当前人格暂无互动":"当前人格未确认")));
+}
+function identityCard(r, selectedScope, detail=false) {
   const aliases=[...new Set([...(r.custom_aliases||[]),...(r.historical_aliases||[])])];
   const members=r.memberships||[];
-  const expanded=state.expandedUsers.has(r.identity_id);
+  const expanded=detail||state.expandedUsers.has(r.identity_id);
   const body=h("div",{class:"identity-memberships"},members.map(m=>h("div",
     {class:"identity-membership"+(selectedScope===m.scope?" match":"")},
     h("div",{class:"identity-member-heading"},h("strong",{},membershipName(m)),
@@ -2309,7 +2824,8 @@ function identityCard(r, selectedScope) {
   return h("article",{class:"identity-card","data-user":r.identity_id},
     h("div",{class:"identity-summary"},
       h("div",{class:"identity-person"},
-        h("strong",{},r.display_name||(r.name!==r.identity_id?r.name:"未提供昵称")),
+        detail?avatarView(r):null,
+        h("strong",{},identityName(r)),
         bound.length?badge((bound.length+1)+" 个已关联账号","good"):null,
         h("div",{class:"help"},r.platform||""),
         aliases.length?h("div",{class:"help",title:aliases.join("、")},"别名："+aliases.slice(0,6).join("、")+(aliases.length>6?"…":"")):null),
@@ -2317,9 +2833,13 @@ function identityCard(r, selectedScope) {
         badge(fmt(r.membership_count??total)+" 个会话"),
         h("div",{class:"help"},fmt(r.group_count)+" 群 · "+fmt(r.private_count)+" 私聊"),
         badge(count===0?"无会话屏蔽":count===total?"全部会话屏蔽":"部分会话屏蔽",count===0?"good":count===total?"bad":"warn")),
-      h("div",{class:"identity-relations"},(r.relationships||[]).map(rel=>h("div",{class:"identity-relation"},
+      h("div",{class:"identity-relations"},activeIdentityRelations(r).length?activeIdentityRelations(r).map(rel=>h("div",{class:"identity-relation"},
         h("div",{},h("strong",{},rel.persona||"默认人格")," · ",badge(rel.familiarity||"初识")),
-        h("div",{class:"help"},"累计 "+fmt(rel.interactions)+" 次 · 近7天 "+fmt(rel.recent_interactions)+" 次")))),
+        h("div",{class:"help"},"累计 "+fmt(rel.interactions)+" 次 · 近7天 "+fmt(rel.recent_interactions)+" 次"))):
+        h("small",{class:"muted"},r.active_personas?.length?"当前人格暂无互动":"当前人格未确认"),
+        detail&&(r.relationships||[]).some(rel=>!(r.active_personas||[]).includes(rel.persona))?
+          h("details",{},h("summary",{class:"help"},"历史人格"),(r.relationships||[]).filter(rel=>!(r.active_personas||[]).includes(rel.persona)).map(rel=>
+            h("div",{class:"help"},rel.persona+" · "+rel.familiarity+" · "+fmt(rel.interactions)+" 次"))):null),
       h("div",{class:"actions identity-actions"},
         btn("编辑档案",()=>editGlobalUser(r),"primary small"),toggle,
         btn("认知卡",()=>openIdentityProfile(r),"small"))),
@@ -2383,7 +2903,7 @@ function editPrivateLimit(r) {
   });
 }
 function identityPersonas(r){
-  return [...new Set([...(r.relationships||[]),...(r.profiles||[]),...(r.memberships||[])].map(x=>x.persona).filter(Boolean))];
+  return [...new Set([...(r.active_personas||[]),...[...(r.relationships||[]),...(r.profiles||[]),...(r.memberships||[])].map(x=>x.persona).filter(Boolean)])];
 }
 function openIdentityProfile(r){
   const personas=identityPersonas(r);
@@ -2456,14 +2976,14 @@ function editIdentityProfile(r,persona) {
       item.source_ids?.length?h("small",{class:"help"},"（证据 "+item.source_ids.map(x=>"#"+x).join("、")+"）"):null))):
     h("small",{class:"help"},"暂无认知变化记录。");
   const tabs=h("div",{class:"oc-tabs",role:"group","aria-label":"认知卡人格标签"},identityPersonas(r).map(p=>
-    h("button",{type:"button",class:"button "+(p===persona?"active":"secondary"),"aria-pressed":p===persona,onclick:()=>{
+    h("button",{type:"button",class:"button "+(p===persona?"active":"secondary"),"aria-pressed":p===persona,
+      "aria-label":p,title:(r.active_personas||[]).includes(p)?"当前使用":p,onclick:()=>{
       if(p===persona)return;
       if(generating){notice("正在生成，请等待完成后切换。");return;}
       if(initial!==JSON.stringify({summary,sources,firstImpression,card,changeNote})&&!confirm("当前人格有未保存的认知卡编辑，确认舍弃并切换？"))return;
       editIdentityProfile(r,p);
-    }},p)));
+    }},p,(r.active_personas||[]).includes(p)?h("span",{class:"current-persona","aria-hidden":"true"}," ●"):null)));
   showDialog("认知卡 · "+(r.display_name||r.name),[
-    tabs,
     h("div",{class:"toolbar"},h("strong",{},persona),
       statusPill(existing?.summary?(existing.stale?"来源已变化":"已保存"):"尚未生成",existing?.summary&&!existing.stale?"success":"waiting"),
       existing?.pending?statusPill("有待审核预览","waiting"):null),
@@ -2495,7 +3015,7 @@ function editIdentityProfile(r,persona) {
       first_impression:firstImpression.trim(),card,change_note:changeNote.trim()});
     notice("概述已保存","success");
     if(still(token))await renderUsers(token);
-  });
+  },"保存",{pinned:[tabs]});
 }
 
 function editGlobalUser(r) {
@@ -2724,7 +3244,7 @@ async function renderMemory(token) {
         { class: "toolbar" },
         btn("＋ 手动添加记忆", () => editMemory(null), "primary"),
         btn("人格数据管理", editPersonaMerge, "small"),
-        btn("整理一批", () => runAction("memory_flush", f.scope), "small"),
+        taskButton("整理一批","memory_flush",f.scope,res.actions||{}),
       ),
       filterToolbar("memory", [personFilter,kind, stat]),
       table(
@@ -2741,6 +3261,7 @@ async function renderMemory(token) {
       pager(f, rows.length, () => pageChange("memory")),
     ),
   );
+  followRunningActions(res.actions||{},token);
 }
 async function editPersonaMerge() {
   await safe(async () => {
@@ -3137,7 +3658,7 @@ async function renderLearning(token) {
       h(
         "div",
         { class: "toolbar" },
-        btn("学习一批", () => runAction("style_flush", f.scope)),
+        taskButton("学习一批","style_flush",f.scope,res.actions||{},"secondary"),
       ),
       filterToolbar("learning", [sel]),
       table(
@@ -3147,6 +3668,7 @@ async function renderLearning(token) {
       pager(f, rows.length, () => pageChange("learning")),
     ),
   );
+  followRunningActions(res.actions||{},token);
 }
 function styleAction(r, action, status) {
   const token = state.epoch;
@@ -3202,11 +3724,12 @@ function usageColor(key){
 }
 function usageCategory(row,group){return group==="module"?row.module:row.provider;}
 function dailyUsageChart(res,f,base,rows){
-  const group=f.chartGroup||"provider",metric=f.chartMetric||"tokens",key=f.chartKey||"";
+  const group=f.chartGroup||"provider",hasPrices=base.some(r=>r.cost_cny_estimate!=null);
+  const metric=f.chartMetric==="cost"&&!hasPrices?"tokens":f.chartMetric||"tokens",key=f.chartKey||"";
   const keys=[...new Set(base.map(r=>usageCategory(r,group)))].sort();
   const names=Object.fromEntries(base.map(r=>[usageCategory(r,group),group==="module"?label(r.module):(r.provider_label||r.provider)]));
   const measure=r=>metric==="calls"?Number(r.calls||0):metric==="cost"?Number(r.cost_cny_estimate||0):Number(r.input_other||0)+Number(r.input_cached||0)+Number(r.output||0);
-  const today=res.today||base[0]?.day||new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  const today=res.today||base[0]?.day||new Date(Date.now()+Number(state.timezone.offset_minutes??480)*60000).toISOString().slice(0,10);
   const days=Array.from({length:f.days},(_,i)=>new Date(Date.parse(today+"T00:00:00Z")-(f.days-1-i)*86400000).toISOString().slice(0,10));
   const byDay=Object.fromEntries(days.map(d=>[d,{parts:{},unknown:0,estimated:0}]));
   for(const r of rows){
@@ -3241,8 +3764,9 @@ function dailyUsageChart(res,f,base,rows){
     h("div",{class:"toolbar"},
       selected(group,[["provider","按模型 / Provider"],["module","按功能"]],v=>{f.chartGroup=v;f.chartKey="";pageChange("usage");}),
       selected(key,[["","全部分类"],...keys.map(k=>[k,names[k]||k])],v=>{f.chartKey=v;pageChange("usage");}),
-      selected(metric,[["tokens","Token 总量"],["calls","调用次数"],["cost","估算费用"]],v=>{f.chartMetric=v;pageChange("usage");})),
-    h("p",{class:"help"},days[0]+" 至 "+today+" · 北京时间 · "+unit+" · 点击某日查看分类明细。"+
+      selected(metric,[["tokens","Token 总量"],["calls","调用次数"],...(hasPrices?[["cost","估算费用"]]:[])],v=>{f.chartMetric=v;pageChange("usage");})),
+    h("p",{class:"help"},days[0]+" 至 "+today+" · "+timezoneLabel()+" · "+unit+" · 点击某日查看分类明细。"+
+      (state.timezone.changed?"历史账本按原日界保留。":"")+
       (metric==="cost"?"仅累计已配置单价；未知费用不按0计入。":"无账本记录的日期为0，供应商缺失用量时包含估算。")),
     h("div",{class:"usage-legend"},displayedKeys.map(k=>h("span",{},h("i",{style:"background:"+usageColor(k)}),names[k]||k)),
       !displayedKeys.length?h("span",{},"此范围尚无模型使用记录"):null),
@@ -3292,7 +3816,7 @@ async function renderUsage(token) {
       ),
     );
   page.replaceChildren(
-    panel("今日独立 Token 预算", budgetBars(res.budgets), btn("配置预算",()=>goToConfig("budget"),"small")),
+    panel("今日独立 Token 预算", budgetBars(res.budgets), btn("配置预算",()=>goToConfig("budget"),"small"),timezoneNotice()),
     ...((res.private||[]).length?[panel("今日私聊 Token",
       h("p",{class:"help"},"按统一身份汇总已接管私聊的主聊天与辅助用量。专属额度在用户管理中设置。"),
       table(["统一身份","Token","调用数"],res.private.map(r=>[r.identity_id,fmt(r.tokens),fmt(r.calls)])),
@@ -3300,10 +3824,9 @@ async function renderUsage(token) {
     h(
       "div",
       { class: "cards" },
-      card("合计 Token", fmt(total)),
+      card("合计 Token", fmt(total),estimated?"含自动估算":""),
       card("缓存输入", fmt(cache)),
       card("API 调用", fmt(calls)),
-      card("估算调用", fmt(estimated), "未收到供应商 Token 用量"),
     ),
     panel(
       "用量范围",
@@ -3331,10 +3854,10 @@ async function renderUsage(token) {
     ),
     dailyUsageChart(res,f,base,rows),
     ...((res.media || []).length ? [panel("媒体用量",
-      table(["日期", "能力", "Provider", "用量（含估算）", "成功 / 失败 / 未知 / 取消", "估算费用 CNY"],
+      table(["日期", "能力", "Provider", "用量 / 单位", "成功 / 失败 / 未知 / 取消"],
         res.media.map(row => [row.day, label(row.kind), row.provider,
-          `${fmt(row.used)} ${label(row.unit)} · ${fmt(row.estimated_units)} 估算 · ${fmt(row.pending_units)} 预留`,
-          `${row.success} / ${row.failed} / ${row.unknown} / ${row.cancelled}`, row.cost_cny_estimate ?? "未配置"])),
+          h("div",{},mediaTotal(row),row.pending_units?h("small",{class:"muted"}," · "+fmt(row.pending_units)+" 预留"):null),
+          `${row.success} / ${row.failed} / ${row.unknown} / ${row.cancelled}`])),
     )] : []),
     ...((mediaStatus.jobs || []).length ? [panel("媒体任务状态",
       h("div", {class:"toolbar"}, h("small", {}, "执行与发送状态分开记录；失败/未知后不会自动重试。"),
@@ -3356,9 +3879,8 @@ async function renderUsage(token) {
           "未缓存输入",
           "缓存输入",
           "输出",
-          "估算调用",
+          "总Token",
           "平均耗时",
-          "估算费用 CNY",
         ],
         rows.map((r) => [
           r.day,
@@ -3369,12 +3891,14 @@ async function renderUsage(token) {
           fmt(r.input_other),
           fmt(r.input_cached),
           fmt(r.output),
-          r.estimated,
+          tokenTotal(r),
           `${(r.elapsed_ms / Math.max(1, r.calls) / 1000).toFixed(2)}s`,
-          r.cost_cny_estimate ?? "未配置",
         ]),
       ),
     ),
+    ...(rows.some(r=>r.cost_cny_estimate!=null)?[panel("可选费用估算",h("details",{},
+      h("summary",{},"查看已配置单价的估算明细"),table(["日期","功能","Provider","估算费用 CNY"],
+        rows.filter(r=>r.cost_cny_estimate!=null).map(r=>[r.day,label(r.module),r.provider_label||r.provider,r.cost_cny_estimate]))))]:[]),
   );
 }
 
@@ -3430,7 +3954,7 @@ async function renderLogs(token) {
     if (e.key === "Enter") pageChange("logs");
   });
   const rows = (r.items || []).map((x) => [
-    h("span",{title:x.time},String(x.time||"—").replace("T"," ").replace(/\+08:00$/,"")),
+    h("span",{title:x.time},dt(x.time)),
     badge(
       x.level,
       x.level === "ERROR" ? "bad" : x.level === "WARNING" ? "warn" : "",
@@ -3468,15 +3992,16 @@ async function renderLogs(token) {
         mod,
         h("div", { class: "grow" }, q),
         btn("搜索", () => pageChange("logs")),
-        btn("立即维护", () => runAction("maintenance"), "small"),
+        taskButton("立即维护","maintenance",null,r.actions||{}),
       ),
       table(
-        ["北京时间", "等级", "模块", "事件", "会话短标识", "原因", "统计"],
+        ["时间 · "+timezoneLabel(), "等级", "模块", "事件", "会话短标识", "原因", "统计"],
         rows,
         "logs-table",
       ),
     ),
   );
+  followRunningActions(r.actions||{},token);
 }
 
 function sourceLink(s){
@@ -3525,14 +4050,8 @@ async function renderResearch(token){
     s.reason||"—",
   ]);
   const actions=result.actions||{};
-  const busy=["research_once","research_probe"].some(k=>actions[k]?.state==="running");
-  const start=(name)=>safe(async()=>{
-    await post("action",{name});
-    if(still(token)){
-      await renderResearch(token);
-      notice(name==="research_probe"?"已提交网络检测，不消耗模型 Token；稍后刷新查看结果。":"已提交学习任务；受每日次数和预算约束，请稍后刷新。","success");
-    }
-  });
+  const busy=["research_once","research_probe"].some(k=>activeAction(k,actions));
+  const start=(name)=>runAction(name);
   const actionStatus=["research_once","research_probe"].map(key=>{
     const a=actions[key];
     if(!a)return null;
@@ -3557,6 +4076,7 @@ async function renderResearch(token){
     panel("公开知识笔记",h("div",{class:"toolbar"},h("div",{class:"grow"},q),btn("查询",go)),
       notes.length?notes:h("p",{class:"empty"},"还没有自主学习笔记。"),pager(f,notes.length,()=>pageChange("research"))),
     panel("近期学习任务",table(["时间","人格","来源","主题","状态","原因","Token"],runs)));
+  followRunningActions(actions,token);
 }
 async function renderStickers(token){
   const f=filterFor("stickers");f.limit=18;f.sort||="score";
@@ -3670,9 +4190,13 @@ $("nav").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-module]");
   if (b) openModule(b.dataset.module);
 });
+$("refresh").replaceChildren(icon("refresh"),h("span",{class:"sr-only"},"刷新"));
+$("refresh").setAttribute("aria-label","刷新");$("refresh").setAttribute("title","刷新");
 $("refresh").addEventListener("click", refresh);
-$("dialogClose").addEventListener("click", () => $("dialog").close());
-$("dialogCancel").addEventListener("click", () => $("dialog").close());
+$("dialogClose").replaceChildren(icon("close"));
+$("dialogClose").addEventListener("click", closeDialog);
+$("dialogCancel").addEventListener("click", closeDialog);
+$("dialog").addEventListener("close",()=>{if(!$("dialog").open)finishDialogClose();});
 window.addEventListener?.("scroll", () => { if (activeHelpDismiss) activeHelpDismiss(); }, true);
 window.addEventListener("beforeunload", (e) => {
   if (state.dirty) {

@@ -75,7 +75,7 @@ def model_memory_rows(rows, cfg, blocked):
         people = row["participants"]
         if any(p["blocked"] or p["uid"] in blocked for p in people):
             continue
-        if row["kind"] == "habit" and (not cfg["habits"]["enabled"] or cfg["memory"]["pause_experimental_learning"]):
+        if row["kind"] == "habit" and not cfg["habits"]["enabled"]:
             continue
         r = dict(row)
         fields = ("title", "full_text", "gist", "trace")
@@ -539,9 +539,49 @@ class MemoryService:
         self.learn_lock = asyncio.Lock()
         self.cooldowns = {}
         self.failures = {}
+        self.waiting_reasons = {}
         self.query_cache = OrderedDict()
         self.embed_cursor = {}
         self.embed_lock = asyncio.Lock()
+
+    async def queue_status(self, cfg, budgets):
+        rows = await self.store.call("learning_queue")
+        at = now()
+        result = []
+        aux = budgets.get("auxiliary", {})
+        for row in rows:
+            module, sc = row["module"], row["scope"]
+            settings = cfg["memory" if module == "memory" else "learning"]
+            threshold = settings["batch_messages"]
+            minimum = 1 if module == "memory" else 12
+            due = row["oldest"] + settings["flush_minutes"] * 60
+            urgent = module == "memory" and settings.get("explicit_immediate") and row["urgent"]
+            if not settings["enabled"] or cfg["access"]["mode"] != "active":
+                reason = "功能关闭"
+            elif not allowed(row,cfg) or (row["kind"]=="private" and
+                    (module=="style" or not cfg["memory"]["capture_private"] or not private_whitelisted(row,cfg))):
+                reason = "会话未授权"
+            elif self.cooldowns.get((sc,module),0)>at:
+                reason = self.waiting_reasons.get((sc,module),"等待重试")
+            elif row["n"]>=threshold or urgent or row["n"]>=minimum and at>=due:
+                reason = "等待后台批次"
+                if aux.get("exhausted") or aux.get("background_paused") and not urgent:
+                    reason = "辅助预算限制"
+            elif row["n"]<minimum:
+                reason = "等待最低条数"
+            else:
+                reason = "等待条数或时间"
+            result.append({k:row[k] for k in ("scope","kind","module","n","user_count","oldest","last_success")} |
+                          {"threshold":threshold,"minimum":minimum,"due":due,"reason":reason})
+        return result
+
+    async def _record_batch_success(self, scope, module):
+        try:
+            await self.store.call("set_kv","learning_last:"+module+":"+scope,now())
+        except Exception:
+            # The committed batch is authoritative; a diagnostic write must
+            # not cause a duplicate paid retry.
+            pass
 
     async def learn_once(self, cfg, scope=None, *, force=False, module="memory"):
         settings = cfg["memory"] if module == "memory" else cfg["learning"]
@@ -614,10 +654,11 @@ class MemoryService:
                         await self.store.call(
                             "commit_styles", sc, [], original_ids, False
                         )
+                    await self._record_batch_success(sc,module)
                     return True
                 try:
                     prompt = (
-                        "北京时间："
+                        "当前时间："
                         + stamp()
                         + "\n本批资料（证据编号仅限此处）：\n"
                         + encoded
@@ -627,7 +668,7 @@ class MemoryService:
                         str(settings["max_new_per_batch"]) + " 条。严格模式只保留群独有含义、反复玩梗和独特表达。")
                     if module == "memory":
                         system += "\n不要把机器人/API/插件的临时可用性、媒体测试、调用失败、配置调试或系统故障提取为长期人物记忆。只保存真正有关人的、可持续的事实或共同经历。若候选仅是临时运维状态，标为 record_type=operational（会被拒绝）；没有稳定事实就返回空。"
-                    if module == "memory" and meta["kind"] == "group" and cfg["habits"]["enabled"] and not cfg["memory"]["pause_experimental_learning"]:
+                    if module == "memory" and meta["kind"] == "group" and cfg["habits"]["enabled"]:
                         eligible = {p["ref"]: p["habit_since"] for p in people if p.get("habit_opt_in")
                                     and not p["blocked"] and p["uid"] not in blocked}
                         eligible_ids = sorted({r["ref"] for r in safe if not r["bot"] and r["ref"] in eligible
@@ -655,7 +696,7 @@ class MemoryService:
                         if not cfg["learning"]["affinity_enabled"]:
                             changes = []
                         live = self.config.snapshot()
-                        observations = normalize_habits(data, safe, people, live) if meta["kind"] == "group" and not live["memory"]["pause_experimental_learning"] else []
+                        observations = normalize_habits(data, safe, people, live) if meta["kind"] == "group" and live["habits"]["enabled"] else []
                         if (live["access"]["mode"] != "active" or not live["memory"]["enabled"] or not allowed(meta, live)
                             or meta["kind"]=="private" and (not live["memory"]["capture_private"]
                                 or not private_whitelisted(meta,live))):
@@ -694,14 +735,18 @@ class MemoryService:
                         )
                     self.cooldowns.pop((sc, module), None)
                     self.failures.pop((sc, module), None)
+                    self.waiting_reasons.pop((sc,module),None)
+                    await self._record_batch_success(sc,module)
                     return True
                 except BudgetExceeded:
                     self.cooldowns[(sc, module)] = now() + 300
+                    self.waiting_reasons[(sc,module)] = "预算限制"
                     self.log.emit(module.upper(), "budget_deferred", "DEBUG", scope=sc)
                     return False
                 except Exception as e:
                     failures = self.failures.get((sc, module), 0) + 1
                     self.failures[(sc, module)] = failures
+                    self.waiting_reasons[(sc,module)] = "模型失败，等待重试"
                     self.cooldowns[(sc, module)] = now() + min(
                         3600, 120 * 2 ** min(failures - 1, 5)
                     )

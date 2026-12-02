@@ -36,7 +36,10 @@
             <h1 id="pageTitle">运行总览</h1>
             <p id="pageDesc">回复、记忆与工具统一运行状态</p>
           </div>
-          <button id="refresh" class="button secondary">刷新</button>
+          <button id="refresh" class="button secondary icon-only" title="刷新" aria-label="刷新">
+            <svg viewBox="0 0 24 24" class="ui-icon" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+            <span class="sr-only">刷新</span>
+          </button>
         </header>
         <div id="sectionTabs" class="section-tabs" role="group" aria-label="模块内页面" hidden></div>
         <div id="notice" role="status" class="notice" hidden></div>
@@ -44,11 +47,11 @@
           <div class="loading">正在连接 AstrBot…</div>
         </section>
         <footer>
-          <span id="footerVersion">Fiyu Core</span> · 配置即时生效 · 日志与长期记忆分别管理
+          <span id="footerVersion">Fiyu Core</span> · 日志与长期记忆分别管理
         </footer>
       </main>
     </div>
-    <dialog id="dialog">
+    <dialog id="dialog" aria-labelledby="dialogTitle">
       <form id="dialogForm">
         <div class="dialog-header">
           <h2 id="dialogTitle"></h2>
@@ -61,6 +64,7 @@
             ×
           </button>
         </div>
+        <div id="dialogTop" hidden></div>
         <div id="dialogBody"></div>
         <div class="dialog-actions">
           <button type="button" class="button secondary" id="dialogCancel">

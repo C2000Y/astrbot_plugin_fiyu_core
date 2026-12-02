@@ -6,6 +6,7 @@ import math
 from collections import Counter
 
 from .dota_matches import normalize_match, int_between, API
+from .dota_items import recommendable, purchase_phase
 from .opendota_quota import request_scope, REQUEST_SCOPE, QuotaExceeded
 from .util import atomic_json, now, read_json, stamp
 
@@ -236,7 +237,14 @@ class PublicSamples:
             "checked_at":stamp(self.data["checked_at"]) if self.data.get("checked_at") else "尚未采样",
             "last_error":self.data.get("last_error",""),"last_note":self.data.get("last_note","")}
 
-    def query(self,cfg,index,*,lane=None,hero_id=0,min_games=5,limit=10,patch_id=None,items=False):
+    def query(self,cfg,index,*,lane=None,hero_id=0,min_games=5,limit=None,patch_id=None,items=False,
+              phase="all",sort_by="purchase_rate",raw=False,item_catalog=None,item_aliases=None):
+        limit=limit or (5 if items else 10)
+        item_catalog=item_catalog or {}
+        item_aliases=item_aliases or {}
+        phases=("start","early","mid","late") if raw else ("early","mid","late")
+        if phase!="all":
+            phases=(phase,)
         lane=(0 if items else 2) if lane is None else lane
         rows=[m for m in self.data["matches"] if self._eligible(m,cfg)]
         chosen_patch=patch_id if patch_id is not None else max((m["patch_id"] for m in rows),default=None)
@@ -259,7 +267,16 @@ class PublicSamples:
             for player in qualified:
                 players+=1
                 won=match["radiant_win"]==(player["side"]=="radiant")
-                keys={p["item_key"] for p in player["purchases"]} if items else {player["hero_id"]}
+                if items:
+                    keys=set()
+                    for p in player["purchases"]:
+                        item=p["item_key"]
+                        stage=purchase_phase(p["time_seconds"])
+                        if phase=="overall" or stage in phases:
+                            if recommendable(item,item_catalog.get(item),stage,raw=raw):
+                                keys.add(("overall" if phase=="overall" else stage,item))
+                else:
+                    keys={player["hero_id"]}
                 for key in keys:
                     counts[key]+=1
                     wins[key]+=int(won)
@@ -267,13 +284,29 @@ class PublicSamples:
         for key,games in counts.items():
             if games<min_games:
                 continue
-            label={"item_key":key} if items else index.label(key)
+            if items:
+                stage,item=key
+                aliases=item_aliases.get(item,[])
+                name=next((n for n in aliases if any("\u3400"<=c<="\u9fff" for c in n)),None)
+                label={"phase":stage,"item_key":item,"name":name or item_catalog.get(item,{}).get("name") or item,
+                       "purchase_rate_pct":round(games/max(1,players)*100,2),"denominator":players}
+            else:
+                label=index.label(key)
             out.append({**label,"games":games,"wins":wins[key],"win_rate":round(wins[key]/games*100,2),
                         "pick_share":round(games/max(1,players)*100,2)})
-        out.sort(key=lambda r:(r["win_rate"],r["games"]),reverse=True)
-        return {"source":"opendota_public_local_sample","lane":LANES.get(lane,"全部分路"),"patch_id":chosen_patch,
+        out.sort(key=lambda r:(r["games"],r["win_rate"]) if items and sort_by!="win_rate" else
+                 (r["win_rate"],r["games"]),reverse=True)
+        if items:
+            out=[r for stage in phases for r in [v for v in out if v["phase"]==stage][:limit]]
+        else:
+            out=out[:limit]
+        result={"source":"opendota_public_local_sample","lane":LANES.get(lane,"全部分路"),"patch_id":chosen_patch,
             "matches":len(rows),"eligible_matches":eligible_matches,"eligible_players":players,
             "missing_lane_players":missing_lane,"missing_purchase_players":missing_purchase,
             "missing_lane_matches":missing_lane_matches,"missing_purchase_matches":missing_purchase_matches,
-            "min_games":min_games,"rows":out[:limit],"updated":self.status(cfg)["checked_at"],
-            "limitations":"普通排位lobby_type=7、game_mode=1/22的高分抽样，排除Turbo/未核验旧局。只统计同一已验证patch_id。eligible_matches是实际使用的比赛场数；missing_*_players单位为玩家条数，missing_*_matches单位为比赛场数。分路/购买查询仅用对应字段10人齐全的比赛。lane_role不是1至5号位；物品为曾购买的关联胜率，不是完整出装路线或因果推荐。小样本需谨慎。"}
+            "min_games":min_games,"rows":out,"updated":self.status(cfg)["checked_at"],
+            "limitations":"高分普通排位且同补丁，排除Turbo/未核验旧局。分路/购买查询仅用对应字段10人齐全比赛。missing_*_players为玩家条数，missing_*_matches为比赛场数。分路非1至5号位；物品关联胜率不是完整出装路线或因果推荐。小样本需谨慎。"}
+        if items:
+            result.update(phases=list(phases),sort_by=sort_by,raw=raw,
+                purchase_note="按玩家及阶段去重；分母为全部符合条件并有完整购买日志的英雄玩家（含未打到该阶段者），不是购买事件次数。默认过滤未核实物品类型。")
+        return result

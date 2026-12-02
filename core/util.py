@@ -11,6 +11,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from .clock import app_timezone, clock_day
 
 CN_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 MAX_REPLY_CHARS = 4000
@@ -21,13 +22,11 @@ def now() -> float:
 
 
 def day_key(ts: float | None = None) -> str:
-    return datetime.fromtimestamp(now() if ts is None else ts, CN_TZ).strftime(
-        "%Y-%m-%d"
-    )
+    return clock_day(now() if ts is None else ts)
 
 
 def stamp(ts: float | None = None) -> str:
-    return datetime.fromtimestamp(now() if ts is None else ts, CN_TZ).isoformat(
+    return datetime.fromtimestamp(now() if ts is None else ts, app_timezone()).isoformat(
         timespec="seconds"
     )
 
@@ -152,7 +151,7 @@ def parse_time(value: Any) -> float | None:
     try:
         parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=CN_TZ)
+            parsed = parsed.replace(tzinfo=app_timezone())
         return parsed.timestamp()
     except (ValueError, OverflowError, OSError):
         return None
@@ -227,6 +226,7 @@ _ADAPTER_MARKUP = re.compile(r"(?i)<qqbot-at-user\b[^>]*>|<@!?[\w-]+>|\[CQ:[^\]]
 _DSML_MARKUP = re.compile(r"<\s*/?\s*(?:\|\s*)+dsml\b", re.IGNORECASE)
 _FORMAT_ROW = re.compile(r"^\s*(?:[-+*]\s+|\d{1,9}(?:[.)]\s+|、)|>|[|｜])")
 _HEADING = re.compile(r"^ {0,3}#{1,6}\s")
+_CHAT_HEADING = re.compile(r"^(?:\*\*?\s*)?(?:出门装?|开局|对线期|前期|中期|后期|阵容|天辉|夜魇|BP|选人|禁用|核心装备|补充装备|排名|结论|要点)(?:[（(][^）)\n]{1,35}[）)])?\s*[:：]?\s*(?:\*\*?)?$|^【[^】\n]{1,35}】[:：]?$",re.I)
 _FENCE_PREFIX = re.compile(r"^(?:\s*>\s*)*(?:[ \t]*(?:[-+*]|\d{1,9}[.)])\s+)?[ \t]*")
 _SENTENCE_END = re.compile(r"""(?:[。！？!?；;…]+|(?<!\d)\.(?=\s|$))["'”’）】」』]*""")
 _WORD_BREAK = re.compile(r"[\s，,、]+")
@@ -279,7 +279,7 @@ def _reply_units(text: str):
             continue
         if marker and (marker[1][0] == "~" or "`" not in marker[2]):
             fence = (marker[1][0], len(marker[1]), start, prefix.count(">"))
-        elif _HEADING.match(line):
+        elif _HEADING.match(line) or _CHAT_HEADING.fullmatch(line.strip()):
             yield start, end, "heading"
         elif line.startswith(("    ", "\t")):
             yield start, end, "indent"
@@ -375,10 +375,14 @@ def split_reply(text: str, target: int, max_parts: int, *, on_newline: bool = Tr
         return []
     if max_parts <= 1 or (len(text) <= target and (not on_newline or "\n" not in text)):
         return [text]
+    units=list(_reply_units(text))
+    if len(text)<=target and any(kind=="heading" and _CHAT_HEADING.fullmatch(
+            _HEADING.sub("",text[a:b]).strip()) for a,b,kind in units):
+        return [text]
     target = max(1, target, (len(text) + max_parts - 1) // max_parts)
     cuts, intent = [], set()
     group_start, previous_end, previous = 0, 0, ""
-    for start, end, kind in _reply_units(text):
+    for start, end, kind in units:
         blank = text.count("\n", previous_end, start) > 1
         same_structure = previous == kind and kind in ("indent", "row", "table")
         new_bubble = previous and on_newline and (
@@ -392,12 +396,12 @@ def split_reply(text: str, target: int, max_parts: int, *, on_newline: bool = Tr
         for lo, hi in ranges:
             a, b = start + lo, start + hi
             # Keep a heading or introductory line with the first row of a list.
-            lead = lo == 0 and (previous == "heading" or (previous == "prose" and kind in ("row", "table")))
+            lead = lo == 0 and (previous == "heading" or (previous == "prose" and not blank and kind in ("row", "table")))
             keep_together = lead or (previous == kind and kind in ("indent", "table"))
-            if a > group_start and (new_bubble or (b - group_start > target and not keep_together)):
+            if a > group_start and not lead and (new_bubble or (b - group_start > target and not keep_together)):
                 cuts.append(a)
                 group_start = a
             new_bubble = False
         previous_end, previous = end, kind
-    edges = [0, *_limit_cuts(len(text), cuts, intent, max_parts - 1), len(text)]
+    edges = [0, *_limit_cuts(len(text), cuts, intent & set(cuts), max_parts - 1), len(text)]
     return [part for a, b in zip(edges, edges[1:]) if (part := _trim_blank_lines(text[a:b]))]

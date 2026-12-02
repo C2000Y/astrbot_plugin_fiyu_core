@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 import threading
 from datetime import datetime
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from .budget import legacy_split
+from .clock import Clock, parse_offset, offset_label
+from .billing import BillingError, validate_accounts, legacy_account
 from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
 from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
@@ -19,6 +22,10 @@ class ConfigError(ValueError):
 
 
 DEFAULT_SPLIT_CHARS = 300
+PLATFORM_CHOICES = [
+    ("qq_official", "QQ 官方"), ("qq_official_webhook", "QQ 官方 Webhook"),
+    ("aiocqhttp", "OneBot"), ("weixin_oc", "个人微信（仅私聊）"),
+]
 
 
 def field(key, label, default, desc, *, low=None, high=None, choices=None, widget=None, children=None):
@@ -107,7 +114,7 @@ SCHEMA = [
                 "平台类型",
                 ["qq_official", "qq_official_webhook"],
                 "需要 OneBot 时添加 aiocqhttp；个人微信添加 weixin_oc（仅私聊）。",
-                widget="lines",
+                widget="platform_choices",
             ),
             field(
                 "command_prefixes",
@@ -590,7 +597,6 @@ SCHEMA = [
                 low=5,
                 high=1440,
             ),
-            field("pause_experimental_learning", "暂停自主/表达学习与习惯归纳", True, "暂停实验性自动研究、群表达学习和习惯归纳；普通群聊及私聊记忆继续运行。"),
             field(
                 "explicit_immediate",
                 "明确记住请求优先",
@@ -889,7 +895,7 @@ SCHEMA = [
                 True,
                 "正式运行后，在设定时间检查三个独立来源；今日缺失的来源自动同步，失败时保留已校验数据并间隔重试。不消耗模型 Token。",
             ),
-            field("sync_hour", "北京时间同步小时", 3, "每天到点检查。", low=0, high=23),
+            field("sync_hour", "每日同步小时", 3, "按应用时区每天到点检查。", low=0, high=23),
             field(
                 "existing_snapshots_dir",
                 "旧 Valve 对抗 JSON 快照目录",
@@ -1008,7 +1014,7 @@ SCHEMA = [
         "key": "habits",
         "label": "习惯记忆",
         "fields": [
-            field("enabled", "启用自愿习惯归纳", True, "仅记录同意此项的群友主动分享的兴趣和粗略生活印象；每人可独立开启或撤回。"),
+            field("enabled", "启用自愿习惯归纳", False, "仅记录同意此项的群友主动分享的兴趣和粗略生活印象；每人可独立开启或撤回。"),
             field("min_days", "形成印象的不同日期数", 3, "同一天反复提及只计一次。", low=3, high=15),
             field("window_days", "观察归纳时间窗", 45, "过久观察不参与新习惯推断，不长期保存每日轨迹。", low=14, high=90),
             field("stale_days", "未获新证据的有效期（天）", 30, "超过后归为历史印象，召回不会自动延长有效期。", low=7, high=90),
@@ -1021,8 +1027,8 @@ SCHEMA = [
         "fields": [
             field("enabled", "启用自主学习", False, "正式运行且拥有允许的研究会话时，后台自行选择公开游戏主题；不主动定时发群。"),
             field("session_umo", "研究所属会话 UMO", "", "选填已观察到的授权群聊 UMO，用于选择人格和已有 Provider；空值取最近符合条件的群聊。", widget="group_umo"),
-            field("daily_topics", "每日自主主题数", 1, "0=暂停。以北京时间计；同一任务的重试/备用选题不另占次数，最终失败仍记录一次尝试。已知无可用来源时不发起选题。", low=0, high=10),
-            field("start_hour", "每日最早查阅时间（北京时间）", 12, "后台低优先级；聊天繁忙时让行。", low=0, high=23),
+            field("daily_topics", "每日自主主题数", 1, "0=暂停。按应用时区；同一任务的重试/备用选题不另占次数，最终失败仍记录一次尝试。已知无可用来源时不发起选题。", low=0, high=10),
+            field("start_hour", "每日最早查阅时间", 12, "按应用时区；后台低优先级，聊天繁忙时让行。", low=0, high=23),
             field("interval_minutes", "主题间隔（分钟）", 60, "多主题也按间隔执行，避免集中消耗。", low=15, high=720),
             field("daily_tokens", "自主学习每日 Token 预算", 10000, "本地预估预约与供应商返回用量联合控制；同时受辅助任务预算约束。", low=1000, high=200000),
             field("data_requests", "每次学习任务公开请求上限", 3, "同一任务中公告切换、网络重试、备用选题、比赛详情合计；只访问内置固定接口，不访问模型提供的 URL。", low=1, high=3),
@@ -1231,6 +1237,8 @@ SCHEMA = [
         "key": "logs",
         "label": "日志与运维",
         "fields": [
+            field("timezone_offset", "GMT 时区", "GMT+08:00",
+                  "支持 +8、0、-5、+05:30。改变日界将在两种时区均离开当前统计日后生效，历史日期不重算；固定时差，不自动切换夏令时。", widget="gmt_offset"),
             field(
                 "level",
                 "日志等级",
@@ -1256,7 +1264,21 @@ SCHEMA = [
             ),
         ],
     },
+    {
+        "key": "billing", "label": "余额查询",
+        "fields": [
+            field("accounts","计费账户",[],
+                  "只读 HTTPS 余额接口；与模型 Token 估算分开，按计费账户配置。",widget="billing_accounts"),
+        ],
+    },
 ]
+
+# Retain old import compatibility; the new account list is authoritative.
+for _group in SCHEMA:
+    if _group["key"] == "budget":
+        for _field in _group["fields"]:
+            if _field["key"].startswith("balance_"):
+                _field["legacy"] = True
 
 
 def defaults() -> dict:
@@ -1284,6 +1306,20 @@ def validate(raw: Any) -> dict:
     # Accept old JSON imports and startup files without touching the original
     # on disk. The retired routes are not present in the new effective schema.
     raw = dict(raw)
+    if isinstance(raw.get("memory"), dict):
+        raw["memory"] = dict(raw["memory"])
+        legacy_pause=raw["memory"].pop("pause_experimental_learning", None)
+        if legacy_pause is not None and type(legacy_pause) is not bool:
+            raise ConfigError("旧学习暂停开关不是布尔值")
+        if legacy_pause is True:
+            # The operator selected resuming expression learning only.
+            # Preserve the effective pause of the other two experimental
+            # features even when an older file retained latent true values.
+            for module in ("habits","research"):
+                previous=raw.get(module,{})
+                if not isinstance(previous,dict):
+                    raise ConfigError(module+" 必须是对象")
+                raw[module]={**previous,"enabled":False}
     if isinstance(raw.get("models"), dict):
         raw["models"] = dict(raw["models"])
         for old in ("casual_provider", "casual_context_chars", "deep_provider", "deep_daily_calls"):
@@ -1333,7 +1369,7 @@ def validate(raw: Any) -> dict:
                 raise ConfigError(f"{path} 必须为 {f['choices']} 之一")
             if isinstance(v, str) and len(v) > 16000:
                 raise ConfigError(f"{path} 内容过长")
-            if f.get("widget") in ("lines", "groups", "users"):
+            if f.get("widget") in ("lines", "groups", "users", "platform_choices"):
                 v = bounded_strings(v, path)
             cfg[g["key"]][k] = copy.deepcopy(v)
     a, d, r, m, b = [
@@ -1366,7 +1402,7 @@ def validate(raw: Any) -> dict:
     if "split_on_newline" not in legacy_reply and legacy_reply.get("split_chars") == 150:
         r["split_chars"] = DEFAULT_SPLIT_CHARS
     if any(
-        x not in {"qq_official", "qq_official_webhook", "aiocqhttp", "weixin_oc"}
+        x not in {p[0] for p in PLATFORM_CHOICES}
         for x in a["allowed_platforms"]
     ):
         raise ConfigError("access.allowed_platforms 包含不支持的平台")
@@ -1503,6 +1539,15 @@ def validate(raw: Any) -> dict:
     b["module_call_limits"] = {
         x: b["module_call_limits"].get(x, 0) for x in sorted(allowed_modules)
     }
+    try:
+        accounts=validate_accounts(cfg["billing"]["accounts"])
+        if (b["balance_provider"] and (b["balance_enabled"] or "billing" not in raw)
+                and not any(x["id"]=="legacy-deepseek" for x in accounts)):
+            accounts=validate_accounts([*accounts,legacy_account(b)])
+        cfg["billing"]["accounts"]=accounts
+        b["balance_enabled"]=False
+    except BillingError as exc:
+        raise ConfigError(str(exc)) from None
     if len(b["pricing"]) > 100:
         raise ConfigError("价格映射过多")
     for p, rates in b["pricing"].items():
@@ -1567,9 +1612,25 @@ def validate(raw: Any) -> dict:
                     or ("choices" in spec and value not in spec["choices"])
                     or ("min" in spec and not spec["min"] <= value <= spec["max"])):
                     raise ConfigError(f"会话覆盖 {section}.{key} 无效")
+    try:
+        cfg["logs"]["timezone_offset"] = offset_label(parse_offset(cfg["logs"]["timezone_offset"]))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
     if len(dump(cfg)) > 200000:
         raise ConfigError("配置体积超限")
     return cfg
+
+
+def read_config_json(path):
+    def unique_pairs(pairs):
+        obj={}
+        for k,v in pairs:
+            if k in obj:
+                raise ConfigError("配置 JSON 存在重复键")
+            obj[k]=v
+        return obj
+    with path.open(encoding="utf-8-sig") as f:
+        return json.load(f,object_pairs_hook=unique_pairs)
 
 
 class ConfigStore:
@@ -1577,12 +1638,14 @@ class ConfigStore:
 
     def __init__(self, root: Path):
         self.path = root / "config.json"
+        self.ui_path = root / "ui-preferences.json"
+        self.instance_id = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:20]
         self.backup_dir = root / "config_backups"
         self.lock = threading.RLock()
         self.error = ""
         if self.path.exists():
             try:
-                self.data = validate(read_json(self.path))
+                self.data = validate(read_config_json(self.path))
             except Exception:
                 # Never overwrite a broken file at startup. Safe off mode.
                 self.data = defaults()
@@ -1592,6 +1655,9 @@ class ConfigStore:
         else:
             self.data = defaults()
             atomic_json(self.path, self.data)
+        self.clock = Clock(root / "timezone-state.json")
+        if not self.error:
+            self.clock.set_target(parse_offset(self.data["logs"]["timezone_offset"]))
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -1608,7 +1674,30 @@ class ConfigStore:
                 "schema": SCHEMA,
                 "error": self.error,
                 "backups": self.backups(),
+                "timezone": self.clock.status(),
+                "platform_choices": PLATFORM_CHOICES,
+                "ui_preferences": self.ui_preferences(),
+                "instance_id": self.instance_id,
             }
+
+    def ui_preferences(self):
+        with self.lock:
+            try:
+                data=read_json(self.ui_path)
+                return {k:v for k,v in data.items() if (k=="config_view" and v in ("form","flow")) or
+                        (k=="users_view" and v in ("list","cards"))}
+            except (OSError,ValueError,AttributeError):
+                return {}
+
+    def set_ui_preference(self, key, value):
+        if not ((key=="config_view" and value in ("form","flow")) or
+                (key=="users_view" and value in ("list","cards"))):
+            raise ConfigError("无效界面偏好")
+        with self.lock:
+            result=self.ui_preferences()
+            result[key]=value
+            atomic_json(self.ui_path,result)
+            return result
 
     def backups(self) -> list[str]:
         return [
@@ -1629,6 +1718,7 @@ class ConfigStore:
 
                 shutil.copy2(self.path, self.backup_dir / f"config-{tag}.json")
             atomic_json(self.path, cfg)
+            self.clock.set_target(parse_offset(cfg["logs"]["timezone_offset"]))
             self.data = cfg
             self.error = ""
             for p in sorted(self.backup_dir.glob("config-*.json"), reverse=True)[20:]:
@@ -1638,4 +1728,4 @@ class ConfigStore:
     def restore(self, backup: str, expected: str) -> dict:
         if backup not in self.backups():
             raise ConfigError("配置备份不存在")
-        return self.save(read_json(self.backup_dir / backup), expected)
+        return self.save(read_config_json(self.backup_dir / backup), expected)

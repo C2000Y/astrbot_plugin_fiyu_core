@@ -26,6 +26,7 @@ from .core.media_policy import DASHSCOPE_MODEL_TYPES, native_origin, MIB
 from .core.media_input import checked_size, local_path
 from .core.media_ingress import collect_media, component_sources, is_bot_mention
 from .core.telemetry import BalanceCheckError, ModelFailure
+from .core.avatars import verified_avatar
 from .core.util import clean, contains_dsml, dump, ident, now, plain_reply_text, unsafe_secret
 
 
@@ -103,6 +104,19 @@ class AstrHost:
             "system": cfg["persona"]["fallback_prompt"],
             "examples": [],
         }
+
+    async def current_persona_id(self, umo, platform, cfg):
+        """Admin display only; failures are unknown, not historical guesses."""
+        manager=self.context.persona_manager
+        requested=cfg["persona"]["persona_id"]
+        if requested:
+            return str(requested) if manager.get_persona_v3_by_id(requested) else "fallback:"+requested
+        cm=self.context.conversation_manager
+        cid=await cm.get_curr_conversation_id(umo)
+        conv=await cm.get_conversation(umo,cid) if cid else None
+        ident,selected,_,_=await manager.resolve_selected_persona(
+            umo=umo,conversation_persona_id=getattr(conv,"persona_id",None),platform_name=platform)
+        return str(ident or selected.get("name","default")) if selected else "fallback:"+str(ident or "default")
 
     def info(self, event):
         msgs = list(event.get_messages() or [])
@@ -206,6 +220,13 @@ class AstrHost:
             ext_id = "event-" + ident(
                 str(getattr(event, "created_at", now())) + uid + text, 24
             )
+        sender=getattr(event.message_obj,"sender",None)
+        supplied=[getattr(sender,"avatar_url",None),getattr(sender,"avatar",None)]
+        if isinstance(raw,dict):
+            for obj in (raw.get("sender"),raw.get("author")):
+                if isinstance(obj,dict):
+                    supplied.extend((obj.get("avatar_url"),obj.get("avatar")))
+        avatar=next((url for candidate in supplied if (url:=verified_avatar(platform,candidate))),"")
         return {
             "platform": platform,
             "platform_id": str(event.get_platform_id()),
@@ -216,6 +237,7 @@ class AstrHost:
             "umo": str(event.unified_msg_origin),
             "uid": uid,
             "name": str(event.get_sender_name() or ""),
+            "avatar_url":avatar,
             "self_message": bool(uid and selfid and uid == selfid),
             "ext_id": ext_id,
             "text": text.strip(),
@@ -626,59 +648,27 @@ class AstrHost:
         chain.message(text)
         return await self.context.send_message(umo, chain)
 
+    async def balance_account(self, account):
+        from .core.billing import request_balance
+        p=self.context.get_provider_by_id(account["provider"]) if account["provider"] else None
+        if account["auth"]=="provider" and (not p or not hasattr(p,"get_keys")):
+            raise BalanceCheckError("provider")
+        base=str(getattr(p,"provider_config",{}).get("api_base") or "") if p else ""
+        keys=p.get_keys() if p and account["auth"]=="provider" else ()
+        return await request_balance(account,base,keys[0] if keys else "")
+
     async def balance(self, pid, currency, timeout=20):
+        # Compatibility adapter; use the same bounded, non-redirecting client
+        # as the current configurable balance accounts.
+        from .core.billing import request_balance
         p = self.context.get_provider_by_id(pid)
         if not p or not hasattr(p, "get_keys"):
             raise BalanceCheckError("provider")
-        try:
-            base = urlparse(str(getattr(p, "provider_config", {}).get("api_base") or ""))
-            port = base.port
-        except ValueError:
-            raise BalanceCheckError("endpoint") from None
-        if (
-            base.scheme != "https"
-            or base.hostname != "api.deepseek.com"
-            or port not in (None, 443)
-            or base.username
-            or base.password
-            or base.path.rstrip("/") not in ("", "/v1")
-        ):
-            raise BalanceCheckError("endpoint")
         keys = p.get_keys()
-        if not keys or not keys[0]:
-            raise BalanceCheckError("key")
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=timeout)
-        ) as s:
-            async with s.get(
-                "https://api.deepseek.com/user/balance",
-                headers={"Authorization": "Bearer " + keys[0]},
-                allow_redirects=False,
-            ) as response:
-                if response.status != 200:
-                    raise BalanceCheckError("http", response.status)
-                try:
-                    payload = await response.json()
-                except (aiohttp.ContentTypeError, ValueError):
-                    raise BalanceCheckError("payload") from None
-        if not isinstance(payload, dict) or not isinstance(payload.get("balance_infos"), list):
-            raise BalanceCheckError("payload")
-        for b in payload["balance_infos"]:
-            if not isinstance(b, dict):
-                raise BalanceCheckError("payload")
-            if b.get("currency") == currency:
-                try:
-                    value = float(b["total_balance"])
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    raise BalanceCheckError("payload") from None
-                if not -1e9 < value < 1e9:
-                    raise BalanceCheckError("payload")
-                return {
-                    "amount": value,
-                    "currency": currency,
-                    "available": bool(payload.get("is_available")),
-                }
-        raise BalanceCheckError("currency")
+        account={"id":"legacy-deepseek","name":"DeepSeek","provider":pid,
+                 "parser":"deepseek","endpoint":"/user/balance","unit":currency}
+        base=str(getattr(p,"provider_config",{}).get("api_base") or "")
+        return await request_balance(account,base,keys[0] if keys else "",timeout)
 
     def sticker_persona(self,ident,cfg):
         if ident.startswith("fallback:"):

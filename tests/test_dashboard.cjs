@@ -255,7 +255,7 @@ async function main() {
       if(await group.getAttribute("aria-current")!=="page"||name==="config"||name==="relay")await group.click();
       if(name==="relay"){
         await page.locator(".category-picker select").selectOption("access");
-        await page.getByPlaceholder("搜索名称、字段、描述…").fill("");
+        await page.getByPlaceholder("搜索模块、分区、功能…").fill("");
         await page.getByRole("button",{name:"查看最近转达记录",exact:true}).click();
         return;
       }
@@ -266,7 +266,7 @@ async function main() {
     await page.getByText("今日收到消息", { exact: true }).waitFor();
     assert.equal(await page.locator("#nav button").count(),6);
     await openTab("config");
-    const search = page.getByPlaceholder("搜索名称、字段、描述…");
+    const search = page.getByPlaceholder("搜索模块、分区、功能…");
     await search.waitFor();
     const help = page.locator(".field .help-trigger").first();
     assert.equal(await page.locator(".help-trigger[title]").count(),0);
@@ -310,22 +310,20 @@ async function main() {
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
     await page.setViewportSize({width:1280,height:900});
     await page.emulateMedia({colorScheme:"light"});
-    // Hide invalid JSON through a search filter; it must still block saving.
-    await search.fill("budget.pricing");
-    // Searching the field key or human description is supported; "pricing" is the actual key.
-    await search.fill("pricing");
-    await page.locator(".field textarea").fill("{broken");
+    // Hide an invalid structured field through a search; it must block saving.
+    await search.fill("budget.module_call_limits");
+    await page.locator(".field input[type=number]").first().fill("1.5");
     await category.selectOption("system");
     await search.fill("日志保留天数");
     await page.getByText("logs.retention_days", { exact: true }).waitFor();
     await page.locator("#saveConfig").click();
     await page
-      .getByText("以下字段格式不完整或无效：budget.pricing", { exact: true })
+      .getByText("以下字段格式不完整或无效：budget.module_call_limits", { exact: true })
       .waitFor();
     assert.equal(await page.evaluate(() => window.__mock.calls.length), 0);
     await category.selectOption("");
-    await search.fill("pricing");
-    await page.locator(".field textarea").fill("{}");
+    await search.fill("budget.module_call_limits");
+    await page.locator(".field input[type=number]").first().fill("0");
     await search.fill("日志保留天数");
     assert.equal(await page.locator(".field").count(), 1);
     await page.locator(".field input[type=number]").fill("20");
@@ -340,12 +338,15 @@ async function main() {
     valid.access.mode = "observe";
     valid.access.allowed_groups = ["group-test"];
     await editor.fill("{broken");
-    await page.locator("#saveConfig").click();
+    await page.locator("#dialogSubmit").click();
+    await page.locator("#dialogError").waitFor();
     assert.equal(await page.evaluate(() => window.__mock.calls.length), 0);
     await editor.fill(JSON.stringify(valid, null, 2));
+    await page.locator("#dialogSubmit").click();
+    await page.locator("#dialog").waitFor({state:"hidden"});
     await page.locator("#saveConfig").click();
     await page
-      .getByText("配置已保存并生效（旧配置已备份）。", { exact: true })
+      .getByText("配置已保存（旧配置已备份）。", { exact: true })
       .waitFor();
     assert.equal(
       await page.evaluate(() => window.__mock.state.config.logs.retention_days),
@@ -356,7 +357,7 @@ async function main() {
       "observe",
     );
     await openTab("users");
-    await page.getByText("ID：user-test", { exact: true }).waitFor();
+    await page.locator(".identity-card").first().waitFor();
     await page.getByRole("button", { name: "展开会话", exact: true }).first().click();
     await page.getByRole("button", { name: "会话设置", exact: true }).first().click();
     await page.locator("#dialog").waitFor();

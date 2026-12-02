@@ -37,8 +37,8 @@ def safe_activity(value):
 
 def coarse_period(ts):
     from datetime import datetime
-    from .util import CN_TZ
-    h = datetime.fromtimestamp(ts, CN_TZ).hour
+    from .util import app_timezone
+    h = datetime.fromtimestamp(ts, app_timezone(ts)).hour
     return "morning" if 6 <= h < 12 else "afternoon" if 12 <= h < 18 else "evening" if 18 <= h < 24 else "night"
 
 

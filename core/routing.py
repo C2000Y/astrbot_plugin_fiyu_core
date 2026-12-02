@@ -31,8 +31,9 @@ STATS = re.compile(r"胜率|登场率|出场率|选取率|禁用率|ban率|克�
 DOTA_PATCH = re.compile(r"(?<![A-Za-z0-9_.])\d{1,2}\.\d{2}(?:[a-z](?![A-Za-z0-9_.])|(?=\s*(?:补丁|版本|改动|更新|影响)))|(?:刀塔|dota|英雄).{0,20}(?:补丁|版本|更新)", re.I)
 PATCH_IMPACT = re.compile(r"影响|受益|加强|削弱|增强|谁.{0,6}(?:变强|变弱)|涨跌|强度变化")
 MATCHUP = re.compile(r"同队|队友|对抗|搭档|配合|搭配|对位|对比|比较|组合",re.I)
-DOTA = re.compile(r"刀塔|dota\s*2?|英雄|技能|装备|神杖|魔晶|大招|先天|天赋|补刀|bp\b|野区|肉山|段位|公开比赛|施法|驱散|无视减益免疫|中立物品|中路|中单", re.I)
-DOTA_SAMPLES = re.compile(r"出装|购买(?:时间|顺序)|职业(?:赛|比赛|联赛)|阵容|\bbp\b|中路|中单|分路", re.I)
+DOTA = re.compile(r"刀塔|dota\s*2?|英雄|技能|装备|出装|神杖|魔晶|大招|先天|天赋|补刀|bp\b|野区|肉山|段位|公开比赛|职业比赛|战队|比赛战绩|比赛.{0,5}战绩|施法|驱散|无视减益免疫|中立物品|中路|中单", re.I)
+ITEM_BUILD = re.compile(r"出装|(?:常见|常用|热门|主流|常出|推荐).{0,8}装备|装备.{0,8}(?:购买|频次|常用|推荐|思路)|最常.{0,8}(?:买|出|购买)|购买(?:时间|顺序|频次|次数|率)|(?:怎么|如何|应该|先|出什么).{0,8}(?:出装|出装备|出什么装备)|(?:出门|前期|中期|后期).{0,8}(?:出什么|装备|出装)",re.I)
+DOTA_SAMPLES = re.compile(r"出装|购买(?:时间|顺序|频次|次数|率)|职业(?:赛|比赛|联赛)|战绩|阵容|\bbp\b|中路|中单|分路", re.I)
 TECH = re.compile(r"\b(?:sap|abap|sql|python|api|json|java|astrbot|http|idoc|wms|edi)\b|报错|接口|代码|文档|配置|脚本|字段|日志", re.I)
 REQUEST = re.compile(r"怎么样|能不能|可不可以|有没有|如何|怎么|为何|有何|为什么|什么|多少|谁|哪些|哪个|哪位|是否|查|搜|看一下|看看|看下|解释|告诉|确认|核实|帮我|真的假的|对不对|[？?]", re.I)
 LOOKUP = re.compile(r"查(?:一下|下|找|询|证)?|搜(?:一下|下|索)?|核实|确认一下|数据|资料|百科|统计|具体数值|是多少|多少钱|最新消息|帮我看看|解释",re.I)
@@ -71,6 +72,15 @@ def alias_topic(text, aliases):
     return False
 
 
+def dota_lookup_intent(focus,text,aliases):
+    # A single bounded omission retry is reserved for unambiguous,
+    # data-seeking hero equipment questions, not advice or casual chat.
+    return (bool(ITEM_BUILD.search(focus) and
+                 re.search(r"最常|频次|次数|常见|常用|主流|统计|查|数据",text))
+            and not re.search(r"本地|高分|分路|中路|中单|胜率|段位",text)
+            and alias_topic(focus,{"heroes":(aliases or {}).get("heroes",{})}))
+
+
 def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
     """Return selected groups and whether the request has an unresolved domain."""
     wanted = set()
@@ -78,7 +88,7 @@ def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
     is_tech = bool(TECH.search(focus))
     is_dota = dota_enabled and bool(DOTA.search(focus) or DOTA_PATCH.search(focus) or alias_topic(focus, aliases))
     is_stats = dota_enabled and bool(STATS.search(focus) or is_dota and
-                                    (MATCHUP.search(focus) or DOTA_SAMPLES.search(focus) or PATCH_IMPACT.search(focus)))
+                                    (MATCHUP.search(focus) or DOTA_SAMPLES.search(focus) or ITEM_BUILD.search(focus) or PATCH_IMPACT.search(focus)))
     # "吃饭了吗？" is still a question, so don't silently ignore it, but
     # doesn't need an entire dictionary of statistics and business schemas.
     simple_social = bool(SOCIAL_QUESTION.search(text)) and not (is_tech or is_dota or is_stats or LOOKUP.search(text) or MEMORY.search(text))
@@ -142,6 +152,8 @@ class ToolPlan:
                 self.selected.add("vision_read")
         self.can_expand = self.enabled and can_expand
         self.ask = ask
+        self.item_lookup = bool(direct and dota_lookup_intent(focus,text,aliases) and
+                                "dota_stats" in self.available)
 
     def visible(self):
         names = set().union(*(self.groups[g] for g in self.selected)) if self.selected else set()
@@ -209,10 +221,12 @@ DOMAIN_RULES = {
     "dota_stats": (
         "Dota自身胜率/排名/比较使用 get_hero_stats/rank_hero_stats/compare_hero_stats。"
         "胜率涨跌、版本影响、谁受益/受损优先 get_dota_trends，不要逐个猜英雄；全英雄涨跌极值可用 order=both 和 days=1。"
-        "未指定段位省略分组参数（OpenDota 公开样本）；明确段位用 bracket，Valve周原始统计才用 rank_chunk/week。对抗/同队用 get_dota_matchups。",
+        "未指定段位省略分组参数（OpenDota 公开样本）；明确段位用 bracket，Valve周原始统计才用 rank_chunk/week。对抗/同队用 get_dota_matchups。"
+        "英雄常见装备、购买频次、出装思路明确时直接查询 query_dota_item_builds，默认一次 phase=all、limit=5；只有明确问出门装才单独 phase=start。除非明确要原始全量数据，不打开 raw。按分路/高分局用 query_dota_lane_sample；职业战队战绩用 query_dota_pro_matches。",
         "完整5v5样本按选取场次加权应接近50%，不是简单平均。不拿条件胜率冒充全体。缺样本不换口径冒充，stale=true 不称最新；日期为观察日，未核实的段位映射不猜。"
         "版本影响结合真实补丁公告与同期趋势，优先简明列出几个最显著变化；滚动抓取差异不是严格补丁因果，更新太新时明确未积累足够样本。"
-        "部分对阵快照的空值保持未知，不补旧数据或跨 rank 取数。职业阵容、BP 和购买频次只代表工具所标样本范围，缺失的分层或精确样本量不要推断。",
+        "部分对阵快照的空值保持未知，不补旧数据或跨 rank 取数。职业阵容、BP 和购买频次只代表工具所标样本范围，缺失的分层或精确样本量不要推断。"
+        "购买次数可以超过100，不是购买率；只有带实际有效分母的本地样本才可报百分比。默认列前中后期的核心装备方向，短标题与内容同段、每阶段最多几件，不重复口径说明。",
     ),
     "dota_info": (
         "Dota技能、装备与版本优先用结构化资料。宽泛版本问题先查 query_dota_patch 综述，再结合趋势、挑选重要改动；避免重复同一失败查询。"

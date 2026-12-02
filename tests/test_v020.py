@@ -225,6 +225,7 @@ class DevelopmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(accepted,[])
 
     async def test_habits_cross_days_dedup_opt_out_and_no_physical_tracking(self):
+        self.update("habits",enabled=True)
         t=now()
         a=self.ingest(self.group,"alice","晚上打Dota","a",ts=t-5*86400)
         self.assertEqual(self.commit_habit(self.group,a),[])
@@ -262,7 +263,7 @@ class DevelopmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM habit_observations").fetchone()[0],0)
 
     async def test_habit_learning_reuses_existing_batch_and_consent(self):
-        self.update("memory",pause_experimental_learning=False)
+        self.update("habits",enabled=True)
         t=now()
         a=self.ingest(self.group,"alice","晚上玩Dota","a",ts=t-4*86400)
         self.authorize_habit(self.group,"alice",t-5*86400)

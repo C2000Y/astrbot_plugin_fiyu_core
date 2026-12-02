@@ -213,7 +213,7 @@ class DailyLog:
                     "At", "AtAll", "Plain", "Record", "Video", "Image", "File", "Reply", "Poke", "Attachment")]
             elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome",
                        "backend", "media_type", "platform", "session_kind", "container", "codec",
-                       "association", "link_state", "mode"):
+                       "association", "link_state", "mode", "groups"):
                 entry[k] = clean(v, 120)
         with self.lock:
             self.recent.append(entry)

@@ -28,7 +28,7 @@ async function main(){
       const presets={revision:"presets1",templates:raw.templates,items:[],modules:raw.modules,session_modules:raw.session_modules};
       const session={scope:"abc001",kind:"group",location:"g1",platform:"qq_official",platform_id:"bot",umo:"bot:GroupMessage:g1",persona:"大肥鱼",group_display_name:"测试群"};
       const sessions=[session,{...session,scope:"abc002",persona:"大肥鱼-独立"}];
-      const user={name:"小蓝",uid:"u1",display_name:"小蓝",identity_id:"Gtest",platform:"qq_official",revision:1,
+      const user={name:"小蓝",uid:"u1",display_name:"小蓝",identity_id:"Gtest",platform:"qq_official",revision:1,active_personas:["大肥鱼-独立"],
         membership_count:2,group_count:2,private_count:0,blocked_count:0,memberships:sessions.map(s=>({...s,uid:"u1",name:"小蓝",ref:"U1"})),
         relationships:sessions.map(s=>({persona:s.persona,familiarity:"常聊",interactions:1,recent_interactions:1})),
         profiles:[{persona:"大肥鱼",revision:1,summary:"喜欢鲸鱼",card:{facts:["鲸鱼"]},history:[]},
@@ -92,7 +92,8 @@ async function main(){
     const mobile=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"horizontal overflow in "+await page.locator("#pageTitle").textContent());
     await exact("今日模型用量 · 2026-12-02").waitFor();
     assert.equal(await exact("合格排位").count(),0);
-    await btn("查看外部数据").click();
+    assert.equal(await btn("查看外部数据").count(),0);
+    await nav("learning").click();await leaf("external").click();
     await exact("高分排位 · 本地抽样").waitFor();
     assert.equal(await leaf("external").getAttribute("aria-pressed"),"true");
     await nav("config").click();
@@ -102,9 +103,13 @@ async function main(){
     assert.ok(await page.locator(".config-subnav button").count()>0);
     await field("decision.attention_cooldown_seconds").locator("input").fill("33");
     await btn("处理流程").click();
-    await exact("消息处理流程 · 当前配置草稿").waitFor();
+    await exact("消息处理流程").waitFor();
     assert.ok((await page.locator(".flow-layout").textContent()).includes("结束冷却 33 秒"));
-    await page.locator(".flow-node").filter({hasText:"固定关注窗口 / 独立冷却"}).click();
+    await page.locator(".flow-node").filter({hasText:"关注窗口 / 冷却 / 动态采样"}).click();
+    assert.equal(await dlg.locator('[data-field="decision.attention_cooldown_seconds"] input').inputValue(),"33");
+    await page.locator("#dialogCancel").click();
+    await btn("列表配置").click();
+    await page.locator(".category-picker select").selectOption("conversation");
     assert.equal(await field("decision.attention_cooldown_seconds").locator("input").inputValue(),"33");
     await btn("场景预设与会话覆盖").click();
     await dlg.waitFor();
@@ -132,9 +137,10 @@ async function main(){
     await page.waitForFunction(()=>document.querySelector(".usage-legend")?.textContent.includes("读空气"));
     await nav("people").click();
     await btn("认知卡").click();
-    assert.equal(await dfield("概述").locator("textarea").inputValue(),"喜欢鲸鱼");
-    await dlg.getByRole("button",{name:"大肥鱼-独立",exact:true}).click();
     assert.equal(await dfield("概述").locator("textarea").inputValue(),"喜欢刀塔");
+    await dlg.getByRole("button",{name:"大肥鱼",exact:true}).click();
+    assert.equal(await dfield("概述").locator("textarea").inputValue(),"喜欢鲸鱼");
+    await dlg.getByRole("button",{name:/大肥鱼-独立/}).click();
     await page.locator("#dialogSubmit").click();
     await page.waitForFunction(()=>window.__fixture.calls.some(c=>c.path==="users/identity/profile"&&c.body.persona==="大肥鱼-独立"));
     await nav("stickers").click();
@@ -148,8 +154,8 @@ async function main(){
     await mobile();
     await nav("operations").click();await exact("每日用量趋势").waitFor();await mobile();
     await nav("learning").click();await leaf("external").click();await exact("高分排位 · 本地抽样").waitFor();await mobile();
-    await nav("config").click();await btn("处理流程").click();await exact("消息处理流程 · 当前配置草稿").waitFor();await mobile();
-    await btn("可视化配置").click();await page.locator(".category-picker select").selectOption("access");
+    await nav("config").click();await btn("处理流程").click();await exact("消息处理流程").waitFor();await mobile();
+    await btn("列表配置").click();await page.locator(".category-picker select").selectOption("access");
     await btn("查看最近转达记录").click();await exact("最近转达记录（不展示私聊正文）").waitFor();await mobile();
     assert.deepEqual(errors,[]);
     console.log("v0.3.8 Chromium: overview, external data, static flow, drafts/presets, daily stacks, persona tabs, stickers, relay and mobile widths passed.");

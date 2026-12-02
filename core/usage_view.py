@@ -19,19 +19,18 @@ def priced(rows,cfg,labels=None):
 def today_models(cfg,rows,day,labels=None):
     labels=labels or {};m=cfg["models"];r=cfg["reply"];mem=cfg["memory"]
     active=cfg["access"]["mode"]=="active";running=cfg["access"]["mode"]!="off"
-    paused=mem["pause_experimental_learning"]
     catalog={
         "reply":(active,m["chat_provider"],"会话当前聊天模型"),
         "decision":(running and cfg["decision"]["enabled"],m["decision_provider"] or m["chat_provider"],"会话当前聊天模型"),
         "memory":(active and mem["enabled"],m["memory_provider"] or m["chat_provider"],"会话当前聊天模型"),
-        "style":(active and cfg["learning"]["enabled"] and not paused,
+        "style":(active and cfg["learning"]["enabled"],
                  m["style_provider"] or m["memory_provider"] or m["chat_provider"],"会话当前聊天模型"),
         "vision":(active and r["image_enabled"],m["vision_provider"],"未配置"),
         "vision_observe":(active and r["image_enabled"] and r["vision_strategy"]=="full" and bool(r["vision_observe_daily_calls"]),
                           m["vision_provider"],"未配置"),
         "ocr":(active and r["image_enabled"] and bool(m["ocr_provider"]),m["ocr_provider"],"未独立配置（视觉账本）"),
         "embedding":(active and mem["enabled"],m["embedding_provider"],"未配置（词法回查）"),
-        "research":(active and cfg["research"]["enabled"] and not paused and bool(cfg["research"]["daily_topics"]),
+        "research":(active and cfg["research"]["enabled"] and bool(cfg["research"]["daily_topics"]),
                     m["research_provider"] or m["memory_provider"] or m["chat_provider"],"会话当前聊天模型"),
         "sticker_collect":(active and cfg["stickers"]["collect_enabled"],
                            cfg["stickers"]["provider"] or m["vision_provider"],"未配置"),
@@ -49,20 +48,6 @@ def today_models(cfg,rows,day,labels=None):
                         budget_pool=budget_pool(module),enabled=True,route_state="尚未调用" if pid or fallback.startswith("会话") else fallback,
                         calls=0,failures=0,input_other=0,input_cached=0,output=0,estimated=0,
                         cost_cny_estimate=0 if pid in cfg["budget"]["pricing"] else None))
-    # A configured experimental function can be paused without being erased
-    # from the administrator's view of today's configured capabilities.
-    for module,configured in (("style",cfg["learning"]["enabled"]),("research",cfg["research"]["enabled"])):
-        if not (running and paused and configured):
-            continue
-        found=[r for r in res if r["module"]==module]
-        if found:
-            for r in found:r["route_state"]="当天曾用 · 当前实验功能暂停"
-        else:
-            _,pid,fallback=catalog[module]
-            res.append(dict(day=day,module=module,provider=pid,provider_label=labels.get(pid,pid) if pid else fallback,
-                            budget_pool=budget_pool(module),enabled=False,route_state="实验功能暂停",
-                            calls=0,failures=0,input_other=0,input_cached=0,output=0,estimated=0,
-                            cost_cny_estimate=0 if pid in cfg["budget"]["pricing"] else None))
     return sorted(res,key=lambda r:(r["module"],r["provider"]))
 
 

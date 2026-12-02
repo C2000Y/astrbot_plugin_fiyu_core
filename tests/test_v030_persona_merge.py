@@ -190,6 +190,9 @@ class PersonaMergeTests(unittest.TestCase):
         self.assertEqual(self.target_memories()[0]["title"], "落后批次的事实")
 
     def test_revoking_target_consent_after_import_removes_only_target_habit(self):
+        cfg=self.config.snapshot()
+        cfg["habits"]["enabled"]=True
+        self.config.save(cfg,self.config.revision())
         for meta in (self.old, self.new):
             self.store.set_habit_consent(meta["scope"], "test-alice", True)
         with self.store.connection() as db:

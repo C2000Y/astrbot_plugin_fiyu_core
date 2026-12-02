@@ -113,7 +113,7 @@ const context = vm.createContext({ document, Node: NodeFixture, window: { AstrBo
 const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js"), "utf8");
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 vm.runInContext(source.slice(0, beforeBoot) + `
-showDialog = (title, fields, submit) => { $("dialog").open = true; globalThis.dialog = {title, fields:fields.filter(n=>n!==null&&n!==undefined), submit}; };
+showDialog = (title, fields, submit, button, options={}) => { $("dialog").open = true; globalThis.dialog = {title, fields:[...(options.pinned||[]),...fields.filter(n=>n!==null&&n!==undefined)], submit, options}; };
 globalThis.ui = { state, pageChange, drawConfig, renderUsers, renderOverview };
 `, context);
 
@@ -157,13 +157,15 @@ async function main() {
   // Scenarios button is an independent top entry
   assert.ok(findNode(p, n => n.tag === "button" && n.textContent === "场景预设与会话覆盖"));
 
-  // Switch to JSON mode -> JSON actions appear here
-  ui.state.editMode = "json";
-  ui.drawConfig();
+  // JSON has its own dialog; the current config view remains active.
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="JSON 编辑").fire("click");
   p = ids.get("page");
-  for (const required of ["复制完整 JSON", "导入 JSON 文件", "导出 JSON", "加载默认草稿"]) {
-    assert.ok(findNode(p, n => n.tag === "button" && n.textContent === required), "Missing JSON button: " + required);
+  assert.equal(ui.state.editMode,"form");
+  assert.equal(context.dialog.title,"JSON 编辑");
+  for (const required of ["复制 JSON", "导入 JSON", "导出 JSON", "加载默认草稿"]) {
+    assert.ok(findNode({children:context.dialog.fields}, n => n.tag === "button" && n.textContent === required), "Missing JSON button: " + required);
   }
+  ids.get("dialog").open=false;
 
   // 2. UI-01: Async probe state transitions (yellow未检测 -> blue检测中 -> green连接成功), duplicate click guard, independent FFmpeg/FFprobe badges.
   ui.state.editMode = "form";

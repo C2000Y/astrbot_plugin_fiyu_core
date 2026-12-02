@@ -131,7 +131,8 @@ class AttentionTests(IsolatedAsyncioTestCase):
     async def test_private_memory_continues_while_experimental_learning_paused(self):
         meta=private_meta()
         row=add_message(self.engine.store,meta,"alice","我喜欢蓝鲸","private-fact",name="小蓝")
-        self.assertTrue(self.engine.config.snapshot()["memory"]["pause_experimental_learning"])
+        self.assertFalse(self.engine.config.snapshot()["habits"]["enabled"])
+        self.assertNotIn("pause_experimental_learning",self.engine.config.snapshot()["memory"])
         def extract(prompt,system,kwargs):
             self.assertNotIn("额外输出 habits",system)
             return json.dumps({"memories":[{"subject":row["ref"],"kind":"profile","key":"whale_interest",
@@ -314,7 +315,7 @@ class CognitionAndMemoryTests(IsolatedAsyncioTestCase):
         self.assertEqual(validate(cfg)["memory"]["flush_minutes"],1440)
         cfg["memory"]["flush_minutes"]=90
         self.assertEqual(validate(cfg)["memory"]["flush_minutes"],90)
-        self.assertTrue(cfg["memory"]["pause_experimental_learning"])
+        self.assertNotIn("pause_experimental_learning",cfg["memory"])
 
 
 class PublicSampleTests(IsolatedAsyncioTestCase):

@@ -11,6 +11,8 @@ from astrbot.api.web import json_response, request
 
 from .core.budget import budget_pool
 from .core.config import ConfigError, defaults
+from .core.clock import clock_scope
+from .core.billing import public_reason
 from .core.engine import Engine
 from .core.groups import GroupDirectory, group_names, group_ref, named_directory, session_names
 from .core.memory import manual_proposal
@@ -116,6 +118,8 @@ class FiyuCore(Star):
             "external_data": (self.api_external_data, "GET"),
             "config": (self.api_config, "GET"),
             "config/defaults": (self.api_defaults, "GET"),
+            "config/validate": (self.api_validate_config, "POST"),
+            "ui/preferences": (self.api_ui_preferences, "POST"),
             "config/save": (self.api_save_config, "POST"),
             "config/restore": (self.api_restore_config, "POST"),
             "config/presets": (self.api_presets, "GET"),
@@ -155,10 +159,15 @@ class FiyuCore(Star):
             "usage": (self.api_usage, "GET"),
             "logs": (self.api_logs, "GET"),
             "action": (self.api_action, "POST"),
+            "action/status": (self.api_action_status, "GET"),
+            "billing/test": (self.api_billing_test, "POST"),
         }
         for path, (fn, method) in endpoints.items():
+            async def wrapped(fn=fn):
+                with clock_scope(self.engine.config.clock if self.engine else None):
+                    return await fn()
             self.context.register_web_api(
-                f"/{PLUGIN_NAME}/{path}", fn, [method], f"Fiyu Core {path}"
+                f"/{PLUGIN_NAME}/{path}", wrapped, [method], f"Fiyu Core {path}"
             )
 
     @staticmethod
@@ -274,6 +283,26 @@ class FiyuCore(Star):
 
     async def api_defaults(self):
         return json_response({"config": defaults()})
+
+    async def api_validate_config(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        from .core.config import validate
+        try:
+            obj=await self.body()
+            return json_response({"ok":True,"config":await asyncio.to_thread(validate,obj.get("config"))})
+        except (ValueError,TypeError) as exc:
+            return fail(exc if isinstance(exc,ValueError) else "配置格式错误")
+
+    async def api_ui_preferences(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            obj=await self.body()
+            prefs=await asyncio.to_thread(self.engine.config.set_ui_preference,obj.get("key"),obj.get("value"))
+            return json_response({"ok":True,"ui_preferences":prefs})
+        except (ValueError,TypeError,OSError):
+            return fail("界面偏好保存失败")
 
     async def api_save_config(self):
         if not self.ready():
@@ -407,16 +436,33 @@ class FiyuCore(Star):
         cfg = info["config"]
         private = {r["identity_id"]:r for r in await self.engine.store.call("private_usage_rows",day_key())}
         access = cfg["access"]
+        selected_scope=self.q("scope")
+        active={}
+        if hasattr(self.engine.host,"current_persona_id"):
+            # Framework persona lookup, once per actual UMO, not a model call.
+            sessions={m["umo"]:m for item in items for m in item.get("memberships",[])
+                      if not selected_scope or m["scope"]==selected_scope}
+            semaphore=asyncio.Semaphore(8)
+            async def resolve(m):
+                async with semaphore:
+                    try:
+                        return m["umo"], await self.engine.host.current_persona_id(m["umo"],m["platform"],cfg)
+                    except Exception:
+                        return m["umo"], None
+            active=dict(await asyncio.gather(*(resolve(m) for m in list(sessions.values())[:200])))
         for item in items:
             for member in item.get("memberships", []):
                 member.update(group_names(member, cfg))
             gid=item["identity_id"]
+            members=[m for m in item.get("memberships",[]) if not selected_scope or m["scope"]==selected_scope]
+            item["active_personas"]=sorted({active[m["umo"]] for m in members if active.get(m["umo"])})
+            item["active_personas_known"]=bool(members) and all(active.get(m["umo"]) for m in members)
             item["private_budget"] = {
                 "used":private.get(gid,{}).get("tokens",0), "override":access["private_user_overrides"].get(gid),
                 "limit":access["private_user_overrides"].get(gid,access["private_user_daily_tokens"]),
                 "enabled":access["private_open"] or access["private_limits_enabled"],
                 "config_revision":info["revision"]}
-        return json_response({"items":items})
+        return json_response({"items":items,"ui_preferences":info["ui_preferences"],"instance_id":info["instance_id"]})
 
     async def api_identity_link(self):
         if not self.ready():
@@ -571,7 +617,7 @@ class FiyuCore(Star):
             self.qint("offset", 0, 0, 1000000),
             self.qint("limit", 60, 1, 150),
         )
-        return json_response({"items": items})
+        return json_response({"items": items,"actions":{k:v for k,v in self.engine.actions.items() if k=="memory_flush"}})
 
     async def api_legacy_preview(self):
         if not self.ready():
@@ -730,7 +776,7 @@ class FiyuCore(Star):
             self.qint("offset", 0, 0, 1000000),
             self.qint("limit", 80, 1, 200),
         )
-        return json_response({"items": rows})
+        return json_response({"items": rows,"actions":{k:v for k,v in self.engine.actions.items() if k=="style_flush"}})
 
     async def api_style_action(self):
         if not self.ready():
@@ -765,11 +811,11 @@ class FiyuCore(Star):
             {
                 "items": rows,
                 "today":day_key(),
-                "timezone":"Asia/Shanghai (UTC+8)",
+                "timezone":self.engine.config.clock.status(),
                 "budgets": budgets,
                 "media": await self.engine.media.overview(self.qint("days", 15, 1, 90)),
                 "private": await self.engine.store.call("private_usage_rows",day_key()),
-                "note": "用量由 Provider 返回；缺失/embedding 为估算，价格为手动配置的估算，非账单。",
+                "note": "用量由 Provider 返回，缺失时自动估算。",
             }
         )
 
@@ -777,8 +823,7 @@ class FiyuCore(Star):
         if not self.ready():
             return fail("插件未就绪", 503)
         try:
-            return json_response(
-                await asyncio.to_thread(
+            data=await asyncio.to_thread(
                     self.engine.log.list,
                     self.q("day"),
                     self.q("level"),
@@ -786,7 +831,8 @@ class FiyuCore(Star):
                     self.q("q"),
                     self.qint("limit", 300, 1, 2000),
                 )
-            )
+            return json_response({**data,"timezone":self.engine.config.clock.status(),
+                "actions":{k:v for k,v in self.engine.actions.items() if k=="maintenance"}})
         except ValueError as e:
             return fail(e)
 
@@ -799,6 +845,36 @@ class FiyuCore(Star):
             scope = obj.get("scope") or None
             if scope and not await self.engine.store.call("get_session", scope):
                 raise ValueError("会话不存在")
-            return json_response({"ok": self.engine.start_action(name, scope)})
+            accepted=self.engine.start_action(name,scope)
+            action=self.engine.actions.get(name,{})
+            if not accepted and action.get("state")!="running":
+                return fail("当前操作未启用或不可执行")
+            return json_response({"ok":True,"accepted":accepted,"action":action})
         except ValueError as e:
             return fail(e)
+
+    async def api_action_status(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        name=self.q("name")
+        ident=self.q("id")
+        if ident:
+            entry=self.engine.action_history.get(ident)
+            return json_response(entry[1] if entry and entry[0]==name else {"state":"unknown"})
+        action=self.engine.actions.get(name)
+        if not action or ident and action.get("id")!=ident:
+            return json_response({"state":"unknown"})
+        return json_response(action)
+
+    async def api_billing_test(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            obj=await self.body()
+            if self.engine.balance_lock.locked():
+                return fail("已有余额查询任务，请稍后")
+            async with self.engine.balance_lock:
+                result=await self.engine.test_balance_account(obj.get("account"))
+            return json_response({"ok":True,**result})
+        except Exception as exc:
+            return fail(public_reason(exc))

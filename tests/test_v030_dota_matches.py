@@ -7,7 +7,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from astrbot_plugin_fiyu_core.core.dota_details import hero_result
 from astrbot_plugin_fiyu_core.core.dota_knowledge import patch_history
 from astrbot_plugin_fiyu_core.core.dota_matches import (
-    API, ITEMS, PATCHES, PHASES, PRO_LIST, PRO_MATCH, DotaMatches, normalize_list,
+    API, ITEMS, PATCHES, PHASES, PRO_LIST, PRO_MATCH, TEAMS, DotaMatches, normalize_list,
 )
 from astrbot_plugin_fiyu_core.core.engine import Engine
 from astrbot_plugin_fiyu_core.core.util import now
@@ -34,6 +34,9 @@ class SampleTests(IsolatedAsyncioTestCase):
         }
         for i in range(5):
             self.responses[PRO_MATCH + str(self.mid - i)] = self.detail(self.mid - i)
+        self.responses[TEAMS]=[{"team_id":11,"name":"Team A","tag":"TA"}]
+        self.responses[TEAMS+"/11/matches"]=[{**self.summary(self.mid-i),"radiant":True,
+            "opposing_team_name":"Team B","opposing_team_id":22} for i in range(5)]
         self.matches = DotaMatches(self.root, self.fetch, Log())
 
     def summary(self, mid):
@@ -67,7 +70,7 @@ class SampleTests(IsolatedAsyncioTestCase):
     async def test_pro_filters_bound_detail_scan_and_cache_safe_evidence(self):
         sample = await self.matches.pro({}, team="Team A", patch="7.42", include_draft=True)
         self.assertCountEqual(self.calls, [
-            PRO_LIST, PATCHES, *(PRO_MATCH + str(mid) for mid in range(self.mid - 2, self.mid + 1))
+            TEAMS,TEAMS+"/11/matches", PATCHES, *(PRO_MATCH + str(mid) for mid in range(self.mid - 2, self.mid + 1))
         ])
         self.assertEqual(sample["source_sample_count"], 5)
         self.assertEqual(sample["sample_count"], 3)
@@ -78,6 +81,8 @@ class SampleTests(IsolatedAsyncioTestCase):
         self.assertTrue(sample["rows"][0]["draft_full_lineup"])
         self.assertNotIn("account_id", repr(sample))
         self.assertNotIn("purchases", repr(sample))
+        self.assertEqual(sample["team_source"],"team_matches")
+        await self.matches.pro({})
         reopened = DotaMatches(self.root, self.fetch, Log())
         self.calls.clear()
         cached = await reopened.cached_pro_sample()

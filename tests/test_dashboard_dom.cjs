@@ -225,7 +225,7 @@ async function main() {
   await until(() => $(".cards"));
   tab("config");
   await until(() => $("#saveConfig"));
-  const search = $('input[placeholder="搜索名称、字段、描述…"]');
+  const search = $('input[placeholder="搜索模块、分区、功能…"]');
   fill(search,"记忆");
   assert.ok($("#page").textContent.includes("models.memory_provider"));
   const category=$(".category-picker select");
@@ -239,19 +239,19 @@ async function main() {
   category.value="";
   category.dispatchEvent(new w.Event("change",{bubbles:true}));
   const paths=[...doc.querySelectorAll(".field .key")].map(k=>k.textContent);
-  assert.deepEqual(paths.sort(),raw.schema.flatMap(g=>g.fields.flatMap(f=>
-    f.children?.length ? f.children.map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
-  fill(search, "budget.pricing");
-  await until(() => $(".field textarea"));
-  fill($(".field textarea"), "{broken");
+  assert.deepEqual(paths.sort(),raw.schema.flatMap(g=>g.fields.filter(f=>!f.legacy).flatMap(f=>
+    f.children?.length ? f.children.filter(c=>!c.backend||c.backend===f.default.backend).map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
+  fill(search, "budget.module_call_limits");
+  await until(() => $(".field input[type=number]"));
+  fill($(".field input[type=number]"), "1.5");
   fill(search, "logs.retention_days");
   assert.equal(doc.querySelectorAll(".field").length, 1);
   $("#saveConfig").click();
-  await until(() => $("#notice").textContent.includes("budget.pricing"));
+  await until(() => $("#notice").textContent.includes("budget.module_call_limits"));
   assert.equal(calls.length, 0);
-  fill(search, "pricing");
-  assert.equal($(".field textarea").value, "{broken");
-  fill($(".field textarea"), "{}");
+  fill(search, "budget.module_call_limits");
+  assert.equal($(".field input[type=number]").value, "1.5");
+  fill($(".field input[type=number]"), "0");
   fill(search, "日志保留天数");
   fill($(".field input[type=number]"), "20");
   btn("JSON 编辑").click();
@@ -261,10 +261,11 @@ async function main() {
   newcfg.access.mode = "observe";
   newcfg.access.allowed_groups = ["test-group"];
   fill($("#jsonEditor"), "{broken");
-  $("#saveConfig").click();
+  $("#dialogForm").dispatchEvent(new w.Event("submit",{bubbles:true,cancelable:true}));
   await until(() => !$("#notice").hidden);
   assert.equal(calls.length, 0);
   fill($("#jsonEditor"), JSON.stringify(newcfg, null, 2));
+  await submit();
   $("#saveConfig").click();
   await until(
     () => cfg.revision === "2" && $("#modeText").textContent === "观察模式",
@@ -301,7 +302,7 @@ async function main() {
   await until(()=>$(".category-picker select"));
   $(".category-picker select").value="access";
   $(".category-picker select").dispatchEvent(new w.Event("change",{bubbles:true}));
-  fill($('input[placeholder="搜索名称、字段、描述…"]'),"");
+  fill($('input[placeholder="搜索模块、分区、功能…"]'),"");
   btn("查看最近转达记录").click();
   await until(()=>$("#page").textContent.includes("受控转达"));
   tab("usage");

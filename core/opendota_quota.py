@@ -30,8 +30,9 @@ class QuotaExceeded(HTTPFailure):
 
 
 class OpenDotaQuota:
-    def __init__(self, root):
+    def __init__(self, root, log=None):
         self.path = root / "opendota-quota.sqlite3"
+        self.log=log
         with sqlite3.connect(self.path) as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS requests(ts REAL,background INTEGER,url TEXT);
                 CREATE INDEX IF NOT EXISTS request_ts ON requests(ts);
@@ -124,12 +125,14 @@ class OpenDotaQuota:
         async with self.lock:
             cached=self.cache.get(url)
             if cached and cached[0]>now():
+                if self.log:self.log.emit("DOTA","opendota_cache_hit","DEBUG")
                 return cached[1]
             task=self.inflight.get(url)
             owner=task is None
             if owner:
                 async def run():
                     await asyncio.to_thread(self.reserve,cfg,url)
+                    if self.log:self.log.emit("DOTA","opendota_http_request","DEBUG")
                     return await request()
                 task=asyncio.create_task(run())
                 self.inflight[url]=task
@@ -142,6 +145,8 @@ class OpenDotaQuota:
                         while len(self.cache)>128:
                             self.cache.pop(next(iter(self.cache)))
                 task.add_done_callback(completed)
+            elif self.log:
+                self.log.emit("DOTA","opendota_coalesced","DEBUG")
         try:
             result=await asyncio.shield(task)
             return result
