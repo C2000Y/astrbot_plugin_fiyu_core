@@ -774,6 +774,25 @@ td.num {
 .progress.bad i {
   background: var(--bad);
 }
+.budget-pool { border:1px solid var(--line); border-radius:9px; padding:12px; margin:10px 0; }
+.budget-pool-title { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
+.budget-pool small { color:var(--muted); line-height:1.6; }
+.group-list { display:grid; gap:12px; margin-top:12px; }
+.group-card { min-width:0; padding:14px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
+.group-card-head { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+.group-card-head .grow { flex:1; min-width:140px; }
+.group-card-head h3 { margin:0 0 4px; color:var(--head); overflow-wrap:anywhere; }
+.group-card small { display:block; color:var(--muted); margin-top:4px; overflow-wrap:anywhere; }
+.group-identifiers { display:grid; grid-template-columns:minmax(75px,auto) minmax(0,1fr); align-items:center; gap:7px 12px; font-size:12px; }
+.group-identifiers > span:nth-child(odd) { color:var(--muted); }
+.group-identifiers .mono { overflow-wrap:anywhere; min-width:0; }
+.group-identifiers .toolbar { margin:0; }
+.group-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(100px,1fr)); gap:8px; margin:14px 0; }
+.group-metric { border:1px solid var(--line); border-radius:8px; padding:9px 10px; background:var(--bg); }
+.group-metric strong { font-size:17px; font-variant-numeric:tabular-nums; }
+.group-media { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:12px 0; }
+.group-personas h4 { margin:14px 0 8px; }
+.group-scope-actions { margin:0; gap:4px; }
 footer {
   margin-top: 22px;
   color: var(--muted);

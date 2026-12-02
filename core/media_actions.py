@@ -35,12 +35,29 @@ class MediaDefinition:
                            "required": list(self.required), "additionalProperties": False},
         }
 
+    def feedback(self, args, *, inputs_ready=False):
+        """Describe the actual planned operation, without provider internals."""
+        task = {"capability": self.kind, "operation": self.operation,
+                "inputs_ready": bool(inputs_ready)}
+        for key in ("prompt", "question", "text"):
+            value = args.get(key)
+            if isinstance(value, str) and not contains_dsml(value) and not unsafe_secret(value):
+                task["request"] = value.strip()[:400]
+                break
+        if self.kind == "image":
+            count = args.get("count", 1)
+            if type(count) is int and 1 <= count <= MAX_UNITS["image"]:
+                task["count"] = count
+        if args.get("media_type") in ("auto", "audio", "video"):
+            task["media_type"] = args["media_type"]
+        return task
+
 
 def text_arg(description, maximum=1000, minimum=1):
     return {"type": "string", "description": description, "minLength": minimum, "maxLength": maximum}
 
 
-ACK = text_arg("符合人格的一句简短开始回应，仅表示开始/尝试，不表示已完成；由插件在额度检查后发送。", 100, 0)
+ACK = text_arg("根据本工具的实际完整任务内容，用人格说一句简短开始陈述。插件仅在原图/内容/权限及额度检查通过后发送；不再追问、不索要素材、不表示已经完成。需要澄清时不要提交该工具。", 100, 0)
 DRAW = {
     "prompt": text_arg("可实际生成的具体画面提示词。依据本人明确需求；只在本人授权自由发挥时由你决定主题。"),
     "count": {"type": "integer", "minimum": 1, "maximum": MAX_UNITS["image"],

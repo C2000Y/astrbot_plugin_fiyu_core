@@ -46,7 +46,9 @@ const i18n = {
   memory: "记忆学习",
   style: "语言学习",
   vision: "视觉理解",
-  reply_casual: "角色闲聊", reply_deep: "深度回答", ocr: "文字识别",
+  reply_casual: "角色闲聊（历史）", reply_deep: "深度回答（历史）", ocr: "文字识别",
+  chat: "主聊天", auxiliary: "辅助任务", unauthorized: "未授权", unobserved: "尚未观察",
+  platform_disabled: "平台未授权",
   image: "绘图与编辑", stt: "语音识别", tts: "语音合成", omni: "音视频理解",
   images: "张", seconds: "秒", characters: "字符", tokens: "Token",
 
@@ -112,6 +114,7 @@ const names = {
   overview: ["运行总览", "回复、记忆与工具统一运行状态"],
   config: ["配置中心", "可视化设置和同一份 JSON 配置"],
   users: ["用户管理", "一个真实 ID 对应一个人物档案，会话规则与人格关系分别维护"],
+  groups: ["群聊管理", "同一群聊共用名称，按人格查看会话、成员、统计与权限"],
   memory: ["记忆管理", "分层记忆、语义要旨、原始证据和历史版本"],
   learning: ["语言学习", "表达方式与黑话审核，独立于核心人格"],
   research: ["自主学习", "公开游戏见闻、主观看法、证据与每日预算"],
@@ -124,7 +127,7 @@ const names = {
 const modules = {
   overview: ["overview"],
   config: ["config"],
-  people: ["users", "memory"],
+  people: ["users", "groups", "memory"],
   learning: ["learning", "research"],
   relay: ["relay"],
   operations: ["usage", "logs"],
@@ -322,11 +325,25 @@ function table(headers, rows, extraClass = "") {
     ),
   );
 }
+function groupDisplay(row) {
+  return row.group_display_name || row.group_name || (!row.uid && row.kind === "group" ? row.display_name : "") || "";
+}
+function sessionLabel(row, persona = true) {
+  if (!row) return "—";
+  const location = row.location || row.scope || "—";
+  const name = groupDisplay(row);
+  const title = row.kind === "group" ? (name && name !== location ? name : "群聊") : "私聊";
+  return [title, location, ...(persona && row.persona ? [row.persona] : [])].join(" · ");
+}
 function scopeName(id) {
-  const s = state.sessions.find((x) => x.scope === id);
-  return s
-    ? `${s.kind === "group" ? (s.display_name || s.group_name || "群") : "私聊"} · ${s.location} · ${s.persona}`
-    : id || "—";
+  let s = state.sessions.find((x) => x.scope === id);
+  // Logs deliberately store only a short scope prefix. Resolve it only when
+  // the prefix is unique; never guess another group's identity.
+  if (!s && typeof id === "string" && id.length === 12) {
+    const matches = state.sessions.filter(x => x.scope.startsWith(id));
+    if (matches.length === 1) s = matches[0];
+  }
+  return s ? sessionLabel(s) : id || "—";
 }
 async function refreshSessions() {
   state.sessions = (await get("sessions")).items || [];
@@ -345,7 +362,7 @@ function scopeSelect(value, change, all = true) {
 function filterFor(name) {
   return (state.filters[name] ||= { q: "", scope: "", offset: 0, limit: 60 });
 }
-function pager(f, count, fn) {
+function pager(f, count, fn, total = null) {
   return h(
     "div",
     { class: "pager" },
@@ -359,11 +376,11 @@ function pager(f, count, fn) {
       },
       "small",
     ),
-    `第 ${1 + Math.floor(f.offset / f.limit)} 页 · ${count} 条`,
+    `第 ${1 + Math.floor(f.offset / f.limit)} 页 · ${count} 条${total === null ? "" : " / 共 " + fmt(total) + " 条"}`,
     btn(
       "下一页",
       () => {
-        if (count >= f.limit) {
+        if (total === null ? count >= f.limit : f.offset + count < total) {
           f.offset += f.limit;
           fn();
         }
@@ -409,6 +426,7 @@ function pageChange(tab, force = false) {
     if (tab === "overview") await renderOverview(token);
     else if (tab === "config") await renderConfig(force, token);
     else if (tab === "users") await renderUsers(token);
+    else if (tab === "groups") await renderGroups(token);
     else if (tab === "memory") await renderMemory(token);
     else if (tab === "learning") await renderLearning(token);
     else if (tab === "research") await renderResearch(token);
@@ -439,8 +457,22 @@ async function runAction(name, scope) {
   });
 }
 
+function budgetBars(budgets) {
+  return ["chat", "auxiliary"].filter(key => budgets?.[key]).map(key => {
+    const pool = budgets[key];
+    const ratio = pool.limit > 0 ? (pool.used + pool.reserved) / pool.limit : 0;
+    const state = pool.disabled ? "池已停用" : pool.exhausted ? "额度已用完" : pool.background_paused ? "后台已暂停" : pool.limit === 0 ? "不限" : "正常";
+    return h("div", {class:"budget-pool"},
+      h("div", {class:"budget-pool-title"}, h("strong",{},label(key)),
+        badge(state, pool.exhausted ? "bad" : pool.background_paused ? "warn" : "good")),
+      h("div", {class:"muted"}, `${fmt(pool.used)} / ${pool.limit < 0 ? "停用" : pool.limit === 0 ? "不限" : fmt(pool.limit)} Token`),
+      pool.limit > 0 ? h("div", {class:"progress " + (pool.exhausted ? "bad" : pool.background_paused ? "warn" : "")},
+        h("i",{style:`width:${Math.min(100,ratio*100)}%`})) : null,
+      h("small",{},`在途预留 ${fmt(pool.reserved)}${pool.remaining === null ? "" : " · 剩余 " + fmt(pool.remaining)}`));
+  });
+}
 async function renderOverview(token) {
-  const s = await get("overview");
+  const [s] = await Promise.all([get("overview"), refreshSessions().catch(() => [])]);
   if (!still(token)) return;
   modeText(s.mode);
   setVersion(s.version);
@@ -464,7 +496,7 @@ async function renderOverview(token) {
     card(
       "今日 Token",
       fmt(usage.tokens),
-      s.budget ? `预算 ${fmt(s.budget)}` : "无每日硬预算",
+      s.budgets ? `主聊天 ${fmt(s.budgets.chat?.used)} · 辅助 ${fmt(s.budgets.auxiliary?.used)}` : "主聊天与辅助任务分池",
     ),
     card(
       "正在处理",
@@ -491,30 +523,17 @@ async function renderOverview(token) {
             "观察模式只记录允许的会话并模拟回复决策，不发送消息、不自动学习。现有 AstrBot 回复链仍会运行。",
           )
         : null;
-  const ratio = s.budget ? usage.tokens / s.budget : 0;
   const budget = h(
     "div",
     { class: "panel" },
     h("h2", {}, "Token 预算 · " + s.today),
-    h(
-      "p",
-      { class: "muted" },
-      s.budget
-        ? `${fmt(usage.tokens)} / ${fmt(s.budget)}（${(ratio * 100).toFixed(1)}%）`
-        : `今日 ${fmt(usage.tokens)} Token，未设置上限。`,
-    ),
-    h(
-      "div",
-      {
-        class: "progress " + (ratio >= 1 ? "bad" : ratio >= 0.8 ? "warn" : ""),
-      },
-      h("i", { style: `width:${Math.min(100, ratio * 100)}%` }),
-    ),
+    budgetBars(s.budgets),
     h(
       "p",
       { class: "help" },
-      "接近软预算先延后后台学习。用量缺失时以明确标记的估算记入预算；实际供应商账单可能不同。",
+      "两池独立计数。辅助池接近软预算时暂缓后台学习；主聊天不会借用辅助额度。用量缺失时按估算计入。",
     ),
+    btn("配置预算", () => goToConfig("budget"), "small"),
     btn("查看完整用量", () => pageChange("usage"), "small"),
   );
   const dotaEnabled = s.dota?.state !== "已关闭";
@@ -626,11 +645,11 @@ async function renderOverview(token) {
       h("p", {}, `${label(s.embedding.state)} · ${s.embedding.provider || "未选择 Provider"} · 已索引 ${fmt(s.embedding.indexed)} · 待处理 ${fmt(s.embedding.pending)}`),
       s.embedding.max_texts ? h("p", {class: "help"}, `每次最多 ${s.embedding.max_texts} 条 · 维度 ${s.embedding.dimension || "待验证"}`) : null,
       table(["会话", "已索引", "待处理", "故障", "下次重试"],
-        (s.embedding.scopes || []).map(x => [x.scope, fmt(x.indexed), fmt(x.pending), label(x.error_kind), x.retry_at || "—"])),
+        (s.embedding.scopes || []).map(x => [scopeName(x.scope), fmt(x.indexed), fmt(x.pending), label(x.error_kind), x.retry_at || "—"])),
     )] : []),
     ...((s.decision_activity || []).length ? [panel("群聊活跃度",
       table(["会话", "活动档位", "有效采样率", "近期发言人数"],
-        s.decision_activity.map(x => [x.scope, label(x.activity), `${(100 * x.probability).toFixed(1)}%`, fmt(x.speakers)])),
+        s.decision_activity.map(x => [scopeName(x.scope), label(x.activity), `${(100 * x.probability).toFixed(1)}%`, fmt(x.speakers)])),
     )] : []),
 
     panel(
@@ -717,7 +736,9 @@ async function saveConfig() {
       state.invalidJson = {};
       state.mappingDrafts = {};
       modeText(r.config.access.mode);
-      state.mediaStatus = await get("media/status").catch(() => state.mediaStatus);
+      [state.mediaStatus, state.directory] = await Promise.all([
+        get("media/status").catch(() => state.mediaStatus), get("directory").catch(() => state.directory),
+      ]);
       if (still(token)) {
         notice("配置已保存并生效（旧配置已备份）。", "success");
         drawConfig();
@@ -813,7 +834,7 @@ function optBinding(group, field, value, change) {
 function directoryOptions(kind) {
   const directory = state.directory || {};
   const rows = directory.sessions?.length ? directory.sessions : state.sessions;
-  const labels = state.draft?.access?.group_labels || {};
+  const labels = state.draft?.access?.group_labels;
   if (kind === "users" || kind === "user_id") {
     return (directory.users || []).map(row => ({
       value: row.id, label: (row.name || "未命名用户") + " · " + row.id + " · " + (row.platform_id || row.platform || ""),
@@ -821,10 +842,11 @@ function directoryOptions(kind) {
     }));
   }
   return (rows || []).filter(row => kind === "session_umo" || row.kind === "group").map(row => {
-    const name = labels[row.umo] || row.display_name || row.group_name ||
-      (row.kind === "group" ? "未命名群聊" : ((directory.users || []).find(u => u.id === row.location)?.name || "私聊"));
+    const name = row.kind === "group" ? ((labels ? labels[row.umo] : row.custom_name) || row.group_name ||
+        row.relay_aliases?.[0] || (row.name_source === "custom" && labels ? "" : groupDisplay(row)) || "未命名群聊") :
+      ((directory.users || []).find(u => u.id === row.location && (!row.platform_id || u.platform_id === row.platform_id))?.name || "私聊");
     return {value: row.umo || row.location, raw: kind === "groups" ? row.location : "",
-      label: name + " · " + row.location + " · " + (row.platform_id || row.platform || "")};
+      label: name + " · " + row.location + " · " + (row.platform_id || row.platform || "") + (row.observed === false ? "（尚未观察）" : "")};
   });
 }
 
@@ -889,14 +911,12 @@ function directoryPicker(kind, value, update, multiple = false) {
   return h("div", {class:"directory-picker"}, list, h("div", {class:"directory-inputs"}, search, select), custom);
 }
 
-function groupMappingEditor(value, update, mode, path) {
+function relayMappingEditor(value, update, path) {
   const outer = h("div", {class:"group-mappings"});
-  const rows = state.mappingDrafts[path] || Object.entries(value || {}).map(([key, v]) =>
-    mode === "labels" ? {name:v, umo:key} : {name:key, umo:v});
+  const rows = state.mappingDrafts[path] || Object.entries(value || {}).map(([key, v])=>({name:key, umo:v}));
   function commit() {
     state.mappingDrafts[path] = rows;
-    const entries = rows.filter(r => r.name.trim() && r.umo).map(r =>
-      mode === "labels" ? [r.umo, r.name.trim()] : [r.name.trim(), r.umo]);
+    const entries = rows.filter(r => r.name.trim() && r.umo).map(r=>[r.name.trim(), r.umo]);
     const duplicate = new Set(entries.map(x => x[0])).size !== entries.length;
     if (duplicate || entries.length !== rows.length) state.invalidJson[path] = "映射未填写完整或重复";
     else delete state.invalidJson[path];
@@ -904,7 +924,7 @@ function groupMappingEditor(value, update, mode, path) {
   }
   function draw() {
     outer.replaceChildren(...rows.map((row, idx) => h("div", {class:"binding group-mapping"},
-      h("label", {}, mode === "labels" ? "群聊备注" : "转达别名",
+      h("label", {}, "转达别名",
         input(row.name, v => { row.name = v; commit(); }, "例如 刀塔群")),
       directoryPicker("group_umo", row.umo, v => { row.umo = v; commit(); }),
       btn("移除", () => { rows.splice(idx, 1); commit(); draw(); }, "small danger"))),
@@ -1024,8 +1044,10 @@ function fieldControl(group, f, parent = null) {
   if (f.widget === "kb_bindings") return kbEditor(clone(val), update);
   if (["groups","users","group_umo","session_umo","user_id"].includes(f.widget))
     return directoryPicker(f.widget, val, update, f.type === "array");
-  if (f.widget === "group_labels" || f.widget === "relay_groups")
-    return groupMappingEditor(val, update, f.widget === "group_labels" ? "labels" : "relay", fieldPath(group,f,parent));
+  if (f.widget === "group_labels") return h("div", {class:"toolbar"},
+    h("small",{},`已维护 ${Object.keys(val || {}).length} 个群聊名称`), btn("前往群聊管理", () => pageChange("groups"), "small"));
+  if (f.widget === "relay_groups")
+    return relayMappingEditor(val, update, fieldPath(group,f,parent));
   if (f.widget?.endsWith("_provider") || f.widget === "persona")
     return optBinding(group, f, val, update);
   if (f.choices)
@@ -1202,15 +1224,15 @@ function drawFields(container) {
   if (!container.children.length)
     container.append(h("p", { class: "empty" }, "没有匹配的配置字段"));
 }
-async function editScenario() {
+async function editScenario(initialScope = "") {
   await refreshSessions();
   const presets = state.config.presets || {};
   const presetNames = {quiet: "安静熟人群", normal: "普通聊天群", busy: "高流量群", questions: "问答为主"};
   const scopeChoices = [["", "全局配置"], ...(state.sessions || []).map(item => [
-    item.scope, `${item.kind === "private" ? "私聊" : "群聊"} · ${item.location} · ${item.persona}`,
+    item.scope, sessionLabel(item),
   ])];
   const preview = h("div");
-  const scope = selected("", scopeChoices, refresh);
+  const scope = selected(initialScope, scopeChoices, refresh);
   const preset = selected("", [["", "选择预设"], ...Object.keys(presets).map(key => [key, presetNames[key] || key])], refresh);
   const names = {ordinary_check_probability: "普通采样率", dynamic_enabled: "动态采样",
     max_unsolicited_replies: "主动回复次数", unsolicited_gap_seconds: "主动回复间隔"};
@@ -1473,6 +1495,138 @@ function filterToolbar(name, extra = []) {
   );
 }
 
+const groupSources = {custom:"自定义名称", platform:"平台群名", relay:"转达别名", id:"仅有 ID"};
+const groupAccess = {active:"正式接管", observe:"观察模式", off:"全局停用",
+  unobserved:"尚未观察", unauthorized:"群聊未授权", platform_disabled:"平台未授权"};
+const accessSourceNames = {all:"全部群聊", raw_id:"原始群 ID", umo:"完整 UMO"};
+
+function jumpToScope(tab, scope, q = "") {
+  const f = filterFor(tab);
+  Object.assign(f, {scope, q, offset:0});
+  return pageChange(tab);
+}
+
+async function copyGroupUMO(umo) {
+  try {
+    await navigator.clipboard.writeText(umo);
+    notice("已复制群聊 UMO。", "success");
+  } catch {
+    const value = input(umo, null);
+    value.readOnly = true;
+    showDialog("复制群聊 UMO", [line("完整 UMO", value)], null);
+    value.select?.();
+  }
+}
+
+async function groupScenario(scope) {
+  await goToConfig("sessions");
+  if (state.tab === "config" && state.config?.presets) await editScenario(scope);
+}
+
+function editGroupLabel(group, revision) {
+  const token = state.epoch;
+  let name = group?.custom_name || "", umo = group?.umo || "";
+  showDialog(group ? "修改群聊显示名称" : "添加群聊显示名称", [
+    line("完整群聊 UMO", group ? h("div", {class:"mono"}, umo) : input(umo, v => umo=v, "适配器ID:GroupMessage:群ID")),
+    ...(group ? [line("平台群名", h("span", {}, group.group_name || "未提供")),
+      line("转达别名", h("span", {}, (group.relay_aliases || []).join("、") || "—"))] : []),
+    line("自定义显示名称", input(name, v => name=v, group?.group_display_name || "给群聊起一个易识别的名称"),
+      group ? "清空即恢复平台群名或原转达别名。" : "仅增加显示备注，不创建真实会话、不会自动授权。"),
+  ], async () => {
+    if (!group && !name.trim()) throw new Error("请输入群聊名称");
+    await post("groups/save", {umo:umo.trim(), name:name.trim(), revision});
+    state.config = null;
+    state.draft = null;
+    state.directory = {sessions:[],users:[]};
+    const f = filterFor("groups");
+    f.q = ""; f.offset = 0;
+    if (still(token)) await renderGroups(token);
+    notice("群聊显示名称已更新，权限、记忆和转达别名不变。", "success");
+  });
+}
+
+async function showGroupMembers(group) {
+  const token = state.epoch;
+  const f = {q:"",offset:0,limit:60};
+  const resultBox = h("div", {class:"loading"}, "加载成员…");
+  let generation = 0;
+  const go = () => { f.offset=0; safe(refresh); };
+  const search = input("", v => f.q=v, "搜索群友名称 / ID");
+  search.addEventListener("keydown", e => { if(e.key === "Enter") { e.preventDefault(); go(); } });
+  async function refresh() {
+    const requestId = ++generation;
+    const r = await get("groups/members", {umo:group.umo,...f});
+    if (!still(token) || requestId !== generation || !$('dialog').open) return;
+    const rows = r.items || [];
+    resultBox.className = "";
+    resultBox.replaceChildren(h("p", {class:"muted"}, `已识别 ${fmt(r.total)} 位用户；不代表平台完整群成员名单。`),
+      table(["群友", "使用过的人格", "最近活跃", "会话屏蔽", "操作"], rows.map(p => [
+        h("div", {}, h("strong",{},p.name), h("small",{class:"mono"},p.uid)),
+        (p.personas || []).join("、"), dt(p.last_seen), `${fmt(p.blocked_memberships)} / ${fmt(p.memberships)}`,
+        btn("查看档案", () => { $('dialog').close(); jumpToScope("users", p.scope, p.uid); }, "small")
+      ])), pager(f, rows.length, () => safe(refresh), r.total));
+  }
+  showDialog((group.group_display_name || "群聊") + " · 已识别成员", [
+    h("div",{class:"toolbar"},h("div",{class:"grow"},search),btn("查询",go)), resultBox,
+  ], null);
+  await refresh();
+}
+
+function groupCard(group, revision) {
+  const memberBadge = group.observed ? badge(groupAccess[group.access_state] || label(group.access_state),
+    group.access_state === "active" ? "good" : group.access_state === "observe" ? "warn" : "") : badge("尚未观察");
+  const count = (title,value) => h("div",{class:"group-metric"},h("strong",{},fmt(value)),h("small",{},title));
+  const scopeRows = (group.scopes || []).map(item => [
+    h("div",{},h("strong",{},item.persona),h("small",{class:"mono"},item.scope)),
+    fmt(item.members), fmt(item.messages), `${fmt(item.active_memories)} / ${fmt(item.memories)}`, dt(item.last_seen),
+    Object.keys(item.overrides || {}).length ? badge("会话覆盖") : badge("全局继承"),
+    h("div",{class:"toolbar group-scope-actions"},
+      btn("用户",()=>jumpToScope("users",item.scope),"small"),
+      btn("记忆",()=>jumpToScope("memory",item.scope),"small"),
+      btn("会话配置",()=>safe(()=>groupScenario(item.scope)),"small"))
+  ]);
+  return h("article", {class:"group-card", "data-group-umo":group.umo},
+    h("div",{class:"group-card-head"},
+      h("div",{class:"grow"},h("h3",{},group.group_display_name || "未命名群聊"),
+        h("small",{},`${group.platform || "平台待识别"} · ${group.platform_id} · ${groupSources[group.name_source] || "仅有 ID"}`)),
+      memberBadge, btn("修改名称",()=>editGroupLabel(group,revision),"small")),
+    h("div",{class:"group-identifiers"}, h("span",{},"群 ID"),h("code",{class:"mono"},group.location),
+      h("span",{},"完整 UMO"),h("div",{class:"toolbar"},h("code",{class:"mono grow"},group.umo),btn("复制",()=>copyGroupUMO(group.umo),"small")),
+      h("span",{},"平台群名"),h("span",{},group.group_name || "未提供"),
+      h("span",{},"转达别名"),h("span",{},(group.relay_aliases||[]).join("、") || "—"),
+      h("span",{},"最后活跃"),h("span",{},dt(group.last_seen))),
+    h("div",{class:"group-metrics"},count("已识别成员",group.members),count("保留消息",group.messages),
+      count("活跃记忆",group.active_memories),count("今日收到",group.received_today),
+      count("今日回复",group.replied_today),count("统计期回复",group.replies)),
+    h("div",{class:"toolbar"},
+      h("span",{class:"muted"},"接管来源："+(group.access_sources?.map(s=>accessSourceNames[s]||s).join("、")||"无")),
+      btn("接管配置",()=>goToConfig("access"),"small"),
+      group.observed ? btn("查看群成员",()=>safe(()=>showGroupMembers(group)),"small") : null),
+    h("div",{class:"group-media"},h("span",{class:"muted"}, "媒体授权"),
+      ...(group.media||[]).map(item=>badge(item.label+" · "+(item.authorized ? "已授权" : item.enabled ? "未授权" : "未启用"), item.authorized?"good":"")),
+      btn("媒体配置",()=>goToConfig("media"),"small")),
+    scopeRows.length ? h("div",{class:"group-personas"}, h("h4",{},"人格与会话"),
+      table(["人格 / Scope","成员","保留消息","活跃 / 全部记忆","最近活跃","行为配置","操作"],scopeRows)) :
+      h("small",{class:"muted"},"尚无已观察会话；只有真实收到并记录的群消息才能建立会话数据。"));
+}
+
+async function renderGroups(token) {
+  const f = filterFor("groups");
+  const [result] = await Promise.all([get("groups", {q:f.q,offset:f.offset,limit:f.limit}),refreshSessions()]);
+  if (!still(token)) return;
+  const rows = result.items || [];
+  const go = () => { f.offset=0; pageChange("groups"); };
+  const q = input(f.q, v=>f.q=v, "搜索群名称 / ID / 人格");
+  q.addEventListener("keydown",e=>{if(e.key==="Enter")go();});
+  page.replaceChildren(panel("群聊档案",
+    h("div",{class:"toolbar"}, h("div",{class:"grow"},q),btn("查询",go),
+      btn("添加群聊备注",()=>editGroupLabel(null,result.revision),"small"),
+      h("span",{class:"help"},`共 ${fmt(result.total)} 个群聊`),
+      helpTip("按照完整群聊 UMO 汇总不同人格。名称只改变界面；成员为已观察用户，消息为仍保留的记录，回复统计随日志统计保留期清理。")),
+    rows.length ? h("div",{class:"group-list"},rows.map(row=>groupCard(row,result.revision))) : h("div",{class:"empty"},"没有匹配群聊"),
+    pager(f,rows.length,()=>pageChange("groups"),result.total)));
+}
+
 async function renderUsers(token) {
   await refreshSessions();
   const f = filterFor("users");
@@ -1495,7 +1649,8 @@ async function renderUsers(token) {
 }
 
 function membershipName(m) {
-  return `${m.kind==="private"?"私聊":"群聊"} · ${m.location||m.scope} · ${m.persona||""}`;
+  const session = state.sessions.find(s => s.scope === m.scope);
+  return sessionLabel(session || m);
 }
 function identityCard(r, selectedScope) {
   const aliases=[...new Set([...(r.custom_aliases||[]),...(r.historical_aliases||[])])];
@@ -1817,7 +1972,7 @@ async function editPersonaMerge() {
       return JSON.stringify([chat.platform, chat.platform_id, chat.kind, chat.location]);
     }
     function chatLabel(chat) {
-      return (chat.kind === "private" ? "私聊 " : "群聊 ") + chat.location + " · " + chat.platform_id;
+      return chat ? sessionLabel(chat,false) + " · " + chat.platform_id : "—";
     }
     function refreshScopes() {
       reset();
@@ -2239,7 +2394,7 @@ async function renderUsage(token) {
     get("media/status").catch(() => ({jobs: [], items: []})),
   ]);
   if (!still(token)) return;
-  const rows = res.items || [];
+  const rows = (res.items || []).filter(r=>!f.pool || r.budget_pool===f.pool);
   const total = rows.reduce(
     (s, r) => s + r.input_other + r.input_cached + r.output,
     0,
@@ -2267,6 +2422,7 @@ async function renderUsage(token) {
       ),
     );
   page.replaceChildren(
+    panel("今日独立 Token 预算", budgetBars(res.budgets), btn("配置预算",()=>goToConfig("budget"),"small")),
     h(
       "div",
       { class: "cards" },
@@ -2294,6 +2450,8 @@ async function renderUsage(token) {
             pageChange("usage");
           },
         ),
+        selected(f.pool || "", [["", "全部预算池"],["chat","主聊天"],["auxiliary","辅助任务"]],
+          v => { f.pool=v; pageChange("usage"); }),
       ),
       ...bars,
     ),
@@ -2315,6 +2473,7 @@ async function renderUsage(token) {
       table(
         [
           "日期",
+          "预算池",
           "模块",
           "Provider",
           "请求 / 错误",
@@ -2327,6 +2486,7 @@ async function renderUsage(token) {
         ],
         rows.map((r) => [
           r.day,
+          label(r.budget_pool),
           label(r.module),
           r.provider,
           `${r.calls} / ${r.failures}`,
@@ -2345,13 +2505,13 @@ async function renderUsage(token) {
 async function renderLogs(token) {
   const f = filterFor("logs");
   f.limit = 400;
-  const r = await get("logs", {
+  const [r] = await Promise.all([get("logs", {
     day: f.day || "",
     q: f.q || "",
     level: f.level || "",
     module: f.module || "",
     limit: f.limit,
-  });
+  }),refreshSessions().catch(()=>[])]);
   if (!still(token)) return;
   if (!f.day) f.day = (r.days || [])[0] || "";
   const days = [["", "今日"], ...(r.days || []).map((x) => [x, x])];
@@ -2400,7 +2560,7 @@ async function renderLogs(token) {
     ),
     x.module,
     x.code,
-    x.scope || "—",
+    scopeName(x.scope),
     [...new Set([x.status, x.error_kind === "unknown" ? "故障详情不可识别" : x.error_kind, x.reason]
       .filter(Boolean).map(label))].join(" · "),
     h(
@@ -2506,7 +2666,7 @@ async function renderResearch(token){
   });
   page.replaceChildren(
     h("div",{class:"cards"},card("今日选题次数",fmt(overview.today_runs)+" / "+fmt(settings.daily_topics),"同一任务的重试、备用选题不另计；最终失败也计一次"),
-      card("今日自主学习 Token",fmt(result.tokens)+" / "+fmt(settings.daily_tokens),"独立于聊天但也计入全局预算"),
+      card("今日自主学习 Token",fmt(result.tokens)+" / "+fmt(settings.daily_tokens),"同时计入辅助任务预算"),
       card("公开见闻",fmt(overview.notes),settings.enabled?"自主学习已开启":"未启用")),
     panel("自主查阅",
       h("p",{class:"help"},"肥鱼自行选择允许的公开游戏主题。官方 RSS/API 可切换，失败的来源暂时冷却；最多一个备用主题。不会定时发群，不向公共数据接口发送群友聊天内容。"),
@@ -2530,7 +2690,7 @@ async function renderRelay(token){
     h("pre",{},"肥鱼，去刀塔群发：今晚九点开黑\n肥鱼，去刀塔群组织语言发：今晚九点开黑\n确认发送 任务编号\n取消发送"),
     btn("前往转达配置", () => goToConfig("relay"))),
     panel("最近转达记录（不展示私聊正文）",table(["时间","来源会话","目标别名","状态","任务编号"],
-      (r.items||[]).map(x=>[dt(x.created),scopeName(x.scope),x.alias,badge(x.status==="pending"?"待确认":x.status),String(x.id)]))));
+      (r.items||[]).map(x=>[dt(x.created),scopeName(x.scope),x.target_display_name && x.target_display_name!==x.alias ? `${x.target_display_name}（${x.alias}）` : x.alias,badge(x.status==="pending"?"待确认":x.status),String(x.id)]))));
 }
 
 $("nav").addEventListener("click", (e) => {

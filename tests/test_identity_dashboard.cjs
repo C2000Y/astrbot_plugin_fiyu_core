@@ -49,8 +49,27 @@ const document = {
 };
 const copy = x => JSON.parse(JSON.stringify(x));
 const scope = "scope-1";
-const sessions = [{scope, kind: "group", location: "group-1", persona: "fish"}, {scope: "scope-2", kind: "group", location: "group-2", persona: "fish"},
+const primaryUMO = "test-bot:GroupMessage:group-1";
+const secondUMO = "test-bot:GroupMessage:group-2";
+const sessions = [{scope, kind: "group", location: "group-1", persona: "fish", umo:primaryUMO, platform_id:"test-bot",
+  group_name:"小鲸群",group_display_name:"小鲸群"}, {scope: "scope-2", kind: "group", location: "group-2", persona: "fish",
+  umo:secondUMO,platform_id:"test-bot",group_name:"",group_display_name:"刀塔群",relay_aliases:["刀塔群"]},
+  {scope:"old-fish-scope",kind:"group",location:"group-1",persona:"old-fish",umo:primaryUMO,platform_id:"test-bot",
+    group_name:"小鲸群",group_display_name:"小鲸群"},
   {scope:"scope-private",kind:"private",location:"test-a",persona:"fish"}];
+const budgets = {
+  chat:{used:140,limit:1000,reserved:0,remaining:860,disabled:false,exhausted:false,background_paused:false},
+  auxiliary:{used:900,limit:1000,reserved:0,remaining:100,disabled:false,exhausted:false,background_paused:true},
+};
+let groupRevision = "group-r1";
+const groupRows = () => [primaryUMO,secondUMO].map(umo=>{
+  const scopes=sessions.filter(s=>s.umo===umo);
+  const s=scopes[0];
+  return {...s,platform:"qq_official",observed:true,name_source:s.custom_name?"custom":s.group_name?"platform":"relay",
+    active_memories:1,members:2,messages:8,received_today:6,replied_today:2,replies:4,last_seen:1780000000,
+    access_state:"active",access_sources:["umo"],media:[{kind:"image",label:"绘图与编辑",enabled:true,authorized:true}],
+    scopes:scopes.map(s=>({...s,members:2,messages:4,active_memories:1,memories:2,last_seen:1780000000,overrides:{}}))};
+});
 const people = [
   {scope, uid: "test-a", ref: "Uaaa", name: "小蓝", display_name: "", historical_aliases: ["旧蓝"], custom_aliases: [], role: "member", affinity: 50, blocked: 0, note: "", deny_keywords: [], deny_reply: "不回答"},
   {scope, uid: "test-b", ref: "Ubbb", name: "小白", display_name: "", historical_aliases: ["旧白"], custom_aliases: [], role: "member", affinity: 50, blocked: 0, note: "", deny_keywords: [], deny_reply: "不回答"},
@@ -70,7 +89,7 @@ const calls = [];
 const bridge = {
   async apiGet(p, q) {
     if (p === "overview") return {
-      version: "0.3.1", mode: "active", today: "2026-11-23", budget: 0, totals: {}, usage: {}, actions: {},
+      version: "0.3.2", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
       dota: {state: "部分同步成功", sources: {
         public: {state: "同步成功", date: "2026-11-23", weighted_win_rate_pct: 50.00001},
         weekly: {state: "同步失败，保留旧数据", date: "2026-11-22", reason: "选取率总和异常",
@@ -85,6 +104,21 @@ const bridge = {
           latest_published:"7.41f",versions:1}},
     };
     if (p === "sessions") return {items: copy(sessions)};
+    if (p === "groups") {
+      const rows=groupRows().filter(s=>!q?.q||(s.umo+" "+s.group_display_name).includes(q.q));
+      return {items:copy(rows.slice(q?.offset||0,(q?.offset||0)+(q?.limit||60))),total:rows.length,revision:groupRevision};
+    }
+    if (p === "groups/members") {
+      assert.equal(q.umo,primaryUMO);
+      const members=[{uid:"test-a",name:"小蓝",scope,memberships:2,blocked_memberships:0,personas:["fish","old-fish"],last_seen:1780000000},
+        {uid:"test-b",name:"小白",scope,memberships:1,blocked_memberships:0,personas:["fish"],last_seen:1780000000}].filter(p=>!q.q||p.name.includes(q.q));
+      return {items:members,total:members.length};
+    }
+    if (p === "directory") return {sessions:copy(sessions),users:people.slice(0,2).map(p=>({id:p.uid,name:p.name,platform_id:"test-bot"}))};
+    if (p === "usage") return {budgets:copy(budgets),items:[
+      {day:"2026-11-23",module:"reply_deep",budget_pool:"chat",provider:"same",calls:1,failures:0,input_other:100,input_cached:20,output:20,estimated:0,elapsed_ms:200},
+      {day:"2026-11-23",module:"decision",budget_pool:"auxiliary",provider:"same",calls:1,failures:0,input_other:800,input_cached:0,output:100,estimated:0,elapsed_ms:200},
+    ]};
     if (p === "users/identities") return {items: copy(profiles().filter(u=>!q?.scope||u.memberships.some(m=>m.scope===q.scope)))};
     if (p === "users") return {items: copy(people.filter(u => (!q?.scope || u.scope === q.scope) && (!q?.q || [u.uid, u.name, ...u.historical_aliases].some(n => n.includes(q.q)))))};
     if (p === "memories") return {items: [copy(memory)]};
@@ -116,6 +150,15 @@ const bridge = {
   },
   async apiPost(p, value) {
     calls.push([p, copy(value)]);
+    if (p === "groups/save") {
+      assert.equal(value.revision,groupRevision);
+      for(const s of sessions.filter(s=>s.umo===value.umo)){
+        s.custom_name=value.name;
+        s.group_display_name=value.name||s.group_name||s.relay_aliases?.[0]||"";
+      }
+      groupRevision="group-r2";
+      return {ok:true,revision:groupRevision};
+    }
     if (p === "config/save") return {config: copy(value.config), revision: "saved-r2", backups: []};
     if(p==="users/legacy_preview")return {revision:"preview-r1",rows:[
       {id:1,changes:{full_text:{before:"老大生日",after:"小蓝生日"}}},
@@ -141,7 +184,7 @@ const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 assert.ok(beforeBoot > 0);
 vm.runInContext(source.slice(0, beforeBoot) + `
 showDialog = (title, fields, submit) => { $("dialog").open = true; globalThis.dialog = {title, fields, submit}; };
-globalThis.ui = {state, renderOverview, renderUsers, renderMemory, editUser, editGlobalUser, editMemory,
+globalThis.ui = {state, renderOverview, renderUsers, renderMemory, editUser, editGlobalUser, editMemory, scopeName, directoryOptions,
   drawConfig, currentConfig, saveConfig, renderResearch, renderRelay, editLegacyTitles, pageChange, openModule, modules};
 `, context);
 
@@ -164,8 +207,8 @@ function allNodes(node,condition) {
 async function main() {
   const {ui} = context;
   await ui.renderOverview(0);
-  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.1");
-  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.1");
+  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.2");
+  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.2");
   const overview = ids.get("page").textContent;
   assert.ok(overview.includes("OpenDota · 公开/段位胜率"));
   assert.ok(overview.includes("加权 50.00%"));
@@ -187,6 +230,7 @@ async function main() {
   assert.ok(overview.includes("仅目录 3"));
   assert.ok(overview.includes("可用版本 7.41f"));
   assert.ok(overview.includes("同步 Dota 版本资料"));
+  assert.ok(overview.includes("主聊天")&&overview.includes("辅助任务")&&overview.includes("后台已暂停"));
   ui.state.sessions = sessions;
   await ui.renderUsers(0);
   assert.ok(ids.get("page").textContent.includes("旧蓝"));
@@ -201,6 +245,7 @@ async function main() {
   assert.equal(members.hidden,false);
   assert.equal(toggle["aria-expanded"],"true");
   assert.equal(members.children.length,3);
+  assert.ok(members.textContent.includes("小鲸群")&&members.textContent.includes("刀塔群"));
   findNode(alice,n=>n.tag==="button"&&n.textContent==="编辑档案").fire("click");
   field("通用称呼").fire("input","小鲸");
   field("通用别名（每行一个）").fire("input","鲸鱼");
@@ -391,7 +436,8 @@ async function main() {
   assert.ok(ids.get("page").textContent.includes("独立日志"));
   await ui.pageChange("memory");
   assert.equal(buttons.find(n=>n["data-module"]==="people")["aria-current"],"page");
-  assert.equal(tabs.children[1]["data-tab"],"memory");
+  assert.deepEqual(tabs.children.map(x=>x["data-tab"]),["users","groups","memory"]);
+  assert.equal(tabs.children[2]["aria-pressed"],"true");
   // Render the exact published backend schema, edit a setting while filtered,
   // save the whole document, and follow both shortcuts from their real pages.
   const plugin=path.resolve(__dirname,"..");
@@ -411,6 +457,8 @@ async function main() {
   assert.equal(groups.length,6);
   assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.flatMap(f=>
     f.children?.length ? f.children.map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
+  assert.ok(paths.includes("budget.chat_daily_tokens")&&paths.includes("budget.aux_daily_tokens"));
+  assert.ok(!paths.includes("budget.daily_tokens")&&!paths.includes("models.casual_provider")&&!paths.includes("models.deep_provider"));
   const categories=findNode(p,n=>n["aria-label"]==="配置模块分类");
   assert.equal(categories.children.length,7);
   categories.fire("change","conversation");
@@ -503,6 +551,41 @@ async function main() {
     assert.equal(ui.state.configSearch,"");
     assert.ok(findNode(ids.get("page"),n=>n.id==="config-section-"+section));
   }
-  console.log("Dashboard: six grouped modules, retained leaf routing, independent sidebar scroll rules, user and memory edits, category/JSON, source status and probe passed.");
+  // Group directory: one stable UMO across personas, display names propagated
+  // back into all session selectors, and a single revision-checked name edit.
+  await ui.pageChange("groups");
+  p=ids.get("page");
+  const groupCards=allNodes(p,n=>n.className==="group-card");
+  assert.equal(groupCards.length,2);
+  const primary=groupCards.find(n=>n["data-group-umo"]===primaryUMO);
+  assert.ok(primary.textContent.includes("小鲸群")&&primary.textContent.includes("old-fish")&&primary.textContent.includes("已授权"));
+  assert.ok(groupCards[1].textContent.includes("刀塔群"));
+  await findNode(primary,n=>n.tag==="button"&&n.textContent==="查看群成员").fire("click");
+  assert.ok(context.dialog.title.includes("小鲸群"));
+  const memberSearch=findNode({children:context.dialog.fields},n=>n.placeholder==="搜索群友名称 / ID");
+  memberSearch.fire("input","小蓝");
+  await findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent==="查询").fire("click");
+  // Both old and new personas appear in the data for one member.
+  const memberBody=context.dialog.fields.at(-1);
+  assert.ok(memberBody.textContent.includes("小蓝")&&memberBody.textContent.includes("old-fish"));
+  findNode(primary,n=>n.tag==="button"&&n.textContent==="修改名称").fire("click");
+  field("自定义显示名称").fire("input","鲸鱼新名字");
+  await context.dialog.submit();
+  assert.deepEqual(calls.at(-1),["groups/save",{umo:primaryUMO,name:"鲸鱼新名字",revision:"group-r1"}]);
+  assert.equal(allNodes(p,n=>n.className==="group-card").length,2);
+  assert.ok(ui.scopeName(scope).includes("鲸鱼新名字")&&ui.scopeName("old-fish-scope").includes("鲸鱼新名字"));
+  assert.ok(ui.directoryOptions("groups").some(v=>v.value===primaryUMO&&v.label.includes("鲸鱼新名字")));
+  await ui.pageChange("users");
+  assert.ok(ids.get("page").textContent.includes("鲸鱼新名字"));
+  await ui.pageChange("usage");
+  p=ids.get("page");
+  assert.ok(p.textContent.includes("今日独立 Token 预算")&&p.textContent.includes("后台已暂停"));
+  const poolSelect=findNode(p,n=>n.tag==="select"&&n.textContent.includes("全部预算池"));
+  assert.ok(p.textContent.includes("深度回答（历史）")&&p.textContent.includes("读空气"));
+  await poolSelect.fire("change","auxiliary");
+  // The handler changes page asynchronously; a fresh render verifies filtering.
+  await ui.pageChange("usage");
+  assert.ok(!p.textContent.includes("深度回答（历史）")&&p.textContent.includes("读空气"));
+  console.log("Dashboard: six modules, ten leaf pages, group directory/rename/member lookup, budget pools, and existing configuration, identity and research flows passed.");
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

@@ -39,45 +39,6 @@ DEICTIC = re.compile(r"这个|那个|这种|上面|刚才|前面|之前|他说|�
 MEMORY = re.compile(r"记得|记忆|回忆|生日|约定|说过|上次|以前|我们.*认识|我的昵称|我.*叫|什么时候下班|几点到家", re.I)
 CURRENT = re.compile(r"今天|最新|最近|现在|目前|新闻|发布日期|价格|天气|实时|查证|核实|真假|真的假的|数据来源", re.I)
 RESEARCH = re.compile(r"见闻|读过|学了什么|看过.*(?:比赛|文章)|自己.*(?:查|研究|学习)|职业比赛|hltv|cs2", re.I)
-CAPABILITY_REQUEST = re.compile(
-    r"记住|别忘了|不要忘记|记一下|记下来|保存到|转达|帮我发|画(?:个|一张|图|一下)|绘图|"
-    r"(?:生成|编辑|修改|修复|改).*?(?:图片|图像|照片)|识字|识图|OCR|转录|语音|音频|"
-    r"视频|听一下|播报|朗读|知识库|\b(?:look up|remember|generate an? image|transcribe)\b",
-    re.I,
-)
-DEEP_REASONING = re.compile(
-    r"请证明|严谨证明|严格证明|逐步(?:推理|推导|演算|排查)|"
-    r"推导(?:这个|以下|公式|结论|过程)|(?:系统性|多角度)分析|"
-    r"\b(?:prove that|formal proof|derive step by step)\b",
-    re.I,
-)
-
-
-def reply_module(config, *, focus, text, scene, explicit, solicited=False, media=False):
-    """Choose a text provider once for a turn, conservatively keeping tool requests on the main route."""
-    models = config["models"]
-    if not (models.get("casual_provider") or models.get("deep_provider")):
-        return "reply"
-    if explicit or media or CAPABILITY_REQUEST.search(focus) or MEMORY.search(focus) or DOTA_PATCH.search(focus):
-        return "reply"
-    if LOOKUP.search(focus) or (focus != text and DEICTIC.search(text)):
-        return "reply"
-    if (solicited and models.get("deep_provider") and models.get("deep_daily_calls")
-            and DEEP_REASONING.search(text)):
-        # A complex request for current external facts still needs the tool-capable route.
-        if not (CURRENT.search(text) or STATS.search(focus) or RESEARCH.search(focus)):
-            return "reply_deep"
-    if models.get("casual_provider"):
-        ordinary = scene in ("casual", "banter", "support", "coordination") and not REQUEST.search(text)
-        simple_question = (
-            SOCIAL_QUESTION.search(text)
-            and not (TECH.search(focus) or DOTA.search(focus) or STATS.search(focus))
-        )
-        if ordinary or simple_question:
-            return "reply_casual"
-    return "reply"
-
-
 def focus_text(text, rows, target, batch_ids=()):
     """Use nearby, already scope-filtered messages only when a turn refers back."""
     result = str(text or "")[:1800]

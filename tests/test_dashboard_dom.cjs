@@ -120,12 +120,17 @@ w.AstrBotPluginView = {
           styles: { pending: 1 },
         },
         usage: { tokens: 123 },
-        budget: 0,
+        budgets: {chat:{used:33,limit:0,reserved:0,remaining:null},auxiliary:{used:0,limit:0,reserved:0,remaining:null}},
         workers: 0,
         queue: 0,
         actions: {},
       };
     if (p === "sessions") return { items: [session] };
+    if (p === "groups") return {revision:cfg.revision,total:1,items:[{...session,
+      platform_id:"test",group_name:"测试群",group_display_name:"测试群",name_source:"platform",
+      observed:true,members:2,messages:12,active_memories:1,access_state:"active",access_sources:["umo"],
+      scopes:[{...session,members:2,memories:1,active_memories:1}],media:[]}]};
+    if (p === "groups/members") return {total:2,items:[user,user2].map(u=>({...u,personas:[session.persona],memberships:1,blocked_memberships:0}))};
     if (p === "users/identities") return {items:[user,user2].map(u=>({
       identity_id:"G-"+u.uid,uid:u.uid,name:u.name,display_name:"",revision:1,
       platform:"qq_official",platform_id:"test",custom_aliases:[],historical_aliases:u.historical_aliases,
@@ -144,6 +149,7 @@ w.AstrBotPluginView = {
           {
             day: "2026-11-23",
             module: "reply",
+            budget_pool: "chat",
             provider: "deepseek",
             calls: 1,
             failures: 0,
@@ -188,7 +194,7 @@ function fill(node, value) {
   node.dispatchEvent(new w.Event("input", { bubbles: true }));
 }
 function tab(name) {
-  const modules={overview:"overview",config:"config",users:"people",memory:"people",
+  const modules={overview:"overview",config:"config",users:"people",groups:"people",memory:"people",
     learning:"learning",research:"learning",relay:"relay",usage:"operations",logs:"operations"};
   const group=$('[data-module="'+modules[name]+'"]');
   if(group.getAttribute("aria-current")!=="page")group.click();
@@ -286,6 +292,9 @@ async function main() {
   await until(() => btn("批准"));
   btn("批准").click();
   await until(() => style.status === "approved");
+  tab("groups");
+  await until(()=>$(".group-card"));
+  assert.ok($(".group-card").textContent.includes("测试群"));
   tab("research");
   await until(()=>$("#page").textContent.includes("公开知识笔记"));
   tab("relay");
@@ -298,7 +307,7 @@ async function main() {
   await until(() => $(".cards"));
   assert.equal($("#page").textContent.includes("null"), false);
   console.log(
-    "DOM management UI: six grouped modules and all nine pages, category/keyword search, invalid JSON prevention, save, user edit, memory edit dialog and style approval passed.",
+    "DOM management UI: six grouped modules and all ten pages, category/keyword search, invalid JSON prevention, save, user edit, memory edit dialog, group directory and style approval passed.",
   );
 }
 main()

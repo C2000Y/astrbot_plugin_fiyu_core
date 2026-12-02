@@ -79,6 +79,7 @@ class MediaJobs:
         interrupt = job.interruption
         settings = cfg["media"][kind]
         delivered = False
+        inputs_ready = False
 
         async def text(value):
             if value and not interrupt.is_set():
@@ -98,12 +99,15 @@ class MediaJobs:
             try:
                 value = await asyncio.wait_for(self.interactions.render(
                     meta, target.persona, reason, kind=kind, supplied=supplied,
-                    seed=target.row["seq"]), timeout=16)
+                    seed=target.row["seq"],
+                    task=definition.feedback(args, inputs_ready=inputs_ready)), timeout=16)
             except asyncio.TimeoutError:
                 value = fallback_reply(self.config.snapshot(), reason, seed=target.row["seq"])
             await text(value)
 
         async def before():
+            nonlocal inputs_ready
+            inputs_ready = True
             job.status = "running"
             if definition.long_running and self.config.snapshot()["media"]["acknowledge_long_tasks"]:
                 self.log.emit("MEDIA", "acknowledging", scope=job.scope, task=kind,

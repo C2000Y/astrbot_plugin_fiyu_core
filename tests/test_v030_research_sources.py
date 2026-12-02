@@ -38,6 +38,23 @@ class ResearchSourceTests(unittest.IsolatedAsyncioTestCase):
         self.cfg["research"]["sources"] = list(sources)
         self.engine.config.save(self.cfg, self.engine.config.revision())
 
+    async def test_research_uses_auxiliary_pool_even_when_main_is_disabled(self):
+        self.cfg["budget"].update(chat_daily_tokens=-1,aux_daily_tokens=0)
+        self.save_sources("cs2_news")
+        self.host.responses.extend([dump({"source":"cs2_news","topic":"CS2 测试公告"}),summary()])
+        result=await self.research.run_once(self.cfg)
+        self.assertEqual(result["state"],"completed")
+        _,pools=await self.engine.gateway.usage_status()
+        self.assertEqual(pools["chat"]["used"],0)
+        self.assertGreater(pools["auxiliary"]["used"],0)
+        self.assertEqual(self.urls,[STEAM_RSS[730]])
+        self.urls.clear()
+        self.cfg["budget"]["aux_daily_tokens"]=-1
+        self.engine.config.save(self.cfg,self.engine.config.revision())
+        self.assertEqual((await self.research.run_once(self.cfg))["state"],"预算暂停")
+        self.assertFalse(self.urls)
+        self.assertEqual(len(self.host.calls),2)
+
     async def test_disabled_dota_does_not_initialize_domain_or_supply_prompts(self):
         def forbidden():
             self.fail("Dota service was requested while the domain was disabled")

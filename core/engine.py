@@ -23,7 +23,7 @@ from .relay import RelayService, parse_request
 from .reply import (FINAL_REPLY_RULES, TOOL_PROTOCOL_FALLBACK, TOOL_RETRY_RULES,
                     ReplyService, ReplyTurn)
 from .research import ResearchService
-from .routing import ToolPlan, focus_text, reply_module
+from .routing import ToolPlan, focus_text
 from .session_config import effective_config
 from .store import Store, compact_person, message_identity_refs
 from .telemetry import BalanceCheckError, BudgetExceeded, DailyLog, ModelFailure, ModelGateway
@@ -760,20 +760,11 @@ class Engine:
         explicit = cfg["memory"]["explicit_immediate"] and any(
             p.row["explicit"] and p.row["ref"] == current for p in batch
         )
-        task = reply_module(
-            cfg, focus=focus, text=prompt_text, scene=scene, explicit=explicit,
-            solicited=direct,
-            media=bool(vision) or any(p.row["image_count"] or p.info.get("media") for p in batch),
-        )
         intent = target.info.get("media_intent") or media_intent(target.info, cfg)
-        if direct and (intent.kind or intent.inquiry):
-            task = "reply"
         turn_meta = {**meta, "solicited": direct and not target.info["at_others"],
                      "media_kind": intent.kind, "media_clarify": intent.needs_details,
                      "media_inquiry": intent.inquiry, "media_operation": intent.operation}
         context_chars = cfg["persona"]["context_chars"]
-        if task == "reply_casual":
-            context_chars = min(context_chars, cfg["models"]["casual_context_chars"])
         relevant = list(dict.fromkeys([current, *related, *(r["ref"] for r in reversed(rows[-15:]) if not r["bot"])]))
         by_ref = {p["ref"]: p for p in people}
         known = []
@@ -850,13 +841,12 @@ class Engine:
                 request_data["media_notice"] = "用户明确授权你自由创作，按人格自主组织具体画面提示词并使用已授权工具。"
             else:
                 request_data["media_notice"] = "有直接媒体请求，若内容完整应使用实际授权工具。没有输入或权限时如实回应，不模拟完成。"
-        specs = self.tools.specs(turn_meta, cfg, explicit) if task == "reply" else []
-        aliases = self.dota.aliases if cfg["dota"]["enabled"] and task == "reply" else {}
+        specs = self.tools.specs(turn_meta, cfg, explicit)
+        aliases = self.dota.aliases if cfg["dota"]["enabled"] else {}
         plan = ToolPlan(specs, cfg, focus, prompt_text, scene, direct, aliases)
         if intent.kind and "media" in plan.available:
             plan.selected.add("media")
-        if task == "reply":
-            request_data["available_tool_categories"] = [plan.labels.get(g, g) for g in sorted(plan.available)]
+        request_data["available_tool_categories"] = [plan.labels.get(g, g) for g in sorted(plan.available)]
         can_silent = bool(
             social["enabled"] and social["casual_silence"]
             and meta["kind"] == "group" and not direct and not explicit
@@ -881,7 +871,7 @@ class Engine:
         if can_silent:
             sys += "\n本轮仅普通闲聊，若不适合接话，可只输出 " + SILENT + "（不要附加任何文字）；查询过工具后仍需作答。"
         turn = ReplyTurn(
-            meta=turn_meta, config=cfg, task=task, prompt=prompt, system=sys, examples=examples,
+            meta=turn_meta, config=cfg, prompt=prompt, system=sys, examples=examples,
             plan=plan, explicit=explicit, direct=direct, can_silent=can_silent,
             turn_id=target.row["seq"], event=target.event, current=current,
             batch_rows=[p.row for p in batch],
@@ -1441,7 +1431,7 @@ class Engine:
     async def overview(self):
         cfg = self.config.snapshot()
         totals = await self.store.call("totals")
-        usage = await self.store.call("usage_today", day_key())
+        usage, budgets = await self.gateway.usage_status()
         active = sorted(
             ((scope, state.traffic) for scope, state in self.states.items()
              if state.traffic.latest is not None
@@ -1460,7 +1450,7 @@ class Engine:
             "today": day_key(),
             "totals": totals,
             "usage": usage,
-            "budget": cfg["budget"]["daily_tokens"],
+            "budgets": budgets,
             "workers": sum(
                 bool(s.worker and not s.worker.done()) for s in self.states.values()
             ),

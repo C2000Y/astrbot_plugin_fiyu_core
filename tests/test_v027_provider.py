@@ -107,9 +107,9 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
             await self.call(timeout=0.02)
         self.assertEqual(error.exception.category, "timeout")
         self.assertEqual(self.gateway.running, 0)
-        self.assertEqual(self.gateway.reserved[day_key()], 0)
+        self.assertEqual(self.gateway.reserved_pools[(day_key(), "auxiliary")], 0)
 
-        self.settings["budget"]["daily_tokens"] = 1
+        self.settings["budget"]["aux_daily_tokens"] = 1
         with self.assertRaises(BudgetExceeded):
             await self.call()
         self.assertEqual(self.host.generate.await_count, 1)

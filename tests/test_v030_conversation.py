@@ -1,4 +1,4 @@
-"""Offline checks for opt-in routing and per-session activity sampling."""
+"""Offline checks for unified reply routing and per-session activity sampling."""
 
 import asyncio
 import json
@@ -90,26 +90,29 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         if running:
             await asyncio.wait_for(asyncio.gather(*running), timeout=5)
 
-    async def test_role_model_is_opt_in_and_tool_context_routes_to_primary(self):
+    async def test_legacy_role_fields_are_retired_and_tool_context_uses_primary(self):
         self.host.responses.append("早上好呀")
         await self.process(event("legacy", "早上好呀", uid="first", direct=True))
         self.assertEqual(self.host.calls[0]["provider"], "chat")
 
         self.update("models", casual_provider="rp", casual_context_chars=800)
+        self.assertNotIn("casual_provider", self.engine.config.snapshot()["models"])
         self.host.responses.extend(["也歇一会儿吧", "可以继续查资料", "先核对出处"])
         await self.process(event("rp", "终于忙完啦", uid="first", direct=True))
         await self.process(event("lookup", "紫猫的胜率是多少？", uid="first", direct=True))
         await self.process(event("follow", "那它呢", uid="first", direct=True))
-        self.assertEqual([call["provider"] for call in self.host.calls], ["chat", "rp", "chat", "chat"])
-        self.assertFalse(self.host.calls[1]["tools"])
+        self.assertEqual([call["provider"] for call in self.host.calls], ["chat", "chat", "chat", "chat"])
         self.assertIn("你是肥鱼", self.host.calls[1]["system"])
         self.assertIn("related_memories", json.loads(self.host.calls[1]["prompt"]))
         self.assertIn("get_hero_stats", {s["name"] for s in self.host.calls[2]["tools"]})
 
-    async def test_deep_route_daily_budget_total_reply_cap_and_no_vendor_fallback(self):
+    async def test_historical_reply_variants_count_toward_primary_call_cap(self):
         self.update("models", casual_provider="rp", deep_provider="deep", deep_daily_calls=1)
-        self.update("budget", module_call_limits={"reply": 2})
-        self.host.responses.extend(["可以按基例和归纳两步证明", ModelFailure("quota_exhausted")])
+        self.update("budget", module_call_limits={"reply": 3})
+        await self.engine.store.call("add_usage",day_key(),"reply_casual","old-rp",False,10,0,5,False,1)
+        await self.engine.store.call("add_usage",day_key(),"reply_deep","old-deep",False,10,0,5,False,1)
+        self.assertNotIn("deep_provider", self.engine.config.snapshot()["models"])
+        self.host.responses.append(ModelFailure("quota_exhausted"))
         for identifier, text in (
             ("deep", "请严格证明有限集合上的归纳原理"),
             ("deep-cap", "请严格证明三角不等式"),
@@ -117,10 +120,23 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
             ("aggregate-cap", "现在查一下刀塔胜率"),
         ):
             await self.process(event(identifier, text, uid="speaker", direct=True))
-        self.assertEqual([call["provider"] for call in self.host.calls], ["deep", "rp"])
-        self.assertFalse(self.host.calls[0]["tools"])
+        self.assertEqual([call["provider"] for call in self.host.calls], ["chat"])
         self.assertEqual((await self.engine.store.call("usage_today", day_key()))["modules"],
-                         {"reply_deep": 1, "reply_casual": 1})
+                         {"reply": 1, "reply_deep": 1, "reply_casual": 1})
+
+    async def test_direct_chat_survives_disabled_auxiliary_pool(self):
+        self.update("budget",chat_daily_tokens=0,aux_daily_tokens=-1)
+        self.update("models",embedding_provider="fixture-embedding")
+        self.update("decision",ordinary_check_probability=1)
+        await self.process(event("aux-disabled","今天做什么好",uid="first"))
+        self.assertFalse(self.host.calls)
+        self.host.responses.append("今天有空可以聊聊")
+        await self.process(event("direct-chat","肥鱼，聊聊吧",uid="first",direct=True))
+        self.assertEqual([c["provider"] for c in self.host.calls],["chat"])
+        self.assertTrue(any("今天有空可以聊聊" in s for _,s in self.host.sent))
+        _,pools=await self.engine.gateway.usage_status()
+        self.assertEqual(pools["chat"]["used"],140)
+        self.assertEqual(pools["auxiliary"]["used"],0)
 
     async def test_ingress_ignores_duplicate_blocked_and_bot_and_keeps_scopes_separate(self):
         self.update("decision", dynamic_enabled=True)

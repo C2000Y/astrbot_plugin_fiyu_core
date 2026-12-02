@@ -184,10 +184,10 @@ class TestEmbeddingIndex(unittest.IsolatedAsyncioTestCase):
         text = "原始" * 400
         self.populate(1, 1, full_text=text)
         self.settings["models"]["embedding_limits"] = {"fixture": {"max_text_tokens": 90}}
-        self.settings["budget"]["daily_tokens"] = 1
+        self.settings["budget"]["aux_daily_tokens"] = 1
         self.assertFalse(await self.memory.embed_once(self.settings))
         self.assertEqual(self.calls, [])
-        self.settings["budget"]["daily_tokens"] = 0
+        self.settings["budget"]["aux_daily_tokens"] = 0
         self.assertTrue(await self.memory.embed_once(self.settings))
         self.assertEqual(self.calls[0][1], ["Fixture record 1\n简短概要"])
         self.assertEqual(self.store.list_memories()[0]["full_text"], text)
@@ -225,7 +225,7 @@ class TestEmbeddingIndex(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertEqual(len(self.vectors()), 10)
         self.assertEqual(self.gateway.running, 0)
-        self.assertEqual(self.gateway.reserved[day_key()], 0)
+        self.assertEqual(self.gateway.reserved_pools[(day_key(), "auxiliary")], 0)
         self.restart()
         self.on_call = None
         self.assertTrue(await self.memory.embed_once(self.settings))

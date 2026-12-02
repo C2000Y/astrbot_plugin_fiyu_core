@@ -10,6 +10,7 @@ Run from the plugin's parent directory:
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.2.6.zip
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.2.7.zip
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.0.zip
+  python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.1.zip
 
 All versions operate solely on a fresh temporary fixture. No real bot data/API.
 """
@@ -31,7 +32,7 @@ from astrbot_plugin_fiyu_core import __version__
 from astrbot_plugin_fiyu_core.core.config import ConfigStore
 from astrbot_plugin_fiyu_core.core.store import Store
 from astrbot_plugin_fiyu_core.core.util import scope_key, now, day_key
-assert __version__ in ("0.1.2","0.2.0","0.2.1","0.2.2","0.2.3","0.2.4","0.2.5","0.2.6","0.2.7","0.3.0")
+assert __version__ in ("0.1.2","0.2.0","0.2.1","0.2.2","0.2.3","0.2.4","0.2.5","0.2.6","0.2.7","0.3.0","0.3.1")
 v3=__version__!="0.1.2"
 v4=__version__ not in ("0.1.2","0.2.0")
 root=Path("fixture")
@@ -48,10 +49,14 @@ cfg["budget"].update(daily_tokens=2000000)
 cfg["dota"].update(existing_snapshots_dir="C:/test/snapshots",auto_sync=False)
 if v4:
     cfg["research"].update(sources=["cs2_news","dota_meta"],daily_topics=2)
-if __version__ in ("0.2.5", "0.2.6", "0.2.7", "0.3.0"):
+if __version__ in ("0.2.5", "0.2.6", "0.2.7", "0.3.0", "0.3.1"):
     cfg["reply"].update(split_chars=420,split_on_newline=False,max_tool_rounds=2,max_tool_calls=4)
-if __version__ == "0.3.0":
+if __version__ in ("0.3.0","0.3.1"):
     cfg["media"]["image"].update(enabled=True,provider="wan2.7-image",allowed_groups=["test-group-a"],timeout_seconds=150)
+    cfg["models"].update(casual_provider="test-casual",deep_provider="test-deep",casual_context_chars=3000,deep_daily_calls=2)
+if __version__ == "0.3.1":
+    cfg["access"]["group_labels"]={"test-platform:GroupMessage:test-group-a":"手工主群"}
+    cfg["relay"]["group_aliases"]={"转达别名":"test-platform:GroupMessage:test-group-b"}
 conf.save(cfg,conf.revision())
 store=Store(root/"fiyu.sqlite3")
 t=now()
@@ -62,6 +67,8 @@ for ix,(location,session_kind,count,npeople) in enumerate([
     kind="GroupMessage" if session_kind=="group" else "FriendMessage"
     meta=dict(scope=sc,platform="qq_official",platform_id="test-platform",kind=session_kind,
               location=location,persona="test-fish",umo=f"test-platform:{kind}:{location}")
+    if __version__=="0.3.1" and ix==0:
+        meta["group_name"]="实际主群"
     refs=[]
     for j in range(npeople):
         uid=f"test-person-{j}"
@@ -122,12 +129,14 @@ if v4:
     store.finish_research(run,"failed","cs2_news","原有失败任务","TimeoutError",613)
     store.add_usage(day_key(),"research","test-chat",False,296,0,317,False,3265)
 store.add_usage(day_key(),"reply","test-chat",False,123,45,67,False,10)
-if __version__ == "0.3.0":
+if __version__ in ("0.3.0","0.3.1"):
     from astrbot_plugin_fiyu_core.core.media import MediaLedger
     ledger=MediaLedger(store)
     scope=scope_key("test-platform","group","test-group-a","test-fish")
     key=ledger.reserve(day_key(),"image","wan2.7-image",scope,1,(2,2))
     ledger.finish(day_key(),key,1,"success",1,False)
+    store.add_usage(day_key(),"reply_casual","test-casual",False,15,0,15,False,25)
+    store.add_usage(day_key(),"reply_deep","test-deep",False,22,0,8,False,30)
 with store.connection() as db:
     assert db.execute("PRAGMA user_version").fetchone()[0]==(4 if v4 else 3 if v3 else 2)
     assert db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]==37
@@ -159,7 +168,7 @@ def verify(previous):
     from astrbot_plugin_fiyu_core import __version__
     from astrbot_plugin_fiyu_core.core.config import ConfigStore
     from astrbot_plugin_fiyu_core.core.store import Store
-    assert __version__=="0.3.1"
+    assert __version__=="0.3.2"
     with TemporaryDirectory(prefix="fiyu-upgrade-fixture-") as d:
         subprocess.run([sys.executable,"-c",OLD_FIXTURE],cwd=d,check=True,
                        env={**os.environ,"PYTHONPATH":str(previous),"PYTHONDONTWRITEBYTECODE":"1"})
@@ -181,6 +190,12 @@ def verify(previous):
         config=ConfigStore(data)
         assert not config.error
         expected_config=json.loads(config_bytes)
+        for key in ("casual_provider","casual_context_chars","deep_provider","deep_daily_calls"):
+            expected_config["models"].pop(key,None)
+            assert key not in config.snapshot()["models"]
+        assert expected_config["budget"].pop("daily_tokens")==2000000
+        expected_config["budget"].update(chat_daily_tokens=1600000,aux_daily_tokens=400000)
+        assert "daily_tokens" not in config.snapshot()["budget"]
         if "split_on_newline" not in expected_config["reply"]:
             assert expected_config["reply"]["split_chars"]==150
             expected_config["reply"]["split_chars"]=300
@@ -205,7 +220,18 @@ def verify(previous):
             assert not list((data/"upgrade_backups").glob("*/fiyu-before-v0.2.1.sqlite3"))
             with upgraded.connection() as db:
                 assert db.execute("PRAGMA user_version").fetchone()[0]==4
-                assert db.execute("SELECT COUNT(*) FROM observed_group_names").fetchone()[0]==0
+                assert db.execute("SELECT COUNT(*) FROM observed_group_names").fetchone()[0]==len(expected.get("observed_group_names",[]))
+            from astrbot_plugin_fiyu_core.core.budget import budget_snapshot
+            from astrbot_plugin_fiyu_core.core.util import day_key
+            pools=budget_snapshot(config.snapshot()["budget"],upgraded.usage_today(day_key()))
+            assert pools["chat"]["used"]==(295 if expected_config.get("media",{}).get("image",{}).get("enabled") else 235)
+            assert pools["auxiliary"]["used"]==613
+            if expected.get("observed_group_names"):
+                from astrbot_plugin_fiyu_core.core.groups import GroupDirectory
+                groups={g["location"]:g for g in GroupDirectory(upgraded,config).list()["items"]}
+                assert groups["test-group-a"]["group_display_name"]=="手工主群"
+                assert groups["test-group-a"]["group_name"]=="实际主群"
+                assert groups["test-group-b"]["group_display_name"]=="转达别名"
             if expected_config.get("media",{}).get("image",{}).get("enabled"):
                 from astrbot_plugin_fiyu_core.core.media import MediaLedger
                 rows=MediaLedger(upgraded).overview(1)
@@ -251,5 +277,5 @@ def verify(previous):
 
 if __name__=="__main__":
     if len(sys.argv)!=2 or not Path(sys.argv[1]).is_file():
-        raise SystemExit("Provide a release ZIP from v0.1.2, v0.2.0–v0.2.7 or v0.3.0 as the only argument.")
+        raise SystemExit("Provide a release ZIP from v0.1.2, v0.2.0–v0.2.7 or v0.3.0–v0.3.1 as the only argument.")
     verify(Path(sys.argv[1]).resolve())

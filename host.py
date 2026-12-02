@@ -123,11 +123,14 @@ class AstrHost:
         # Prefer an actual adapter-supplied name, never infer one from prose.
         group_name = ""
         if group:
-            if isinstance(raw, dict):
-                group_name = str(raw.get("group_name") or "")
-            if not group_name:
-                group_name = str(getattr(event.message_obj, "group_name", "") or "")
-            group_name = clean(group_name, 80)
+            nested = raw.get("group") if isinstance(raw, dict) else None
+            supplied = (raw.get("group_name") if isinstance(raw, dict) else None,
+                        nested.get("name") if isinstance(nested, dict) else None,
+                        nested.get("group_name") if isinstance(nested, dict) else None,
+                        getattr(event.message_obj, "group_name", None),
+                        getattr(raw, "group_name", None))
+            group_name = next((clean(name, 80).strip() for name in supplied
+                               if isinstance(name, str) and name.strip() and name.strip() != group), "")
         poke = False
         other_poke = False
         if (

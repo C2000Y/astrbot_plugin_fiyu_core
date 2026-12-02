@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import identity
+from .groups import session_names
 from .habits import SENSITIVE_ROUTINES
 from .memory import allowed
 from .personality import legacy_title
@@ -145,12 +146,14 @@ class PersonaMerge:
     def options(self):
         cfg = self.config.snapshot()
         with self.store.connection() as db:
-            sessions = _rows(db, "SELECT * FROM sessions ORDER BY persona,kind,location,scope")
+            sessions = _rows(db, """SELECT s.*,COALESCE(g.name,'') group_name FROM sessions s
+                              LEFT JOIN observed_group_names g ON g.umo=s.umo
+                              ORDER BY s.persona,s.kind,s.location,s.scope""")
         personas = {}
         for row in sessions:
             if allowed(row, cfg):
                 personas.setdefault(row["persona"], []).append(
-                    {key: row[key] for key in ("scope", "platform", "platform_id", "kind", "location")}
+                    session_names({key: row[key] for key in ("scope", "platform", "platform_id", "kind", "location", "umo", "group_name")}, cfg)
                 )
         return {"personas": [{"id": persona, "sessions": chats} for persona, chats in personas.items()]}
 

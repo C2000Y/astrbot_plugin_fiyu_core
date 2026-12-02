@@ -143,7 +143,8 @@ async function main() {
                 styles: { pending: 1 },
               },
               usage: { tokens: 360 },
-              budget: 1000,
+              budgets: {chat:{used:130,limit:800,reserved:0,remaining:670},
+                auxiliary:{used:230,limit:200,reserved:0,remaining:0,exhausted:true,background_paused:true}},
               workers: 0,
               queue: 0,
               model_running: 0,
@@ -153,6 +154,12 @@ async function main() {
               balance: { state: "未检查" },
             };
           if (p === "sessions") return { items: [session] };
+          if (p === "groups") return {revision:s.revision,total:1,items:[{...session,
+            platform_id:"test",group_name:"测试群",group_display_name:"测试群",name_source:"platform",
+            observed:true,members:2,messages:12,active_memories:1,access_state:"active",
+            access_sources:["umo"],scopes:[{...session,members:2,memories:1,active_memories:1}],
+            media:[{kind:"image",label:"绘图与编辑",enabled:false,authorized:false}]}]};
+          if (p === "groups/members") return {total:2,items:[user,user2].map(u=>({...u,personas:[session.persona],memberships:1,blocked_memberships:0}))};
           if (p === "users/identities") return {items:[user,user2].map(u=>({
             identity_id:"G-"+u.uid,uid:u.uid,name:u.name,display_name:"",revision:1,
             platform:"qq_official",platform_id:"test",custom_aliases:[],historical_aliases:u.historical_aliases,
@@ -184,6 +191,7 @@ async function main() {
                 {
                   day: "2026-11-23",
                   module: "reply",
+                  budget_pool: "chat",
                   provider: "deepseek",
                   calls: 1,
                   failures: 0,
@@ -234,7 +242,7 @@ async function main() {
     const page = await context.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    const groupOf={overview:"overview",config:"config",users:"people",memory:"people",
+    const groupOf={overview:"overview",config:"config",users:"people",groups:"people",memory:"people",
       learning:"learning",research:"learning",relay:"relay",usage:"operations",logs:"operations"};
     const openTab=async name=>{
       const group=page.locator('[data-module="'+groupOf[name]+'"]');
@@ -321,6 +329,12 @@ async function main() {
     await page.getByText("紫猫", { exact: true }).waitFor();
     await page.getByRole("button", { name: "批准", exact: true }).click();
     await page.getByRole("table").getByText("已批准", { exact: true }).waitFor();
+    await openTab("groups");
+    await page.getByText("群聊档案",{exact:true}).waitFor();
+    assert.equal(await page.locator(".group-card").count(),1);
+    await page.getByRole("button",{name:"查看群成员",exact:true}).click();
+    await page.getByText("已识别 2 位用户；不代表平台完整群成员名单。",{exact:true}).waitFor();
+    await page.keyboard.press("Escape");
     await openTab("research");
     await page.getByText("事实内容示例",{exact:true}).waitFor();
     await page.getByText("角色观点（非事实）",{exact:true}).waitFor();
@@ -356,14 +370,14 @@ async function main() {
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
     }
     await page.setViewportSize({ width: 390, height: 844 });
-    for(const [tab,title] of [["logs","独立日志"],["research","公开知识笔记"],["relay","受控转达"]]){
+    for(const [tab,title] of [["logs","独立日志"],["research","公开知识笔记"],["relay","受控转达"],["groups","群聊档案"]]){
       await openTab(tab);
       await page.getByText(title,{exact:true}).waitFor();
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),"mobile overflow in "+tab);
     }
     assert.deepEqual(errors, []);
     console.log(
-      "Dashboard: six grouped modules, all nine leaf pages, short-window scroll, retained subpage, configuration/search/save, data-source probe and mobile layout OK",
+      "Dashboard: six grouped modules, all ten leaf pages, short-window scroll, retained subpage, configuration/search/save, group directory, data-source probe and mobile layout OK",
     );
   } finally {
     await browser.close();

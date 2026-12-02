@@ -9,8 +9,10 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import json_response, request
 
+from .core.budget import budget_pool
 from .core.config import ConfigError, defaults
 from .core.engine import Engine
+from .core.groups import GroupDirectory, group_names, group_ref, named_directory, session_names
 from .core.memory import manual_proposal
 from .core.persona_merge import PersonaMerge
 from .core.session_config import PRESETS
@@ -110,6 +112,9 @@ class FiyuCore(Star):
             "config/restore": (self.api_restore_config, "POST"),
             "sessions": (self.api_sessions, "GET"),
             "directory": (self.api_directory, "GET"),
+            "groups": (self.api_groups, "GET"),
+            "groups/members": (self.api_group_members, "GET"),
+            "groups/save": (self.api_group_save, "POST"),
             "media/status": (self.api_media_status, "GET"),
             "media/test": (self.api_media_test, "POST"),
             "users": (self.api_users, "GET"),
@@ -217,20 +222,47 @@ class FiyuCore(Star):
             return fail("插件未就绪", 503)
         cfg = self.engine.config.snapshot()
         rows = await self.engine.store.call("sessions")
-        for row in rows:
-            row["display_name"] = cfg["access"]["group_labels"].get(row["umo"]) or row.get("group_name", "")
-        return json_response({"items": rows})
+        return json_response({"items": [session_names(row, cfg) for row in rows]})
 
     async def api_directory(self):
         if not self.ready():
             return fail("插件未就绪", 503)
         directory = await self.engine.store.call("selection_directory")
         cfg = self.engine.config.snapshot()
-        labels = cfg["access"]["group_labels"]
-        aliases = {umo: alias for alias, umo in cfg["relay"]["group_aliases"].items()}
-        for row in directory["sessions"]:
-            row["display_name"] = labels.get(row["umo"]) or row.get("group_name") or aliases.get(row["umo"], "")
-        return json_response(directory)
+        return json_response(named_directory(directory, cfg))
+
+    async def api_groups(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        groups = GroupDirectory(self.engine.store, self.engine.config)
+        return json_response(await asyncio.to_thread(groups.list, self.q("q"),
+            self.qint("offset", 0, 0, 1000000), self.qint("limit", 50, 1, 100)))
+
+    async def api_group_members(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        try:
+            groups = GroupDirectory(self.engine.store, self.engine.config)
+            return json_response(await asyncio.to_thread(groups.members, self.q("umo", limit=320), self.q("q"),
+                self.qint("offset", 0, 0, 1000000), self.qint("limit", 60, 1, 200)))
+        except ValueError as exc:
+            return fail(exc)
+
+    async def api_group_save(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        try:
+            obj = await self.body()
+            if set(obj) != {"umo", "name", "revision"}:
+                return fail("群聊档案仅支持修改显示名称")
+            groups = GroupDirectory(self.engine.store, self.engine.config)
+            result = await asyncio.to_thread(groups.save_label, obj["umo"], obj["name"], obj["revision"])
+            self.engine.log.emit("CONFIG", "group_label_saved")
+            return json_response({"ok": True, "revision": result["revision"]})
+        except ValueError as exc:
+            return fail(exc)
+        except OSError:
+            return fail("配置写入失败，请检查磁盘和权限", 500)
 
     async def api_media_status(self):
         if not self.ready():
@@ -270,6 +302,10 @@ class FiyuCore(Star):
             return fail("插件未就绪",503)
         items=await self.engine.store.call("list_identities",self.q("scope"),self.q("q"),
             self.qint("offset",0,0,1000000),self.qint("limit",80,1,200))
+        cfg = self.engine.config.snapshot()
+        for item in items:
+            for member in item.get("memberships", []):
+                member.update(group_names(member, cfg))
         return json_response({"items":items})
 
     async def api_save_identity(self):
@@ -394,7 +430,13 @@ class FiyuCore(Star):
     async def api_relay(self):
         if not self.ready():
             return fail("插件未就绪",503)
-        return json_response({"items":await self.engine.store.call("relay_history",100)})
+        rows = await self.engine.store.call("relay_history",100)
+        cfg = self.engine.config.snapshot()
+        for row in rows:
+            if ref := group_ref(row["target_umo"]):
+                names = group_names({**ref, "group_name": row["target_group_name"]}, cfg)
+                row["target_display_name"] = names["group_display_name"] or row["alias"]
+        return json_response({"items": rows})
 
     async def api_versions(self):
         if not self.ready():
@@ -492,6 +534,7 @@ class FiyuCore(Star):
         rows = await self.engine.store.call("usage_rows", self.qint("days", 15, 1, 90))
         prices = self.engine.config.snapshot()["budget"]["pricing"]
         for row in rows:
+            row["budget_pool"] = budget_pool(row["module"])
             rates = prices.get(row["provider"])
             row["cost_cny_estimate"] = (
                 round(
@@ -506,9 +549,11 @@ class FiyuCore(Star):
                 if rates
                 else None
             )
+        _, budgets = await self.engine.gateway.usage_status()
         return json_response(
             {
                 "items": rows,
+                "budgets": budgets,
                 "media": await self.engine.media.overview(self.qint("days", 15, 1, 90)),
                 "note": "用量由 Provider 返回；缺失/embedding 为估算，价格为手动配置的估算，非账单。",
             }

@@ -16,8 +16,6 @@ from .util import contains_dsml, dump, now
 
 FINAL_REPLY_RULES = """当前请求没有可执行工具。现在结束查询，根据已获得的资料和上下文直接回答；无法核实就说明。不要继续请求或模拟工具，不输出调用标记或参数，不声称完成未执行的操作。"""
 
-TEXT_REPLY_RULES = """本轮以自然语言回应。不能调用外部工具，也不要模拟调用或声称完成外部操作。"""
-
 TOOL_RETRY_RULES = """上一份响应的工具调用格式异常，异常部分未执行。请重新生成，使用已经返回的资料，避免重复查询。本轮有工具时只通过原生工具调用接口提交请求；没有工具时直接结束查询并回答。不要复述内部协议或参数。"""
 
 # Compatibility export; actual fallback selection lives in interaction policy.
@@ -59,7 +57,6 @@ def valid_tool_call_fields(names, args, call_ids):
 class ReplyTurn:
     meta: dict
     config: dict
-    task: str
     prompt: str
     system: str
     examples: list
@@ -79,7 +76,7 @@ class ReplyService:
         self.gateway, self.tools, self.log = gateway, tools, log
 
     async def run(self, turn: ReplyTurn, is_open):
-        cfg, meta, task, plan = turn.config, turn.meta, turn.task, turn.plan
+        cfg, meta, plan = turn.config, turn.meta, turn.plan
         max_rounds = cfg["reply"]["max_tool_rounds"]
         max_calls = cfg["reply"]["max_tool_calls"]
         tool_results = []
@@ -91,8 +88,6 @@ class ReplyService:
         recovering = False
         force_summary = False
         scope, turn_id = meta["scope"], turn.turn_id
-        if cfg["models"].get("casual_provider") or cfg["models"].get("deep_provider"):
-            self.log.emit("REPLY", "model_route", "DEBUG", scope=scope, turn_id=turn_id, status=task)
         fallback = fallback_reply(cfg, silent=turn.can_silent, seed=turn_id)
         # Normal path: at most max_rounds tool rounds + one final answer.
         # One extra model request per turn may recover a malformed response.
@@ -110,10 +105,9 @@ class ReplyService:
                                   turn_id=turn_id, reason="stale_topic")
                     return ""
             ready = []
-            if task == "reply":
-                plan.restrict(self.tools.specs(meta, live, turn.explicit))
-                if not force_summary and rounds < max_rounds and used < max_calls:
-                    ready = plan.ready(rounds + 1 < max_rounds and used + 1 < max_calls)
+            plan.restrict(self.tools.specs(meta, live, turn.explicit))
+            if not force_summary and rounds < max_rounds and used < max_calls:
+                ready = plan.ready(rounds + 1 < max_rounds and used + 1 < max_calls)
             system = turn.system
             rules = domain_rules(plan.selected, can_call=bool(ready))
             if rules:
@@ -124,7 +118,7 @@ class ReplyService:
                 system += "\n\n" + TOOL_RETRY_RULES
             prompt, history = turn.prompt, tool_results
             if not ready:
-                system += "\n\n" + (FINAL_REPLY_RULES if task == "reply" else TEXT_REPLY_RULES)
+                system += "\n\n" + FINAL_REPLY_RULES
                 if evidence or force_summary:
                     prompt, history = summary_prompt(turn.prompt, evidence), []
                     self.log.emit("REPLY", "tool_final_summary", "DEBUG", scope=scope,
@@ -132,7 +126,7 @@ class ReplyService:
                                   retry=recovering, stage="summary")
             try:
                 resp = await self.gateway.generate(
-                    task,
+                    "reply",
                     meta["umo"],
                     prompt,
                     system,

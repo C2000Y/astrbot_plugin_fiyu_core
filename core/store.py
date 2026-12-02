@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS sessions (
  kind TEXT NOT NULL, location TEXT NOT NULL, persona TEXT NOT NULL, umo TEXT NOT NULL,
  last_seen REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_umo ON sessions(umo);
 CREATE TABLE IF NOT EXISTS observed_group_names (
  umo TEXT PRIMARY KEY, name TEXT NOT NULL, last_seen REAL NOT NULL
 );
@@ -397,7 +398,7 @@ class Store:
     @staticmethod
     def _observe_group(db, meta):
         name = clean(meta.get("group_name", ""), 80).strip()
-        if meta["kind"] == "group" and name:
+        if meta["kind"] == "group" and name and name != meta["location"]:
             db.execute("""INSERT INTO observed_group_names(umo,name,last_seen)
                 VALUES(?,?,?) ON CONFLICT(umo) DO UPDATE SET
                 name=excluded.name,last_seen=excluded.last_seen""", (meta["umo"], name, now()))
@@ -454,6 +455,75 @@ class Store:
                 if row["umo"] not in item["sessions"] and len(item["sessions"]) < 30:
                     item["sessions"].append(row["umo"])
             return {"sessions": sessions, "users": list(users.values())[:4000]}
+
+    def group_summaries(self):
+        """Group by actual UMO across persona scopes; count rows, not guessed members."""
+        today = day_key()
+        with self.connection() as db:
+            rows = db.execute("""WITH ids AS (
+                SELECT umo,MAX(last_seen) seen FROM sessions WHERE kind='group'
+                GROUP BY umo ORDER BY seen DESC LIMIT 2000
+            ), sc AS (
+                SELECT s.* FROM sessions s JOIN ids ON ids.umo=s.umo WHERE s.kind='group'
+            ), people_counts AS (
+                SELECT p.scope,COUNT(*) members FROM people p JOIN sc ON sc.scope=p.scope GROUP BY p.scope
+            ), unique_people AS (
+                SELECT sc.umo,COUNT(DISTINCT p.uid) members FROM sc JOIN people p ON p.scope=sc.scope GROUP BY sc.umo
+            ), message_counts AS (
+                SELECT m.scope,COUNT(*) messages FROM messages m JOIN sc ON sc.scope=m.scope GROUP BY m.scope
+            ), memory_counts AS (
+                SELECT m.scope,COUNT(*) memories,SUM(m.state='active') active_memories
+                FROM memories m JOIN sc ON sc.scope=m.scope GROUP BY m.scope
+            ), events AS (
+                SELECT d.scope,SUM(CASE WHEN d.kind='received' AND d.day=? THEN d.n ELSE 0 END) received_today,
+                    SUM(CASE WHEN d.kind='replied' AND d.day=? THEN d.n ELSE 0 END) replied_today,
+                    SUM(CASE WHEN d.kind='replied' THEN d.n ELSE 0 END) replies
+                FROM daily_events d JOIN sc ON sc.scope=d.scope GROUP BY d.scope
+            ) SELECT sc.*,COALESCE(g.name,'') group_name,COALESCE(pc.members,0) members,
+                COALESCE(up.members,0) unique_members,COALESCE(mc.messages,0) messages,
+                COALESCE(mm.memories,0) memories,COALESCE(mm.active_memories,0) active_memories,
+                COALESCE(e.received_today,0) received_today,COALESCE(e.replied_today,0) replied_today,
+                COALESCE(e.replies,0) replies FROM sc
+                LEFT JOIN observed_group_names g ON sc.umo=g.umo
+                LEFT JOIN people_counts pc ON pc.scope=sc.scope
+                LEFT JOIN unique_people up ON up.umo=sc.umo
+                LEFT JOIN message_counts mc ON mc.scope=sc.scope
+                LEFT JOIN memory_counts mm ON mm.scope=sc.scope
+                LEFT JOIN events e ON e.scope=sc.scope
+                ORDER BY sc.last_seen DESC,sc.scope""", (today, today)).fetchall()
+        groups = {}
+        sums = ("messages", "memories", "active_memories", "received_today", "replied_today", "replies")
+        for row in rows:
+            group = groups.setdefault(row["umo"], {
+                **{key: row[key] for key in ("platform", "platform_id", "kind", "location", "umo", "group_name", "last_seen")},
+                "observed": True, "scopes": [], "members": row["unique_members"], **dict.fromkeys(sums, 0)})
+            group["scopes"].append({key: row[key] for key in ("scope", "persona", "last_seen", "members", *sums)})
+            for key in sums:
+                group[key] += row[key]
+        return list(groups.values())
+
+    def group_members(self, umo, q=""):
+        with self.connection() as db:
+            rows = db.execute("""SELECT p.uid,p.name,p.display_name,p.blocked,p.last_seen,s.scope,s.persona,
+                COALESCE(i.identity_id,'') identity_id,COALESCE(i.display_name,'') common_name
+                FROM people p JOIN sessions s ON s.scope=p.scope
+                LEFT JOIN identity_memberships m ON m.scope=p.scope AND m.person_ref=p.ref
+                LEFT JOIN person_identities i ON i.identity_id=m.identity_id
+                WHERE s.kind='group' AND s.umo=? ORDER BY p.last_seen DESC,p.scope""", (umo,)).fetchall()
+        people = {}
+        names = {}
+        for row in rows:
+            member = people.setdefault(row["uid"], {"uid": row["uid"], "identity_id": row["identity_id"],
+                "name": row["common_name"] or row["display_name"] or row["name"] or row["uid"],
+                "platform_name": row["name"], "last_seen": row["last_seen"], "scope": row["scope"],
+                "personas": [], "memberships": 0, "blocked_memberships": 0})
+            member["memberships"] += 1
+            member["blocked_memberships"] += int(bool(row["blocked"]))
+            if row["persona"] not in member["personas"]:
+                member["personas"].append(row["persona"])
+            names.setdefault(row["uid"], set()).update((row["uid"], row["name"], row["display_name"], row["common_name"]))
+        query = q.strip().casefold()
+        return [member for uid, member in people.items() if not query or any(query in name.casefold() for name in names[uid])]
 
     def get_session(self, scope: str) -> dict | None:
         with self.connection() as db:
@@ -1747,8 +1817,9 @@ class Store:
 
     def relay_history(self, limit=100):
         with self.connection() as db:
-            return [dict(x) for x in db.execute("""SELECT id,scope,alias,status,created,finished
-                          FROM relay_jobs ORDER BY id DESC LIMIT ?""", (limit,))]
+            return [dict(x) for x in db.execute("""SELECT j.id,j.scope,j.alias,j.status,j.created,j.finished,j.target_umo,
+                          COALESCE(g.name,'') target_group_name FROM relay_jobs j
+                          LEFT JOIN observed_group_names g ON g.umo=j.target_umo ORDER BY j.id DESC LIMIT ?""", (limit,))]
 
     def set_kv(self, key: str, value: Any):
         with self.connection() as db:

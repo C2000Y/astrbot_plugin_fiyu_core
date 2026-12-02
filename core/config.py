@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .budget import legacy_split
 from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
 from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
@@ -61,7 +62,7 @@ SCHEMA = [
                 widget="groups",
             ),
             field("group_labels", "群聊显示名称", {},
-                  "按完整群 UMO 设置管理备注。平台提供群名称时自动显示；本字段仅改显示名称，不修改权限。",
+                  "在群聊管理维护完整 UMO 对应的显示名称，也可通过 JSON 编辑。自定义名称优先，其次平台群名、原转达别名。不修改权限。",
                   widget="group_labels"),
             field(
                 "allow_all_groups",
@@ -182,18 +183,6 @@ SCHEMA = [
                 "空值使用会话当前聊天模型。",
                 widget="chat_provider",
             ),
-            field("casual_provider", "闲聊角色模型 Provider ID", "",
-                  "仅用于不需要工具的简短社交对话。留空使用主聊天模型。",
-                  widget="chat_provider"),
-            field("casual_context_chars", "闲聊模型消息上下文字数", 6000,
-                  "历史消息的字符预算；人格、相关记忆与少量场景示例另计。",
-                  low=800, high=24000),
-            field("deep_provider", "复杂推理模型 Provider ID", "",
-                  "仅用于明确的复杂纯文本推理。留空使用主聊天模型。",
-                  widget="chat_provider"),
-            field("deep_daily_calls", "复杂推理模型每日调用上限", 5,
-                  "选定模型后生效。0=停用独立复杂推理，仍可使用主聊天模型。",
-                  low=0, high=1000),
             field(
                 "decision_provider",
                 "读空气模型 Provider ID",
@@ -950,7 +939,7 @@ SCHEMA = [
             field("daily_topics", "每日自主主题数", 1, "0=暂停。以北京时间计；同一任务的重试/备用选题不另占次数，最终失败仍记录一次尝试。已知无可用来源时不发起选题。", low=0, high=10),
             field("start_hour", "每日最早查阅时间（北京时间）", 12, "后台低优先级；聊天繁忙时让行。", low=0, high=23),
             field("interval_minutes", "主题间隔（分钟）", 60, "多主题也按间隔执行，避免集中消耗。", low=15, high=720),
-            field("daily_tokens", "自主学习每日 Token 预算", 10000, "本地预估预约与供应商返回用量联合控制；仍受全局预算约束。", low=1000, high=200000),
+            field("daily_tokens", "自主学习每日 Token 预算", 10000, "本地预估预约与供应商返回用量联合控制；同时受辅助任务预算约束。", low=1000, high=200000),
             field("data_requests", "每次学习任务公开请求上限", 3, "同一任务中公告切换、网络重试、备用选题、比赛详情合计；只访问内置固定接口，不访问模型提供的 URL。", low=1, high=3),
             field("news_transport", "官方公告数据来源", "rss_first",
                   "rss_first=优先 Steam 官方 RSS，失败再试新闻 API；api_first=相反顺序；rss_only / api_only=仅对应接口。",
@@ -1000,18 +989,26 @@ SCHEMA = [
         "label": "Token 与预算",
         "fields": [
             field(
-                "daily_tokens",
-                "每日 Token 预算（0=不限）",
+                "chat_daily_tokens",
+                "主聊天每日 Token 预算",
                 0,
-                "输入、缓存输入和输出合计；缺失用量时使用估算，非结算金额。",
-                low=0,
+                "普通/复杂回复、工具循环和媒体状态用语。按任务归类；0=不限，-1=停用该池。输入、缓存输入和输出合计。",
+                low=-1,
+                high=100000000,
+            ),
+            field(
+                "aux_daily_tokens",
+                "辅助任务每日 Token 预算",
+                0,
+                "读空气、记忆、表达学习、视觉、OCR、嵌入、自主学习等。即使复用主 Provider 也记入辅助池。0=不限，-1=停用该池。",
+                low=-1,
                 high=100000000,
             ),
             field(
                 "soft_ratio",
-                "后台任务暂停比例",
+                "辅助后台任务暂停比例",
                 0.8,
-                "达到此比例先暂停语言学习、非紧急整理，聊天保留至硬预算。",
+                "辅助池达到此比例先暂停非紧急后台学习与整理，两池硬上限彼此独立。",
                 low=0.3,
                 high=0.99,
             ),
@@ -1172,6 +1169,22 @@ def bounded_strings(value, path, max_items=300, max_len=4000):
 def validate(raw: Any) -> dict:
     if not isinstance(raw, dict):
         raise ConfigError("配置根必须是 JSON 对象")
+    # Accept old JSON imports and startup files without touching the original
+    # on disk. The retired routes are not present in the new effective schema.
+    raw = dict(raw)
+    if isinstance(raw.get("models"), dict):
+        raw["models"] = dict(raw["models"])
+        for old in ("casual_provider", "casual_context_chars", "deep_provider", "deep_daily_calls"):
+            raw["models"].pop(old, None)
+    if isinstance(raw.get("budget"), dict) and "daily_tokens" in raw["budget"]:
+        old_budget = dict(raw["budget"])
+        total = old_budget.pop("daily_tokens")
+        if type(total) is not int or not 0 <= total <= 100000000:
+            raise ConfigError("旧 budget.daily_tokens 必须是 0～100000000 的整数")
+        chat, auxiliary = legacy_split(total)
+        old_budget.setdefault("chat_daily_tokens", chat)
+        old_budget.setdefault("aux_daily_tokens", auxiliary)
+        raw["budget"] = old_budget
     cfg = defaults()
     unknown = set(raw) - set(cfg)
     if unknown:

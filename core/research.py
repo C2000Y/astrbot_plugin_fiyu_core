@@ -519,8 +519,8 @@ class ResearchService:
             meta=await self.session(cfg)
             if not meta:
                 return {"state":"没有符合条件的已观察群聊/人格"}
-            usage=await self.store.call("usage_today",day_key())
-            if (cfg["budget"]["daily_tokens"] and usage["tokens"]>=cfg["budget"]["daily_tokens"]*cfg["budget"]["soft_ratio"]
+            usage,pools=await self.gateway.usage_status()
+            if (pools["auxiliary"]["background_paused"]
                 or usage["module_tokens"].get("research",0)>=settings["daily_tokens"]):
                 return {"state":"预算暂停"}
             budget=RequestBudget(settings["data_requests"])

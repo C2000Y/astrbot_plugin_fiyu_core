@@ -221,9 +221,11 @@ def members_and_relations(db, ids):
     relations=[]
     for batch in _chunks(ids):
         members.extend(_rows(db,"""SELECT p.*,im.identity_id,s.kind,s.location,s.persona,s.umo,s.platform,s.platform_id,
+            COALESCE(gn.name,'') group_name,
             COALESCE((SELECT SUM(d.turns) FROM relationship_days d WHERE d.scope=p.scope AND d.person_ref=p.ref AND d.day>=?),0) local_recent
             FROM identity_memberships im JOIN people p ON p.scope=im.scope AND p.ref=im.person_ref
-            JOIN sessions s ON s.scope=p.scope WHERE im.identity_id IN ("""+_marks(batch)+") ORDER BY p.last_seen DESC,p.scope",
+            JOIN sessions s ON s.scope=p.scope LEFT JOIN observed_group_names gn ON gn.umo=s.umo
+            WHERE im.identity_id IN ("""+_marks(batch)+") ORDER BY p.last_seen DESC,p.scope",
             (day_key(now()-6*86400),*batch)))
         relations.extend(_rows(db,"SELECT * FROM identity_relationships WHERE identity_id IN ("+_marks(batch)+") ORDER BY persona",batch))
     return members,relations

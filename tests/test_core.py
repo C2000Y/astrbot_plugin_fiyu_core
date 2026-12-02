@@ -1412,10 +1412,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_token_hard_soft_limits_and_balance_no_llm(self):
         c = self.engine.config.snapshot()
-        c["budget"].update(daily_tokens=1000, soft_ratio=0.8)
+        c["budget"].update(chat_daily_tokens=1000, aux_daily_tokens=1000, soft_ratio=0.8)
         self.engine.config.save(c, self.engine.config.revision())
         await self.engine.store.call(
             "add_usage", day_key(), "reply", "chat", False, 850, 0, 0, False, 1
+        )
+        await self.engine.store.call(
+            "add_usage", day_key(), "style", "chat", False, 850, 0, 0, False, 1
         )
         with self.assertRaises(BudgetExceeded):
             await self.engine.gateway.generate(
@@ -1426,7 +1429,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             "reply", "test", "hi", "s", output_reserve=10
         )
         self.assertEqual(
-            (await self.engine.store.call("usage_today", day_key()))["tokens"], 990
+            (await self.engine.store.call("usage_today", day_key()))["module_tokens"]["reply"], 990
         )
         with self.assertRaises(BudgetExceeded):
             await self.engine.gateway.generate(

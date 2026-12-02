@@ -12,6 +12,8 @@ from pathlib import Path
 
 from aiohttp import ClientConnectionError
 
+from .budget import (POOL_FIELDS, POOL_LABELS, REPLY_MODULES, budget_pool,
+                     budget_snapshot, pool_used)
 from .embedding import EmbeddingProtocolError, EmbeddingResult, batches, embedding_profile, validated_vectors
 from .util import MAX_REPLY_CHARS, clean, conservative_tokens, day_key, dump, stamp
 
@@ -194,6 +196,9 @@ class DailyLog:
                 entry[k] = v
             elif module == "REPLY" and k == "part_chars" and isinstance(v, list):
                 entry[k] = [n for n in v[:8] if type(n) is int and 0 <= n <= MAX_REPLY_CHARS]
+            elif k == "budget_pool":
+                if type(v) is str and v in POOL_FIELDS:
+                    entry[k] = v
             elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome"):
                 entry[k] = clean(v, 120)
         with self.lock:
@@ -284,9 +289,6 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
-REPLY_MODULES = ("reply", "reply_casual", "reply_deep")
-
-
 class ModelGateway:
     """One place for timeouts, accounting, soft priorities and concurrency limits."""
 
@@ -296,7 +298,7 @@ class ModelGateway:
         self.condition = asyncio.Condition()
         self.running = 0
         self.waiting_foreground = 0
-        self.reserved = defaultdict(int)
+        self.reserved_pools = defaultdict(int)
         self.reserved_calls = defaultdict(int)
         self.reserved_module_tokens = defaultdict(int)
 
@@ -307,8 +309,6 @@ class ModelGateway:
             "vision": "vision_provider",
             "vision_observe": "vision_provider",
             "ocr": "ocr_provider",
-            "reply_casual": "casual_provider",
-            "reply_deep": "deep_provider",
         }.get(module)
         if strict_provider:
             provider = m.get(strict_provider)
@@ -317,14 +317,22 @@ class ModelGateway:
             return provider
         if module == "embedding":
             return m["embedding_provider"]
-        preferred = {
-            "reply": m["chat_provider"],
+        preferred = m["chat_provider"] if module in REPLY_MODULES else {
             "decision": m["decision_provider"] or m["chat_provider"],
             "memory": m["memory_provider"] or m["chat_provider"],
             "style": m["style_provider"] or m["memory_provider"] or m["chat_provider"],
             "research": m["research_provider"] or m["memory_provider"] or m["chat_provider"],
         }.get(module, "")
         return preferred or await self.host.chat_provider(umo)
+
+    async def usage_status(self):
+        async with self.lock:
+            day = day_key()
+            usage = await self.store.call("usage_today", day)
+            settings = self.cfg.snapshot()["budget"]
+            pools = budget_snapshot(settings, usage,
+                {pool: self.reserved_pools[(day, pool)] for pool in POOL_FIELDS})
+            return usage, pools
 
     async def _reserve(
         self, module: str, estimate: int, background: bool, priority: bool
@@ -334,17 +342,18 @@ class ModelGateway:
             usage = await self.store.call("usage_today", d)
             live = self.cfg.snapshot()
             settings = live["budget"]
-            used = usage["tokens"] + self.reserved[d]
-            limit = settings["daily_tokens"]
-            if limit and (
+            pool = budget_pool(module)
+            used = pool_used(usage, pool) + self.reserved_pools[(d, pool)]
+            limit = settings[POOL_FIELDS[pool]]
+            if limit < 0 or limit > 0 and (
                 used + estimate > limit
                 or (
-                    background
+                    pool == "auxiliary" and background
                     and not priority
                     and used >= limit * settings["soft_ratio"]
                 )
             ):
-                raise BudgetExceeded("今日 Token 预算不足或已达到后台暂停线")
+                raise BudgetExceeded(f"今日{POOL_LABELS[pool]} Token 预算不足、停用或达到后台暂停线")
 
             def calls_used(task):
                 return usage["modules"].get(task, 0) + self.reserved_calls[(d, task)]
@@ -359,11 +368,6 @@ class ModelGateway:
             }.get(limit_module, (module,))
             if module_limit and sum(calls_used(task) for task in counted_modules) >= module_limit:
                 raise BudgetExceeded("该模块今日调用次数已达上限")
-            if module == "reply_deep" and (
-                not live["models"].get("deep_provider")
-                or calls_used(module) >= live["models"].get("deep_daily_calls", 0)
-            ):
-                raise BudgetExceeded("独立复杂推理已关闭或达到每日调用上限")
             if module == "vision_observe":
                 reply = live["reply"]
                 if (
@@ -378,7 +382,7 @@ class ModelGateway:
                 if (not research["enabled"] or live["access"]["mode"] != "active"
                     or usage["module_tokens"].get(module,0)+self.reserved_module_tokens[(d,module)]+estimate>research["daily_tokens"]):
                     raise BudgetExceeded("自主学习独立预算不足或已停用")
-            self.reserved[d] += estimate
+            self.reserved_pools[(d, pool)] += estimate
             self.reserved_calls[(d, module)] += 1
             self.reserved_module_tokens[(d,module)] += estimate
         return d
@@ -428,7 +432,8 @@ class ModelGateway:
                     int(elapsed * 1000),
                 )
             finally:
-                self.reserved[day] = max(0, self.reserved[day] - estimate)
+                pool_key = (day, budget_pool(module))
+                self.reserved_pools[pool_key] = max(0, self.reserved_pools[pool_key] - estimate)
                 self.reserved_calls[(day, module)] = max(
                     0, self.reserved_calls[(day, module)] - 1
                 )
@@ -440,6 +445,7 @@ class ModelGateway:
             scope=scope,
             provider=provider,
             task=module,
+            budget_pool=budget_pool(module),
             input=other + cached,
             cached=cached,
             output=output,
