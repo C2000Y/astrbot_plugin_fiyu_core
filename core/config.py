@@ -76,6 +76,18 @@ SCHEMA = [
                 False,
                 "私聊另行启用，并且需要填写私聊用户白名单。",
             ),
+            field("private_open", "开放私聊（不限白名单）", False,
+                  "默认关闭。启用时必须接管私聊，并强制执行每人及全局日 Token 额度；未列入白名单者仅普通文字聊天，不开放媒体、转达或私有知识库。"),
+            field("private_limits_enabled", "白名单私聊也限制用量", False,
+                  "开放私聊时强制限制；此开关可让既有白名单私聊也使用相同额度。"),
+            field("private_user_daily_tokens", "每位用户私聊每日 Token", 20000,
+                  "按统一身份合计主聊天与辅助调用；实际用量结算。单次估算预留，不代表供应商硬限额。", low=1000, high=10000000),
+            field("private_user_overrides", "用户专属私聊 Token 上限", {},
+                  "在用户管理中为统一身份设置；也可编辑 JSON。0 表示禁止模型调用，删除专属上限则继承默认值。仅启用私聊额度限制时生效。"),
+            field("private_daily_tokens", "全部私聊每日 Token", 200000,
+                  "所有被接管私聊共享的额外日额度。", low=1000, high=100000000),
+            field("private_requests_per_minute", "每位用户私聊每分钟请求数", 5,
+                  "按统一身份限制用户触发请求，不按群聊或人格重复计。", low=1, high=30),
             field(
                 "private_users",
                 "私聊用户白名单",
@@ -94,7 +106,7 @@ SCHEMA = [
                 "allowed_platforms",
                 "平台类型",
                 ["qq_official", "qq_official_webhook"],
-                "需要 OneBot 时添加 aiocqhttp。",
+                "需要 OneBot 时添加 aiocqhttp；个人微信添加 weixin_oc（仅私聊）。",
                 widget="lines",
             ),
             field(
@@ -230,12 +242,17 @@ SCHEMA = [
             ),
             field(
                 "timeout_seconds",
-                "回复模型单次超时（秒）",
+                "主聊天模型单次超时（秒）",
                 55,
                 "超时停止等待；底层服务可能仍已计费。",
                 low=10,
                 high=180,
             ),
+            field("memory_timeout_seconds", "记忆提取模型超时（秒）", 120, "后台记忆提取独立超时。", low=10, high=300),
+            field("style_timeout_seconds", "表达学习模型超时（秒）", 120, "后台语言学习独立超时。", low=10, high=300),
+            field("vision_timeout_seconds", "视觉模型超时（秒）", 60, "图片理解独立超时。", low=10, high=180),
+            field("ocr_timeout_seconds", "OCR 模型超时（秒）", 60, "图片文字识别独立超时。", low=10, high=180),
+            field("embedding_timeout_seconds", "Embedding 模型超时（秒）", 30, "单批向量请求独立超时。", low=10, high=180),
             field(
                 "max_parallel_requests",
                 "同时模型请求数",
@@ -717,8 +734,11 @@ SCHEMA = [
                 "auto_approve",
                 "自动批准高置信度模式",
                 False,
-                "默认必须在管理页审核；批准结果才可影响回复。",
+                "默认人工审核；自动批准仍需独立批次证据及高学习价值。",
             ),
+            field("strictness", "表达学习严格程度", "strict", "严格仅收录群独有含义与反复出现的梗；标准允许有辨识度的领域简称；宽松仍排除通用词。", choices=["strict", "standard", "relaxed"]),
+            field("max_new_per_batch", "每批新增候选上限", 3, "无合格表达时不新增。", low=1, high=12),
+            field("min_evidence_batches", "自动批准最少独立证据批数", 2, "重复证据不自动改写人工批准/拒绝的记录。", low=2, high=10),
             field(
                 "max_injected",
                 "最多注入表达模式",
@@ -1103,9 +1123,13 @@ SCHEMA = [
                   widget="media_credential_provider"),
             field("api_origin", "环境变量备用接口地址", "https://dashscope.aliyuncs.com",
                   "仅 FIYU_DASHSCOPE_API_KEY / DASHSCOPE_API_KEY 备用路径使用。已配置 Provider 自动采用其官方域名；千问AI平台使用 https://maas.qianwenaiapi.com。"),
+            field("ffmpeg_directory", "FFmpeg / FFprobe 手动目录", "",
+                  "服务器上同时含 ffmpeg、ffprobe（Windows 为 .exe）的可信本地绝对目录。留空依次使用插件安装版和系统 PATH；不会修改系统环境变量。"),
             field("max_parallel_jobs", "媒体并行任务数", 2, "独立于聊天模型并行额度，避免绘图长任务阻塞群聊。", low=1, high=4),
             field("acknowledge_long_tasks", "长任务开始前应答", True,
                   "绘图与音视频长任务在权限及额度确认后先回应再执行；自然语言调用由聊天模型组织应答。"),
+            field("reference_seconds", "临时参考素材保留（秒）", 300, "同会话同发送者的临时素材；与普通视觉观察回看窗口独立。", low=45, high=900),
+            field("task_wait_seconds", "等待用户补充素材（秒）", 300, "等待主题或素材的任务，过期后不再自动衔接。", low=30, high=900),
             *[field(kind, title, media_defaults(kind),
                     "默认关闭。独立授权、预算、Provider 和超时。", children=media_fields(kind))
               for kind, title in MEDIA_LABELS.items()],
@@ -1176,6 +1200,9 @@ def validate(raw: Any) -> dict:
         raw["models"] = dict(raw["models"])
         for old in ("casual_provider", "casual_context_chars", "deep_provider", "deep_daily_calls"):
             raw["models"].pop(old, None)
+        if type(raw["models"].get("timeout_seconds")) is int:
+            for task in ("memory", "style", "vision", "ocr", "embedding"):
+                raw["models"].setdefault(task + "_timeout_seconds", raw["models"]["timeout_seconds"])
     if isinstance(raw.get("budget"), dict) and "daily_tokens" in raw["budget"]:
         old_budget = dict(raw["budget"])
         total = old_budget.pop("daily_tokens")
@@ -1251,10 +1278,16 @@ def validate(raw: Any) -> dict:
     if "split_on_newline" not in legacy_reply and legacy_reply.get("split_chars") == 150:
         r["split_chars"] = DEFAULT_SPLIT_CHARS
     if any(
-        x not in {"qq_official", "qq_official_webhook", "aiocqhttp"}
+        x not in {"qq_official", "qq_official_webhook", "aiocqhttp", "weixin_oc"}
         for x in a["allowed_platforms"]
     ):
         raise ConfigError("access.allowed_platforms 包含不支持的平台")
+    if a["private_open"] and not a["private_enabled"]:
+        raise ConfigError("开放私聊前需启用接管私聊")
+    if len(a["private_user_overrides"]) > 2000 or any(
+            not re.fullmatch(r"G[0-9a-f]{24}", key) or type(value) is not int or not 0 <= value <= 10000000
+            for key, value in a["private_user_overrides"].items()):
+        raise ConfigError("用户专属私聊 Token 上限需要统一身份 G ID 和 0～10000000 的整数")
     if (
         d["max_pending_messages"] < d["max_batch_messages"]
         or d["merge_max_wait_seconds"] < d["merge_wait_seconds"]
@@ -1408,6 +1441,11 @@ def validate(raw: Any) -> dict:
         raise ConfigError("media.credential_provider 须为有效 Provider ID，不填写密钥")
     if not valid_origin(media["api_origin"]):
         raise ConfigError("media.api_origin 需要已支持的百炼地域或工作空间地址")
+    directory = media["ffmpeg_directory"].strip()
+    if directory and (len(directory)>1024 or "\x00" in directory or "://" in directory
+                      or directory.startswith(("\\\\", "//"))
+                      or not (directory.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", directory))):
+        raise ConfigError("FFmpeg 目录必须是服务器本地绝对路径")
     for kind in MEDIA_LABELS:
         try:
             media[kind] = validate_media(kind, media[kind])

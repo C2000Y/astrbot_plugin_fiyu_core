@@ -105,6 +105,9 @@ class ToolRouter:
         return out
 
     def specs(self, meta, cfg, explicit=False):
+        from .access import trusted_features
+        if not trusted_features(meta,cfg):
+            return []
         specs = []
         if cfg["memory"]["enabled"]:
             specs.append(
@@ -443,7 +446,7 @@ class ToolRouter:
     async def expand(self, plan, ready, args, meta, current, batch):
         spec = next((s for s in ready if s["name"] == "open_tools"), None)
         live = self.config.snapshot()
-        from .memory import allowed
+        from .access import allowed
         if not spec or live["access"]["mode"] != "active" or not allowed(meta, live):
             return dump({"error": "该工具未授权"})
         try:
@@ -465,17 +468,19 @@ class ToolRouter:
         latest_specs = self.specs(
             meta, live, any(r["explicit"] and r["ref"] == current for r in batch)
         )
-        if not spec or not any(s["name"] == name for s in latest_specs):
+        latest = next((s for s in latest_specs if s["name"] == name), None)
+        if not spec or not latest:
             return dump({"error": "该工具未授权"})
         if not isinstance(args, dict):
             return dump({"error": "参数必须为 JSON 对象"})
         try:
             jsonschema.validate(args, spec["parameters"])
+            jsonschema.validate(args, latest["parameters"])
         except jsonschema.ValidationError:
             return dump({"error": "参数与工具定义不符，请检查工具字段与类型"})
         if live["access"]["mode"] != "active":
             return dump({"error": "插件非正式运行模式"})
-        from .memory import allowed
+        from .access import allowed
 
         if not allowed(meta, live):
             return dump({"error": "该会话已被停用"})

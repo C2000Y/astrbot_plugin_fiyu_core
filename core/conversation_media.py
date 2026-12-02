@@ -11,10 +11,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .dashscope_media import DashScopeMedia, duration_seconds, media_format, read_media
+from .attachments import recent_pictures
+from .dependencies import use_converters
 from .media import MeteredResult
 from .media_credentials import MediaCredentials
 from .media_input import prepare
-from .media_policy import configured_allowance, media_target
+from .media_policy import configured_allowance, media_target, speech_characters
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
 from .util import clean, contains_dsml, day_key, now, plain_reply_text, unsafe_secret
 
@@ -89,10 +91,11 @@ async def interruptible(operation, interrupted):
 
 
 class ConversationMedia:
-    def __init__(self, host, store, meter, config, log):
+    def __init__(self, host, store, meter, config, log, dependencies=None):
         self.host, self.store, self.meter, self.config, self.log = host, store, meter, config, log
         self.cache = OrderedDict()
         self.credentials = MediaCredentials(host, config)
+        self.dependencies = dependencies
         # Input processing is separate from paid provider concurrency. A long
         # video cannot occupy the slots for short group/private voice messages.
         self.preparation = {"video": asyncio.Semaphore(1), "audio": asyncio.Semaphore(2)}
@@ -175,9 +178,10 @@ class ConversationMedia:
                         if kind == "stt":
                             work_settings["audio_max_seconds"] = settings["max_units"]
                         try:
-                            prepared = await asyncio.wait_for(prepare(
-                                self.host, item.component, item.kind, work_settings, Path(directory), progress
-                            ), timeout=240 if item.kind == "video" else 120)
+                            with use_converters(self.dependencies.directory(cfg) if self.dependencies else ""):
+                                prepared = await asyncio.wait_for(prepare(
+                                    self.host, item.component, item.kind, work_settings, Path(directory), progress
+                                ), timeout=240 if item.kind == "video" else 120)
                         except asyncio.TimeoutError:
                             raise ModelFailure("media_conversion_failed") from None
                     finally:
@@ -261,14 +265,21 @@ class ConversationMedia:
         return valid[-1] if valid else None
 
     @staticmethod
-    def related_pictures(state, target):
-        cutoff = now() - 45
-        return [image for image in state.images if image.sender == target.row["uid"]
-                      and image.timestamp >= cutoff and image.message <= target.row["seq"]
-                      and (image.source == image.sender or image.message == target.row["seq"])]
+    def related_pictures(state, target, cfg=None):
+        pending = target.info.get("pending_media_task")
+        intent = target.info.get("media_intent")
+        after = pending.after_seq if pending and intent and intent.followup and pending.waiting_for == "reference" else None
+        pictures=recent_pictures(state, target, (cfg or {}).get("media", {}).get("reference_seconds", 300), after_seq=after)
+        # An edit normally refers to the last actual attachment message.
+        # Multiple pictures in that message remain one reference set; do not
+        # accidentally mix an older unrelated picture into the composition.
+        if not pictures:
+            return []
+        latest=max(p.message for p in pictures)
+        return [picture for picture in pictures if picture.message==latest]
 
-    async def references(self, meta, state, target, interruption):
-        candidates = self.related_pictures(state, target)
+    async def references(self, meta, state, target, interruption, candidates=None):
+        candidates = self.related_pictures(state, target, self.config.snapshot()) if candidates is None else candidates
         profiles = await self.store.call("scope_people", meta["scope"])
         blocked = {person["uid"] for person in profiles if person["blocked"]}
         blocked.update(self.config.snapshot()["access"]["blocked_users"])
@@ -276,18 +287,23 @@ class ConversationMedia:
         for image in candidates[-2:]:
             if image.source in blocked or interruption.is_set() or not await self.meter.authorized("image", meta):
                 continue
-            path = await asyncio.wait_for(self.host.image_file(image.component), timeout=8)
-            result.append((image.source, await asyncio.to_thread(read_media, path, IMAGE)))
+            try:
+                path = await asyncio.wait_for(self.host.image_file(image.component), timeout=12)
+                result.append((image.source, await asyncio.to_thread(read_media, path, IMAGE)))
+            except (OSError, asyncio.TimeoutError) as exc:
+                self.log.emit("MEDIA", "reference_unreadable", "WARNING", scope=meta["scope"], task="image",
+                              turn_id=image.message, error_kind="timeout" if isinstance(exc, asyncio.TimeoutError) else "media_download_failed")
+                raise ModelFailure("media_download_failed") from None
         return result
 
-    async def draw(self, meta, state, target, prompt, edit, count, interruption, *, before=None):
+    async def draw(self, meta, state, target, prompt, edit, count, interruption, *, before=None, bound_pictures=None):
         if not prompt or len(prompt) > 1000 or contains_dsml(prompt) or unsafe_secret(prompt):
             raise ModelFailure("invalid_response")
         if not self.host.media_supported(target.event, "image") or not await self.meter.authorized("image", meta):
             raise ModelFailure("unsupported_modality")
         if not 1 <= count <= self.config.snapshot()["media"]["image"]["max_units"]:
             raise BudgetExceeded("图片张数超过单次额度")
-        references = await self.references(meta, state, target, interruption) if edit else []
+        references = await self.references(meta, state, target, interruption, bound_pictures) if edit else []
         if edit and not references:
             return None
         if interruption.is_set():
@@ -331,11 +347,12 @@ class ConversationMedia:
         async def synthesize(live):
             if native:
                 model, api = native
-                return await api.synthesize(model, live["native_voice"], text)
+                return await api.synthesize(model, live["native_voice"], text, stream=live["native_stream"])
             source = await self.host.synthesize(provider, text)
             try:
                 data, mime = await asyncio.to_thread(read_media, source, AUDIO)
-                duration = await asyncio.to_thread(duration_seconds, source, data, mime)
+                with use_converters(self.dependencies.directory(cfg) if self.dependencies else ""):
+                    duration = await asyncio.to_thread(duration_seconds, source, data, mime)
                 if duration > 60:
                     raise ValueError
             except (OSError, TypeError, ValueError, ModelFailure):
@@ -343,7 +360,8 @@ class ConversationMedia:
                 raise ModelFailure("invalid_response") from None
             return MeteredResult((data, mime), len(text), True)
 
-        audio = await interruptible(self.meter.run("tts", meta, len(text), synthesize,
+        units = speech_characters(text) if direct else len(text)
+        audio = await interruptible(self.meter.run("tts", meta, units, synthesize,
             expected=settings, backend="native" if direct else "astrbot"), interruption)
         if audio is None:
             return Delivery()

@@ -6,16 +6,31 @@ import asyncio
 import json
 import sqlite3
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from .media_policy import MEDIA_UNITS, configured_allowance, media_target
-from .memory import allowed
+from .access import allowed, private_whitelisted
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
 from .util import day_key, dump, now
 
 LEDGER_PREFIX = "media_usage:"
 MEDIA_LIMIT = 2000
 UNCERTAIN = {"timeout", "invalid_response", "unknown", "media_result_unknown"}
+_receipt = ContextVar("fiyu_media_receipt", default=None)
+
+
+def note_billed_units(units, *, final=True):
+    receipt = _receipt.get()
+    if receipt is not None and type(units) is int and 0 < units <= 10**8:
+        receipt["actual"] = max(receipt.get("actual", 0), units)
+        if final:
+            receipt["exact"] = True
+
+
+def uncertain_usage(receipt, reserve):
+    return ((receipt["actual"], False) if receipt.get("exact") else
+            (max(receipt.get("actual",0),reserve), True))
 
 
 @dataclass(frozen=True)
@@ -30,7 +45,7 @@ def media_permission(kind, meta, cfg):
     return (
         cfg["access"]["mode"] == "active" and allowed(meta, cfg)
         and settings.get("enabled") and media_target(kind, settings)
-        and (settings.get("allow_private") if meta["kind"] == "private"
+        and (settings.get("allow_private") and private_whitelisted(meta,cfg) if meta["kind"] == "private"
              else meta["location"] in settings.get("allowed_groups", ())
              or meta["umo"] in settings.get("allowed_groups", ()))
     )
@@ -171,6 +186,7 @@ class MediaGateway:
         started = time.monotonic()
         provider = ""
         entered = False
+        receipt = {}
         try:
             if not await self.authorized(kind, meta):
                 raise ModelFailure("media_permission_denied")
@@ -210,21 +226,27 @@ class MediaGateway:
                 entered = True
                 self.log.emit("MEDIA", "provider_call", scope=meta["scope"], task=kind, job=job,
                               provider=provider, backend=backend, stage="submit")
-                result = await asyncio.wait_for(operation(settings), timeout=settings["timeout_seconds"])
+                marker = _receipt.set(receipt)
+                try:
+                    result = await asyncio.wait_for(operation(settings), timeout=settings["timeout_seconds"])
+                finally:
+                    _receipt.reset(marker)
                 if not isinstance(result, MeteredResult) or type(result.units) is not int or result.units < 0:
                     raise ModelFailure("invalid_response")
                 actual, estimated, outcome = result.units, result.estimated, "success"
                 return result.value
             except asyncio.CancelledError:
                 if entered:
-                    actual, estimated, outcome = reserve, True, "unknown"
+                    actual, estimated = uncertain_usage(receipt,reserve)
+                    outcome = "unknown"
                 else:
                     outcome = "cancelled"
                 raise
             except Exception as exc:
                 failure = _model_failure(exc)
-                if entered and failure.category in UNCERTAIN:
-                    actual, estimated, outcome = reserve, True, "unknown"
+                if entered and (failure.category in UNCERTAIN or "actual" in receipt):
+                    actual, estimated = uncertain_usage(receipt,reserve)
+                    outcome = "unknown"
                 self.log.emit("MEDIA", "operation_failed", "WARNING", scope=meta["scope"], task=kind,
                               provider=provider, backend=backend, units=actual, job=job, **failure.log_fields())
                 raise failure from None

@@ -272,6 +272,7 @@ class AstrHost:
         contexts=None,
         tool_results=None,
         images=None,
+        force_tool=False,
     ):
         schemas = (
             ToolSet(
@@ -289,6 +290,8 @@ class AstrHost:
         )
         # Reduce hidden network retries where the native provider supports this option.
         kwargs = {"request_max_retries": 1}
+        if force_tool and schemas and self._supports_forced_tool(provider):
+            kwargs["tool_choice"] = "required"
         if tool_results:
             kwargs["tool_calls_result"] = tool_results
         try:
@@ -307,6 +310,16 @@ class AstrHost:
             raise ModelFailure("provider_unavailable") from None
         except EmptyModelOutputError:
             raise ModelFailure("invalid_response") from None
+
+    def _supports_forced_tool(self, provider_id):
+        # AstrBot 4.29 OpenAI source forwards tool_choice. Do not assume every
+        # compatible model or thinking-mode configuration implements it.
+        try:
+            p = self.context.get_provider_by_id(provider_id)
+            base = str(p.provider_config.get("api_base", "") or p.client.base_url)
+            return urlparse(base).hostname == "api.deepseek.com"
+        except (AttributeError, TypeError, ValueError):
+            return False
 
     @staticmethod
     def tool_result(response, results: list[tuple[str, str]]):
@@ -583,7 +596,8 @@ class AstrHost:
 
     @staticmethod
     def media_supported(event, kind):
-        return kind in ("image", "audio") and event.get_platform_name() in {
+        platform = event.get_platform_name()
+        return (platform == "weixin_oc" and kind == "image") or kind in ("image", "audio") and platform in {
             "aiocqhttp", "qq_official", "qq_official_webhook"
         }
 

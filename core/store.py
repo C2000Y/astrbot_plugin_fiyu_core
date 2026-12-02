@@ -19,7 +19,7 @@ from .personality import legacy_title, legacy_reference, replace_legacy, familia
 KINDS = ("core", "profile", "experience", "ordinary", "temporary", "habit")
 STATES = ("active", "archived", "expired")
 CLARITY_ORDER = {"vivid": 0, "clear": 1, "fuzzy": 2, "trace": 3}
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 DDL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -98,6 +98,15 @@ CREATE TABLE IF NOT EXISTS styles (
  UNIQUE(scope,kind,norm), FOREIGN KEY(scope) REFERENCES sessions(scope)
 );
 CREATE INDEX IF NOT EXISTS style_scope ON styles(scope,status,kind);
+CREATE TABLE IF NOT EXISTS style_batch_evidence (
+ style_id INTEGER NOT NULL, signature TEXT NOT NULL, value REAL NOT NULL,
+ evidence_kind TEXT NOT NULL, meaning TEXT NOT NULL, confidence REAL NOT NULL,
+ PRIMARY KEY(style_id,signature), FOREIGN KEY(style_id) REFERENCES styles(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS style_evidence_messages (
+ style_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+ PRIMARY KEY(style_id,message_id), FOREIGN KEY(style_id) REFERENCES styles(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS style_versions (
  version_id INTEGER PRIMARY KEY AUTOINCREMENT, style_id INTEGER NOT NULL,
  saved REAL NOT NULL, snapshot TEXT NOT NULL,
@@ -119,6 +128,10 @@ CREATE TABLE IF NOT EXISTS image_cache (
  cache_key TEXT PRIMARY KEY, description TEXT NOT NULL, ts REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS private_usage (
+ day TEXT NOT NULL, account_id TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0,
+ calls INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day,account_id)
+);
 CREATE TABLE IF NOT EXISTS relationship_days (
  scope TEXT NOT NULL, person_ref TEXT NOT NULL, day TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1,
  PRIMARY KEY(scope,person_ref,day),
@@ -164,7 +177,8 @@ def dictrow(row):
 def identity_name(value, uid, ref):
     """Missing names and adapter ID placeholders are not real nicknames."""
     name = clean(value, 80)
-    if not name or name in (uid, ref) or "[已隐藏]" in name or name == "[链接]":
+    if (not name or name in (uid, ref) or "[已隐藏]" in name or name == "[链接]"
+        or identity.canonical_global_id(name) or (len(name)==13 and name.startswith("U") and all(c in "0123456789abcdef" for c in name[1:].lower()))):
         return ""
     return name
 
@@ -280,21 +294,21 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
                 raise ValueError(f"不支持的 Fiyu 数据库版本：{version}")
             db.execute("PRAGMA journal_mode=WAL")
-            if version in (1, 2, 3):
+            if version in (1, 2, 3, 4):
                 # Snapshot committed pages, including WAL. Failure stops the upgrade.
                 backup_dir = path.parent / "upgrade_backups"
                 backup_dir.mkdir(exist_ok=True)
-                prefix = {1:"v0.1.0-",2:"v0.1.2-",3:"v0.2.0-"}[version]
+                prefix = {1:"v0.1.0-",2:"v0.1.2-",3:"v0.2.0-",4:"v0.3.4-"}[version]
                 folder = Path(tempfile.mkdtemp(prefix=prefix, dir=backup_dir))
-                with closing(sqlite3.connect(folder / "fiyu-before-v0.2.1.sqlite3")) as backup:
+                with closing(sqlite3.connect(folder / ("fiyu-before-v0.3.5.sqlite3" if version==4 else "fiyu-before-v0.2.1.sqlite3"))) as backup:
                     db.backup(backup)
                     if backup.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                         raise ValueError("升级前数据库备份校验失败")
                 if (path.parent/"config.json").is_file():
-                    shutil.copy2(path.parent/"config.json",folder/"config-before-v0.2.1.json")
+                    shutil.copy2(path.parent/"config.json",folder/("config-before-v0.3.5.json" if version==4 else "config-before-v0.2.1.json"))
             # executescript commits an existing transaction, so BEGIN belongs inside it.
             db.executescript("BEGIN IMMEDIATE;\n" + DDL + identity.DDL)
             if version < 3:
@@ -325,8 +339,9 @@ class Store:
                         self._record_alias(db,a["scope"],a["person_ref"],a["alias"],"imported",a["last_seen"])
                         db.execute("DELETE FROM person_aliases WHERE scope=? AND person_ref=? AND alias=? AND kind='manual'",
                                    (a["scope"],a["person_ref"],a["alias"]))
-            if version < SCHEMA_VERSION:
+            if version < 4:
                 identity.backfill(db)
+            if version < SCHEMA_VERSION:
                 if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("数据库身份关联升级校验失败")
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -441,8 +456,9 @@ class Store:
                 FROM sessions s LEFT JOIN observed_group_names g ON g.umo=s.umo
                 GROUP BY s.platform,s.platform_id,s.kind,s.location,s.umo
                 ORDER BY last_seen DESC LIMIT 2000""")]
-            rows = db.execute("""SELECT s.platform,s.platform_id,p.uid,s.umo,s.kind,
-                COALESCE(NULLIF(i.display_name,''),NULLIF(p.display_name,''),NULLIF(p.name,''),p.uid) name,
+            rows = db.execute("""SELECT s.platform,s.platform_id,p.uid,p.ref,s.umo,s.kind,
+                p.name,p.display_name,COALESCE(i.display_name,'') common_name,
+                COALESCE(i.identity_id,'') identity_id,
                 p.last_seen FROM people p JOIN sessions s ON s.scope=p.scope
                 LEFT JOIN identity_memberships m ON m.scope=p.scope AND m.person_ref=p.ref
                 LEFT JOIN person_identities i ON i.identity_id=m.identity_id
@@ -450,10 +466,33 @@ class Store:
             users = {}
             for row in rows:
                 key = (row["platform"], row["platform_id"], row["uid"])
-                item = users.setdefault(key, {"id": row["uid"], "name": row["name"],
-                    "platform": row["platform"], "platform_id": row["platform_id"], "sessions": []})
+                item = users.setdefault(key, {"id": row["uid"], "name": "",
+                    "identity_id":row["identity_id"], "platform": row["platform"], "platform_id": row["platform_id"], "sessions": [], "nicknames": []})
+                candidates = [identity_name(row[k], row["uid"], row["ref"]) for k in ("common_name","display_name","name")]
+                if not item["name"]:
+                    item["name"] = next((name for name in candidates if name),"")
+                if candidates[0]:
+                    item["name"] = candidates[0]
+                for name in candidates[1:]:
+                    if name and name not in item["nicknames"] and len(item["nicknames"])<30:
+                        item["nicknames"].append(name)
                 if row["umo"] not in item["sessions"] and len(item["sessions"]) < 30:
                     item["sessions"].append(row["umo"])
+            for item in users.values():
+                item["name"] = item["name"] or "未提供昵称"
+            # Older rows may retain a short Ref as the platform nickname.
+            # Historical, genuinely observed names are an admin-only fallback.
+            for row in db.execute("""SELECT s.platform,s.platform_id,p.uid,p.ref,a.alias
+                FROM person_aliases a JOIN people p ON p.scope=a.scope AND p.ref=a.person_ref
+                JOIN sessions s ON s.scope=p.scope
+                WHERE a.kind IN ('observed','display','manual') ORDER BY a.last_seen DESC LIMIT 20000"""):
+                item = users.get((row["platform"],row["platform_id"],row["uid"]))
+                name = identity_name(row["alias"],row["uid"],row["ref"])
+                if item and name and not legacy_title(name):
+                    if item["name"] == "未提供昵称":
+                        item["name"] = name
+                    if name not in item["nicknames"] and len(item["nicknames"])<30:
+                        item["nicknames"].append(name)
             return {"sessions": sessions, "users": list(users.values())[:4000]}
 
     def group_summaries(self):
@@ -647,11 +686,189 @@ class Store:
             for m in members:
                 m["deny_keywords"]=json.loads(m["deny_keywords"])
                 m["habit_opt_in"]=bool(m["habit_opt_in"])
-            return identity.assemble(rows,members,relations)
+            result = identity.assemble(rows,members,relations)
+            for item in result:
+                item["bound_accounts"] = identity.bound_accounts(db,item["identity_id"])
+                item["profiles"] = [dict(r) for r in db.execute(
+                    "SELECT * FROM identity_profiles WHERE identity_id=? ORDER BY persona", (item["identity_id"],))]
+                for profile in item["profiles"]:
+                    sources = json.loads(profile["source_ids"])
+                    profile["source_ids"] = sources
+                    valid = {r["id"]:r["revision"] for r in self._profile_sources(db,item["identity_id"],profile["persona"])}
+                    profile["stale"] = any(valid.get(s.get("id")) != s.get("revision")
+                        for s in sources if isinstance(s,dict))
+            return result
 
     def edit_identity(self, gid, data):
         with self.connection() as db:
             identity.edit_profile(db,gid,data)
+
+    def link_identity(self, source, target, *, share_private=False, unlink=False, share_only=False,
+                      revisions=None, display_name=None):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if revisions is not None:
+                for gid in (source,target):
+                    prior=db.execute("SELECT revision FROM person_identities WHERE identity_id=?", (gid,)).fetchone()
+                    if not prior or type(revisions.get(gid)) is not int or revisions[gid]!=prior[0]:
+                        raise ValueError("用户档案已变化，请刷新后重试")
+            if unlink:
+                identity.unbind_account(db,source,target)
+            elif share_only:
+                identity.update_binding_share(db,source,target,share_private)
+            else:
+                identity.bind_account(db,source,target,share_private)
+                if display_name is not None:
+                    target_row=db.execute("SELECT * FROM person_identities WHERE identity_id=?", (target,)).fetchone()
+                    name=identity._validated_name(display_name,target_row,allow_empty=True)
+                    db.execute("UPDATE person_identities SET display_name=? WHERE identity_id=?", (name,target))
+
+    def identity_revisions(self, ids):
+        with self.connection() as db:
+            return {gid: row[0] for gid in ids if (row:=db.execute(
+                "SELECT revision FROM person_identities WHERE identity_id=?", (gid,)).fetchone())}
+
+    def private_account(self, scope):
+        with self.connection() as db:
+            account = identity.account_for_scope(db, scope)
+            return account, identity.canonical_account(db,account) if account else ""
+
+    def canonical_id(self, account):
+        with self.connection() as db:
+            return identity.canonical_account(db,account)
+
+    def private_usage_today(self, day, canonical):
+        with self.connection() as db:
+            result = db.execute("""SELECT COALESCE(SUM(tokens),0),
+                COALESCE(SUM(CASE WHEN COALESCE(b.canonical_id,u.account_id)=? THEN tokens ELSE 0 END),0)
+                FROM private_usage u LEFT JOIN identity_bindings b ON b.account_id=u.account_id WHERE u.day=?""",
+                (canonical,day)).fetchone()
+            return tuple(result)
+
+    def private_usage_rows(self, day):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""SELECT COALESCE(b.canonical_id,u.account_id) identity_id,
+                SUM(u.tokens) tokens,SUM(u.calls) calls FROM private_usage u
+                LEFT JOIN identity_bindings b ON b.account_id=u.account_id WHERE u.day=? GROUP BY 1""", (day,))]
+
+    def add_private_usage(self, day, account, tokens):
+        with self.connection() as db:
+            db.execute("""INSERT INTO private_usage VALUES(?,?,?,1) ON CONFLICT(day,account_id)
+                 DO UPDATE SET tokens=tokens+excluded.tokens,calls=calls+1""",(day,account,tokens))
+            db.execute("DELETE FROM private_usage WHERE day<?", (day_key(now()-90*86400),))
+
+    def shared_private_memories(self, scope, ref, blocked_uids=(), allowed_uids=None, platforms=None):
+        """Only explicit opt-in, personal core/profile, same persona & private contexts.
+        Never expose source chat text, other users, group records or identifiers.
+        """
+        with self.connection() as db:
+            own = identity.affiliation(db,scope,ref)
+            if not own:
+                return []
+            account = identity.account_for_scope(db,scope)
+            if not account:
+                return []
+            bound = identity.bound_accounts(db,own["identity_id"])
+            sharing = {r["identity_id"] for r in bound if r["share_private"]}
+            if not sharing:
+                return []
+            sharing.add(own["identity_id"])
+            if account not in sharing:
+                return []
+            rows = db.execute("""SELECT m.id,m.title,m.gist,m.updated,m.importance,m.topic_key,p.uid,
+                s.platform,s.platform_id FROM memories m JOIN sessions s ON s.scope=m.scope
+                JOIN people p ON p.scope=m.scope AND p.ref=m.subject
+                JOIN identity_memberships im ON im.scope=m.scope AND im.person_ref=m.subject
+                WHERE im.identity_id=? AND s.persona=? AND s.kind='private' AND m.scope!=?
+                AND p.blocked=0 AND m.state='active' AND m.kind IN ('core','profile')
+                AND (m.valid_until IS NULL OR m.valid_until>?)
+                AND NOT EXISTS(SELECT 1 FROM memory_people mp WHERE mp.memory_id=m.id AND mp.person_ref!=m.subject)
+                ORDER BY m.importance DESC,m.updated DESC LIMIT 50""",
+                (own["identity_id"],own["persona"],scope,now())).fetchall()
+            latest = {}
+            from .util import unsafe_secret
+            for r in rows:
+                if (r["uid"] in blocked_uids or allowed_uids is not None and r["uid"] not in allowed_uids
+                        or platforms is not None and r["platform"] not in platforms
+                        or identity.global_id(r["platform"],r["platform_id"],r["uid"]) not in sharing
+                        or unsafe_secret(r["title"]+r["gist"])):
+                    continue
+                old=latest.get(r["topic_key"])
+                if old is None or old["updated"] < r["updated"]:
+                    latest[r["topic_key"]]=r
+            return [{"id":r["id"],"title":clean(r["title"],100),"gist":clean(r["gist"],300)}
+                    for r in sorted(latest.values(),key=lambda x:(x["importance"],x["updated"]),reverse=True)[:5]]
+
+    def profile_sources(self, gid, persona):
+        with self.connection() as db:
+            return self._profile_sources(db,gid,persona)
+
+    @staticmethod
+    def _profile_sources(db, gid, persona):
+        return [dict(r) for r in db.execute("""SELECT m.id,m.revision,m.title,m.gist,m.scope,s.umo,p.uid FROM memories m
+                JOIN identity_memberships im ON im.scope=m.scope AND im.person_ref=m.subject
+                JOIN sessions s ON s.scope=m.scope JOIN people p ON p.scope=m.scope AND p.ref=m.subject
+                WHERE im.identity_id=? AND s.persona=? AND m.state='active' AND p.blocked=0
+                AND m.kind IN ('core','profile') AND (m.valid_until IS NULL OR m.valid_until>?)
+                AND NOT EXISTS(SELECT 1 FROM memory_people mp WHERE mp.memory_id=m.id AND mp.person_ref!=m.subject)
+                ORDER BY m.importance DESC,m.updated DESC LIMIT 20""", (gid,persona,now()))]
+
+    def save_identity_profile(self, gid, persona, summary, sources, expected=None):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM identity_relationships WHERE identity_id=? AND persona=?", (gid,persona)).fetchone():
+                raise ValueError("未找到该身份的人格关系")
+            prior=db.execute("SELECT revision FROM identity_profiles WHERE identity_id=? AND persona=?", (gid,persona)).fetchone()
+            if expected is not None and expected != (prior[0] if prior else 0):
+                raise ValueError("认知概述已变化，请刷新后重试")
+            if not summary:
+                db.execute("DELETE FROM identity_profiles WHERE identity_id=? AND persona=?", (gid,persona))
+                return
+            valid={r["id"]:r["revision"] for r in self._profile_sources(db,gid,persona)}
+            if any(valid.get(s["id"]) != s["revision"] for s in sources):
+                raise ValueError("来源记忆已变化，请重新生成概述")
+            db.execute("""INSERT INTO identity_profiles(identity_id,persona,summary,source_ids,updated)
+                VALUES(?,?,?,?,?) ON CONFLICT(identity_id,persona) DO UPDATE SET
+                summary=excluded.summary,source_ids=excluded.source_ids,updated=excluded.updated,revision=revision+1""",
+                (gid,persona,clean(summary,1600),dump(sources),now()))
+
+    def profile_for_reply(self, scope, ref, blocked_uids=(), allowed_uids=(), platforms=()):
+        """An approved summary is usable only if every cited fact remains
+        visible here. Cross-group and unshared private evidence cannot leak
+        through a global identity's derived summary.
+        """
+        with self.connection() as db:
+            own=identity.affiliation(db,scope,ref)
+            if not own:
+                return ""
+            profile=db.execute("SELECT * FROM identity_profiles WHERE identity_id=? AND persona=?",
+                               (own["identity_id"],own["persona"])).fetchone()
+            if not profile:
+                return ""
+            sources=json.loads(profile["source_ids"])
+            if not sources:
+                return ""
+            sharing={r["identity_id"] for r in identity.bound_accounts(db,own["identity_id"]) if r["share_private"]}
+            if sharing:
+                sharing.add(own["identity_id"])
+            current=identity.account_for_scope(db,scope)
+            for source in sources:
+                fact=db.execute("""SELECT m.*,s.platform,s.platform_id,s.kind session_kind,p.uid,p.blocked
+                    FROM memories m JOIN sessions s ON s.scope=m.scope
+                    JOIN people p ON p.scope=m.scope AND p.ref=m.subject
+                    JOIN identity_memberships im ON im.scope=m.scope AND im.person_ref=m.subject
+                    WHERE m.id=? AND im.identity_id=? AND s.persona=?
+                    AND NOT EXISTS(SELECT 1 FROM memory_people mp WHERE mp.memory_id=m.id AND mp.person_ref!=m.subject)""",
+                    (source["id"],own["identity_id"],own["persona"])).fetchone()
+                if (not fact or fact["revision"]!=source["revision"] or fact["state"]!="active"
+                    or fact["kind"] not in ("profile","core") or fact["blocked"] or fact["uid"] in blocked_uids
+                    or fact["valid_until"] is not None and fact["valid_until"]<=now()):
+                    return ""
+                if fact["scope"] != scope and not (current in sharing and fact["session_kind"]=="private"
+                    and fact["uid"] in allowed_uids and fact["platform"] in platforms
+                    and identity.global_id(fact["platform"],fact["platform_id"],fact["uid"]) in sharing):
+                    return ""
+            return profile["summary"]
 
     def edit_person(self, scope: str, uid: str, data: dict) -> None:
         # Old clients may submit role/affinity; if explicitly present, these
@@ -1250,14 +1467,14 @@ class Store:
                     (*params, limit, offset),
                 )
             ]
-            self._attach_memory_people(db, result)
+            self._attach_memory_people(db, result, admin=True)
         for r in result:
             r["visible_text"] = visible_text(r)
             r["source_ids"] = json.loads(r["source_ids"])
             r["evidence"] = json.loads(r["evidence"])
         return result
 
-    def _attach_memory_people(self, db, rows):
+    def _attach_memory_people(self, db, rows, *, admin=False):
         """Attach current identities and history to the returned rows, not stored prose."""
         if not rows:
             return rows
@@ -1287,6 +1504,15 @@ class Store:
             subject = people.get((r["scope"], r["subject"]))
             if subject:
                 r["subject_name"] = compact_person(subject)["name"]
+                if admin and r["subject_name"] == subject["ref"] and subject.get("identity_id"):
+                    for candidate in db.execute("""SELECT p.uid,p.ref,p.name,p.display_name FROM people p
+                        JOIN identity_memberships im ON im.scope=p.scope AND im.person_ref=p.ref
+                        WHERE im.identity_id=? ORDER BY p.last_seen DESC""", (subject["identity_id"],)):
+                        name=identity_name(candidate["display_name"],candidate["uid"],candidate["ref"]) or identity_name(
+                            candidate["name"],candidate["uid"],candidate["ref"])
+                        if name and not legacy_title(name):
+                            r["subject_name"]=name
+                            break
         return rows
 
     def memory_versions(self, mid: int) -> list[dict]:
@@ -1513,18 +1739,22 @@ class Store:
             db.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", (key, dump(dimension)))
             return saved
 
-    def commit_styles(self, scope: str, styles: list[dict], ids: list[int], auto=False):
+    def commit_styles(self, scope: str, styles: list[dict], ids: list[int], auto=False, *, min_batches=None):
         with self.connection() as db:
             for s in styles:
-                status = "approved" if auto and s["confidence"] >= 0.92 else "pending"
+                # Legacy/manual import keeps previously documented semantics.
+                status = "approved" if auto and min_batches is None and s["confidence"] >= 0.92 else "pending"
+                norm = entity_key(s["pattern"])
+                old = db.execute("SELECT * FROM styles WHERE scope=? AND kind=? AND norm=?",
+                                 (scope,s["kind"],norm)).fetchone()
                 db.execute(
                     """INSERT INTO styles(scope,kind,pattern,norm,meaning,example,confidence,status,created,updated)
-                    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,kind,norm) DO UPDATE SET count=count+1,updated=excluded.updated""",
+                    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope,kind,norm) DO NOTHING""",
                     (
                         scope,
                         s["kind"],
                         s["pattern"],
-                        entity_key(s["pattern"]),
+                        norm,
                         s["meaning"],
                         s["example"],
                         s["confidence"],
@@ -1533,6 +1763,31 @@ class Store:
                         now(),
                     ),
                 )
+                item = db.execute("SELECT * FROM styles WHERE scope=? AND kind=? AND norm=?",
+                                  (scope,s["kind"],norm)).fetchone()
+                if min_batches is None:
+                    if old:
+                        db.execute("UPDATE styles SET count=count+1,updated=? WHERE id=?", (now(), item["id"]))
+                    continue
+                sources=sorted(set(s.get("source_ids",[])) & set(ids))
+                if not sources or any(db.execute("SELECT 1 FROM style_evidence_messages WHERE style_id=? AND message_id=?",
+                        (item["id"],seq)).fetchone() for seq in sources):
+                    continue
+                signature = hashlib.sha256(dump(sources).encode()).hexdigest()
+                inserted = db.execute("""INSERT OR IGNORE INTO style_batch_evidence
+                    VALUES(?,?,?,?,?,?)""", (item["id"],signature,s["learning_value"],
+                    s["evidence_kind"],s["meaning"],s["confidence"])).rowcount
+                if inserted:
+                    db.executemany("INSERT INTO style_evidence_messages VALUES(?,?)",
+                                   ((item["id"],seq) for seq in sources))
+                if inserted and old:
+                    db.execute("UPDATE styles SET count=count+1,updated=? WHERE id=?", (now(),item["id"]))
+                # Require independent supporting batches and consistent meaning;
+                # don't overwrite an administrator's rejection or approval.
+                evidence = db.execute("SELECT * FROM style_batch_evidence WHERE style_id=?", (item["id"],)).fetchall()
+                if (auto and item["status"]=="pending" and len(evidence)>=min_batches
+                    and all(e["confidence"]>=0.92 and e["value"]>=0.85 and normalized(e["meaning"])==normalized(item["meaning"]) for e in evidence)):
+                    db.execute("UPDATE styles SET status='approved',revision=revision+1 WHERE id=? AND status='pending'", (item["id"],))
             self.mark_done(db, "style", ids)
 
     def list_styles(self, scope="", q="", status="", offset=0, limit=100) -> list[dict]:
@@ -1552,7 +1807,9 @@ class Store:
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT * FROM styles"
+                    """SELECT styles.*,
+                    (SELECT MAX(e.value) FROM style_batch_evidence e WHERE e.style_id=styles.id) learning_value,
+                    (SELECT COUNT(*) FROM style_batch_evidence e WHERE e.style_id=styles.id) verified_batches FROM styles"""
                     + where
                     + " ORDER BY updated DESC LIMIT ? OFFSET ?",
                     (*args, limit, offset),
@@ -1640,6 +1897,7 @@ class Store:
         output: int,
         estimated: bool,
         ms: int,
+        private_account="",
     ):
         with self.connection() as db:
             db.execute(
@@ -1657,6 +1915,10 @@ class Store:
                     ms,
                 ),
             )
+            if private_account:
+                db.execute("""INSERT INTO private_usage VALUES(?,?,?,1)
+                    ON CONFLICT(day,account_id) DO UPDATE SET tokens=tokens+excluded.tokens,calls=calls+1""",
+                    (day,private_account,other+cached+output))
 
     def usage_today(self, day: str) -> dict:
         with self.connection() as db:
@@ -1903,6 +2165,7 @@ class Store:
                 "DELETE FROM daily_events WHERE day<?", (day_key(ts - 365 * 86400),)
             )
             db.execute("DELETE FROM usage WHERE day<?", (day_key(ts - 365 * 86400),))
+            db.execute("DELETE FROM private_usage WHERE day<?", (day_key(ts - 90 * 86400),))
             db.execute("DELETE FROM relationship_days WHERE day<?", (day_key(ts-30*86400),))
             db.execute("DELETE FROM habit_observations WHERE day<?", (day_key(ts-(cfg["habits"]["window_days"]-1)*86400),))
             db.execute("UPDATE relay_jobs SET status='expired',body='',finished=? WHERE status IN ('pending','drafting') AND expires<=?", (ts,ts))

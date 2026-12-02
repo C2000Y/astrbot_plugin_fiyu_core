@@ -7,15 +7,16 @@ import re
 import time
 import uuid
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
 from .. import __version__
+from .access import allowed, private_whitelisted, session_managed, trusted_features
 from .config import ConfigStore
 from .decision import DECISION_SYSTEM, DecisionTraffic, has_signal, parse_judgment
 from .dota import DotaService
-from .memory import MemoryService, allowed, protocol_bot_message, safe_identity_links, transcript
+from .memory import MemoryService, protocol_bot_message, safe_identity_links, transcript
 from .personality import (INDEPENDENCE, behavior, cooling_phrases, energy_value, familiarity,
                           interested, legacy_reference, light_filter, persona_prompt, scene_for,
                           scene_examples, style_rules, SILENT)
@@ -33,7 +34,10 @@ from .conversation_media import (ConversationMedia, RecentMedia, RECENT_MEDIA_SE
                                  explicit_request, media_question, request_text)
 from .media_policy import media_target
 from .interaction import InteractionResponder, fallback_reply
-from .media_actions import MediaActions, media_intent, legacy_action, CANCEL_MEDIA
+from .media_actions import MediaActions, MediaIntent, DEFINITIONS, media_intent, legacy_action, CANCEL_MEDIA
+from .attachments import current_task, wait_for_task, recent_pictures, expire_attachments
+from .capabilities import CapabilityManager
+from .dependencies import DependencyManager
 from .tool_contracts import DeferredAction
 from .media_jobs import MediaJobs
 from .vision import RecentImage, VisionService, VisionTurn, needs_description, related_images, wants_ocr
@@ -105,6 +109,7 @@ class SessionState:
     last_vision_observation: float | None = None
     traffic: DecisionTraffic = field(default_factory=DecisionTraffic)
     media_clarifications: dict = field(default_factory=dict)
+    media_cancelled_before: dict = field(default_factory=dict)
 
 
 class Engine:
@@ -118,9 +123,11 @@ class Engine:
         self.gateway = ModelGateway(host, self.store, self.config, self.log)
         self.vision = VisionService(host, self.store, self.gateway, self.log)
         self.media = MediaGateway(self.gateway, self.store, self.config, self.log)
-        self.conversation_media = ConversationMedia(host, self.store, self.media, self.config, self.log)
+        self.dependencies = DependencyManager(root, self.config, self.log)
+        self.conversation_media = ConversationMedia(host, self.store, self.media, self.config, self.log, self.dependencies)
         self.interactions = InteractionResponder(self.gateway, self.config, self.log)
         self.media_actions = MediaActions(self.media, self.conversation_media.credentials)
+        self.capabilities = CapabilityManager(self.media_actions)
         self.media_jobs = MediaJobs(self.conversation_media, self.media, self.config, self.interactions, self.log)
         self.memory = MemoryService(
             self.store, self.gateway, host, self.config, self.log
@@ -136,6 +143,7 @@ class Engine:
             host, self.store, self.config, self.gateway, self.tools, self.log,
         )
         self.states = {}
+        self.private_rate = {}
         self.tasks = set()
         self.running = False
         self.actions = {}
@@ -208,16 +216,7 @@ class Engine:
     @staticmethod
     def scope_managed(info, cfg):
         # Check the session allowlist separately from the sender blocklist, so explicitly blocked users cannot fall through to default LLM.
-        a = cfg["access"]
-        if a["mode"] == "off" or info["platform"] not in a["allowed_platforms"]:
-            return False
-        if info["kind"] == "private":
-            return a["private_enabled"] and info["uid"] in a["private_users"]
-        return (
-            a["allow_all_groups"]
-            or info["location"] in a["allowed_groups"]
-            or info["umo"] in a["allowed_groups"]
-        )
+        return session_managed(info,cfg)
 
     async def on_event(self, event):
         cfg = self.config.snapshot()
@@ -258,7 +257,7 @@ class Engine:
             return
         persona = await self.host.persona(event, cfg)
         scope = scope_key(
-            info["platform_id"], info["kind"], info["location"], persona["id"]
+            info["platform_id"], info["kind"], info["location"], persona["id"], info["platform"]
         )
         cfg = effective_config(cfg, scope)
         meta = {
@@ -272,6 +271,18 @@ class Engine:
         person = await self.store.call("person", scope, info["uid"])
         if person and person["blocked"]:
             return
+        if active and info["kind"]=="private" and (cfg["access"]["private_open"] or cfg["access"]["private_limits_enabled"]):
+            from .identity import global_id
+            account = global_id(info["platform"], info["platform_id"], info["uid"])
+            key = await self.store.call("canonical_id", account)
+            queue = self.private_rate.setdefault(key, deque())
+            tick = time.monotonic()
+            while queue and tick - queue[0] >= 60:
+                queue.popleft()
+            if len(queue) >= cfg["access"]["private_requests_per_minute"]:
+                self.log.emit("DECISION","private_rate_limit",scope=scope,status="local_skip")
+                return
+            queue.append(tick)
         if not info["directed"] and info.get("unverified_quotes"):
             # The official adapter may deliver the quoted text without an author ID.
             # Only infer a reply when a recent, unambiguous text matches our own submitted message.
@@ -309,10 +320,20 @@ class Engine:
         if info["poke"] and not cfg["decision"]["poke_reply"]:
             return
         if active and not info["at_others"] and not denied:
-            state.media_clarifications = {uid: value for uid, value in state.media_clarifications.items()
-                                          if value[1] > now()}
-            pending_kind, _, pending_operation = state.media_clarifications.get(info["uid"], ("", 0, ""))
-            intent = media_intent(info, cfg, pending_kind, pending_operation)
+            prior = current_task(state, info["uid"])
+            details = prior and prior.waiting_for == "details" and not info["images"] and not incoming
+            intent = media_intent(info, cfg, prior.kind if details else "", prior.operation if details else "")
+            # The next actual attachment from the requester is a continuation,
+            # not an unrelated ordinary image/audio message.
+            if prior and not CANCEL_MEDIA.fullmatch(request_text(info, cfg)):
+                supplied = (prior.waiting_for == "reference" and bool(info["images"])
+                    or prior.waiting_for in ("audio", "video") and any(k == prior.waiting_for for k, _ in incoming))
+                if supplied and not intent.kind:
+                    intent = MediaIntent(prior.kind, followup=True, operation=prior.operation)
+                    info["pending_media_task"] = prior
+                    info["direct_reason"] = "media_followup"
+                elif intent.followup:
+                    info["pending_media_task"] = prior
             info["media_intent"] = intent
             media_request = explicit_request(info, cfg)
             if ((media_request and self.media.enabled(media_request[0], meta, cfg))
@@ -323,8 +344,6 @@ class Engine:
                 # Addressed media requests are not ordinary read-air samples.
                 directed = True
                 info["direct_reason"] = "media_intent"
-            if directed and intent.needs_details:
-                state.media_clarifications[info["uid"]] = (intent.kind, now() + 180, intent.operation)
             if directed and (intent.kind or intent.inquiry):
                 self.log.emit("MEDIA", "intent_detected", scope=scope, task=intent.kind or "inquiry",
                     status="clarify" if intent.needs_details else "inquiry" if intent.inquiry else "direct",
@@ -333,14 +352,14 @@ class Engine:
         explicit = bool(
             cfg["memory"]["enabled"]
             and cfg["memory"]["explicit_immediate"]
-            and (info["kind"] == "group" or cfg["memory"]["capture_private"])
+            and (info["kind"] == "group" or cfg["memory"]["capture_private"] and private_whitelisted(info,cfg))
             and (directed or name_hit)
             and REMEMBER_RE.search(info["original"])
         )
         capt = (
             active
             and cfg["memory"]["enabled"]
-            and (info["kind"] == "group" or cfg["memory"]["capture_private"])
+            and (info["kind"] == "group" or cfg["memory"]["capture_private"] and private_whitelisted(info,cfg))
             and not denied
         )
         learning = (
@@ -378,10 +397,13 @@ class Engine:
         if denied and not (directed or name_hit):
             self.log.emit("DECISION", "user_rule_silence", scope=scope, status="local_skip")
             return
+        expire_attachments(state, cfg["media"]["reference_seconds"])
         if info["images"] and not denied:
             senders = info.get("image_senders", [row["uid"]] * len(info["images"]))
             for component, source in zip(info["images"], senders):
                 state.images.append(RecentImage(row["seq"], row["uid"], row["ts"], component, source))
+            self.log.emit("MEDIA", "image_received", scope=scope, stage="ingress",
+                          count=len(info["images"]), cached=len(state.images), turn_id=row["seq"])
         while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
             state.media.popleft()
         cached = 0
@@ -401,13 +423,37 @@ class Engine:
                 stt_allowed=bool(stt_allowed), omni_allowed=bool(omni_allowed))
         info["name_hit"] = name_hit
         pending = Pending(event, row, info, persona, denied)
+        if active and directed and not denied and not info["at_others"]:
+            intent = info.get("media_intent") or MediaIntent()
+            # Prepare the waiting state at ingress, before the next separate
+            # QQ attachment event can arrive or an earlier turn starts.
+            if intent.kind and not intent.inquiry and self.media.enabled(intent.kind, meta, cfg):
+                waiting = intent.awaiting or ("details" if intent.needs_details else "")
+                if intent.operation == "edit" and not waiting and not intent.followup and not recent_pictures(
+                        state, pending, cfg["media"]["reference_seconds"]):
+                    waiting = "reference"
+                if waiting:
+                    explicit = explicit_request(info, cfg)
+                    content = explicit[1] if explicit and not intent.needs_details and not intent.awaiting else ""
+                    task = wait_for_task(state, row["uid"], cfg, kind=intent.kind, operation=intent.operation,
+                        request=request_text(info, cfg), waiting_for=waiting, after_seq=row["seq"], content=content)
+                    info["pending_media_task"] = task
+                    self.log.emit("MEDIA", "awaiting_input", scope=scope, task=intent.kind, status=waiting,
+                                  turn_id=row["seq"])
+        cancelling = CANCEL_MEDIA.fullmatch(request_text(info, cfg))
+        if active and not denied and not info["at_others"] and cancelling:
+            waiting = state.media_clarifications.pop(info["uid"], None)
+            state.media_cancelled_before[info["uid"]] = row["seq"]
+            while len(state.media_cancelled_before) > 80:
+                state.media_cancelled_before.pop(next(iter(state.media_cancelled_before)))
+            if waiting:
+                info["media_cancelled"] = True
+                self.log.emit("MEDIA", "waiting_cancelled", scope=scope, task=waiting.kind, turn_id=row["seq"])
         if active and not denied and not info["at_others"] and self.media_jobs.cancel(
                 scope, info["uid"], request_text(info, cfg)):
             state.media_clarifications.pop(info["uid"], None)
             self._interrupt(state, pending, cfg)
             return
-        if CANCEL_MEDIA.fullmatch(request_text(info, cfg)):
-            state.media_clarifications.pop(info["uid"], None)
         if active and self._interrupt(state,pending,cfg)=="stop":
             return
         max_p = cfg["decision"]["max_pending_messages"]
@@ -534,6 +580,15 @@ class Engine:
                 )
             )
         )
+
+    @staticmethod
+    def _media_solicited(meta, target, direct):
+        # An ordinary conversational continuation may deserve a reply, but
+        # is not itself authorization to purchase a new media output.
+        intent=target.info.get("media_intent")
+        return bool(direct and not target.info["at_others"] and (
+            meta["kind"]=="private" or target.row["directed"] or target.info.get("name_hit")
+            or target.replan_depth or intent and intent.followup))
 
     async def _safe_context(self, scope, cfg, limit, latest):
         rows = await self.store.call("context", scope, limit, latest)
@@ -677,7 +732,8 @@ class Engine:
             return []
         provider_field = "ocr_provider" if ocr else "vision_provider"
         provider = cfg["models"][provider_field]
-        if not reply["image_enabled"] or not provider or self._interrupted(state):
+        if (not reply["image_enabled"] or not provider or self._interrupted(state)
+                or not trusted_features(meta,cfg)):
             return []
         blocked = set(cfg["access"]["blocked_users"]) | {p["uid"] for p in people if p["blocked"]}
         candidates = related_images(
@@ -695,7 +751,8 @@ class Engine:
             if (self._interrupted(state) or not settings["image_enabled"]
                     or live["access"]["mode"] != "active"
                     or live["models"][provider_field] != provider
-                    or not self.scope_managed(meta, live)):
+                    or not self.scope_managed(meta, live)
+                    or not trusted_features(meta,live)):
                 return []
             if stage != "reply" and settings["vision_strategy"] != reply["vision_strategy"]:
                 return []
@@ -770,34 +827,52 @@ class Engine:
         links = message_identity_refs(target.row)
         deny = {p["ref"] for p in people if p["blocked"] or p["uid"] in cfg["access"]["blocked_users"]}
         related = list(dict.fromkeys(ref for values in links.values() for ref in values if ref not in deny))
-        mem = await self.memory.auto_context(meta, cfg, current, prompt_text, related_refs=related)
-        style = await self.memory.style_context(
+        guest = not trusted_features(meta,cfg)
+        mem = "" if guest else await self.memory.auto_context(meta, cfg, current, prompt_text, related_refs=related)
+        style = "" if guest else await self.memory.style_context(
             meta["scope"], cfg, focus[-1000:], cooldown, scene=scene
         )
         if self._interrupted(state):
             return ""
-        vision = await self._describe_vision(meta, state, batch, cfg, people, stage="reply")
+        intent = target.info.get("media_intent") or media_intent(target.info, cfg)
+        # Reference image editing uses the actual bytes, not an AI caption.
+        # This also avoids charging for an unnecessary vision call.
+        vision = [] if intent.kind == "image" and intent.operation == "edit" else await self._describe_vision(
+            meta, state, batch, cfg, people, stage="reply")
         if self._interrupted(state):
             return ""
         explicit = cfg["memory"]["explicit_immediate"] and any(
             p.row["explicit"] and p.row["ref"] == current for p in batch
         )
-        intent = target.info.get("media_intent") or media_intent(target.info, cfg)
-        turn_meta = {**meta, "solicited": direct and not target.info["at_others"],
+        pending_task = target.info.get("pending_media_task")
+        turn_meta = {**meta, "solicited": self._media_solicited(meta,target,direct),
+                     "trusted_private": meta["kind"]=="private" and not guest,
                      "media_kind": intent.kind, "media_clarify": intent.needs_details,
-                     "media_inquiry": intent.inquiry, "media_operation": intent.operation}
-        if intent.kind or intent.inquiry:
+                     "media_inquiry": intent.inquiry, "media_operation": intent.operation,
+                     "media_waiting": intent.awaiting,
+                     "media_followup": intent.followup,
+                     "media_user_text": request_text(target.info, cfg),
+                     "media_pending_request": pending_task.request if pending_task else ""}
+        if direct or intent.kind or intent.inquiry:
             supported = getattr(self.host, "media_supported", lambda *_: False)
             blocked = {p["uid"] for p in people if p["blocked"]} | set(cfg["access"]["blocked_users"])
             image_out = supported(target.event, "image")
             turn_meta["media_inputs"] = {
                 "generate_image": image_out,
                 "edit_image": image_out and any(pic.source not in blocked for pic in
-                    self.conversation_media.related_pictures(state, target)),
+                    self.conversation_media.related_pictures(state, target, cfg)),
                 "transcribe_audio": self.conversation_media.related_audio(state, target, "stt") is not None,
                 "analyze_media": self.conversation_media.related_audio(state, target, "omni") is not None,
                 "speak": supported(target.event, "audio"),
             }
+        # An attachment that satisfies an existing, explicit task may need a
+        # single native tool-choice recovery. Ordinary speech and ambiguous
+        # follow-ups must never be forced to purchase media.
+        turn_meta["media_confirmed"] = bool(
+            turn_meta["solicited"] and not intent.awaiting and not intent.needs_details and not intent.inquiry
+            and (intent.followup and pending_task and pending_task.waiting_for == "reference"
+                 and target.info["images"] or intent.creative or intent.confirmed or explicit_request(target.info, cfg))
+        )
         context_chars = cfg["persona"]["context_chars"]
         relevant = list(dict.fromkeys([current, *related, *(r["ref"] for r in reversed(rows[-15:]) if not r["bot"])]))
         by_ref = {p["ref"]: p for p in people}
@@ -852,7 +927,7 @@ class Engine:
             request_data["style_counterexamples"] = negatives
         if target.replan_depth:
             request_data["turn_notice"]="前一轮未发送内容已停止。根据已实际发送消息与本次补充继续，不重复旧段落。"
-        if cfg["research"]["enabled"] and cfg["research"]["recall_count"]:
+        if not guest and cfg["research"]["enabled"] and cfg["research"]["recall_count"]:
             note=await self.research.recall(meta,cfg,prompt_text)
             if note["notes"]:
                 request_data["public_research_notes"]=note
@@ -868,9 +943,13 @@ class Engine:
             )
         if direct and (intent.kind or intent.inquiry):
             request_data["media_capabilities"] = self.media_actions.describe(turn_meta, cfg)
+            if pending_task:
+                request_data["pending_media_task"] = pending_task.context()
             if intent.needs_details:
                 request_data["media_notice"] = ("用户未说明要如何改图，请追问修改要求。" if intent.operation == "edit" else
                     "用户只提出绘图请求而没有具体画面；用人格自然追问，不能自行补主题或启动生成。")
+            elif intent.awaiting:
+                request_data["media_notice"] = "本人表示还会发送素材。请自然等候，不能使用旧素材或启动付费任务。"
             elif intent.inquiry:
                 request_data["media_notice"] = "只回答用户询问的能力和真实配置状态，不执行媒体任务。"
             elif intent.followup:
@@ -882,9 +961,20 @@ class Engine:
         specs = self.tools.specs(turn_meta, cfg, explicit)
         aliases = self.dota.aliases if cfg["dota"]["enabled"] else {}
         plan = ToolPlan(specs, cfg, focus, prompt_text, scene, direct, aliases)
-        if intent.kind and "media" in plan.available:
+        if "media" in plan.available and (intent.kind or direct and any(s["name"]=="plan_media" for s in specs)):
             plan.selected.add("media")
         request_data["available_tool_categories"] = [plan.labels.get(g, g) for g in sorted(plan.available)]
+        request_data["capabilities"] = self.capabilities.snapshot(turn_meta, cfg, plan)
+        if private_whitelisted(meta,cfg) and cfg["memory"]["enabled"]:
+            shared = await self.store.call("shared_private_memories", meta["scope"], current,
+                cfg["access"]["blocked_users"],cfg["access"]["private_users"],cfg["access"]["allowed_platforms"])
+            if shared:
+                request_data["bound_personal_facts"] = [{"title":v["title"],"gist":v["gist"]} for v in shared]
+        if not guest and cfg["memory"]["enabled"]:
+            profile = await self.store.call("profile_for_reply", meta["scope"], current,
+                cfg["access"]["blocked_users"],cfg["access"]["private_users"],cfg["access"]["allowed_platforms"])
+            if profile:
+                request_data["reviewed_speaker_profile"] = profile
         can_silent = bool(
             social["enabled"] and social["casual_silence"]
             and meta["kind"] == "group" and not direct and not explicit
@@ -899,6 +989,10 @@ class Engine:
             + CHAT_RULES
             + "\n\n" + INDEPENDENCE
         )
+        sys += ("\ncapabilities 是插件当前真实能力清单，工具定义可能按需加载。"
+                "未在本轮加载不等于不会；需要时可发现已授权工具。"
+                "媒体任务必须由本人明确提出；缺主题或素材可通过 plan_media 保存等待，"
+                "等待状态不是已开始或已完成，只有执行器返回的真实结果才能确认。")
         if social["enabled"]:
             sys += "\n" + style_rules(social, scene, detail)
         reply_settings = cfg["reply"]
@@ -993,7 +1087,8 @@ class Engine:
                     ext_id="bot-" + uuid.uuid4().hex, uid="BOT",
                     name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=part, ts=now(), bot=True,
                     memory_done=not cfg["memory"]["enabled"] or
-                    (meta["kind"] == "private" and not cfg["memory"]["capture_private"]), style_done=True,
+                    (meta["kind"] == "private" and (not cfg["memory"]["capture_private"]
+                     or not private_whitelisted(meta,cfg))), style_done=True,
                 ), count_submission=True)
         except asyncio.CancelledError:
             status = "cancelled"
@@ -1053,7 +1148,7 @@ class Engine:
         batch = [p for p in batch if not p.denied]
         if not batch:
             return
-        if meta["kind"]=="private" and cfg["access"]["mode"]=="active":
+        if cfg["access"]["mode"]=="active" and private_whitelisted(meta,cfg):
             last=batch[-1]
             relay_request=parse_request(last.info["text"],cfg["relay"],cfg["persona"]["names"])
             if relay_request is not None:
@@ -1141,8 +1236,100 @@ class Engine:
             self.log.emit("MEDIA", "accounting_failed", "WARNING", scope=scope,
                           exception=type(exc).__name__)
 
+    def _bind_queued_attachment(self, state, target, task):
+        """Handle attachments received while an earlier model was planning.
+
+        The queued event is still the real adapter event. Do not replace a
+        different, more recent explicit request or another person's media.
+        """
+        matched=False
+        for item in state.pending:
+            if (item.row["uid"]!=target.row["uid"] or item.row["seq"]<=task.after_seq
+                    or item.denied or item.info["at_others"]):
+                continue
+            existing=item.info.get("media_intent") or MediaIntent()
+            if existing.inquiry or existing.kind and not existing.followup:
+                continue
+            supplied=(task.waiting_for=="reference" and bool(item.info["images"])
+                or task.waiting_for in ("audio","video") and any(
+                    k==task.waiting_for for k,_ in item.info.get("media",())))
+            if not supplied:
+                continue
+            item.row["directed"]=True
+            item.info["media_intent"]=MediaIntent(task.kind,followup=True,operation=task.operation)
+            item.info["pending_media_task"]=task
+            item.info["direct_reason"]="media_followup"
+            matched=True
+        if matched:
+            self.log.emit("MEDIA","attachment_matched",scope=target.row["scope"],task=task.kind,
+                          turn_id=target.row["seq"])
+        return matched
+
     async def _schedule_media(self, action, meta, state, target, cfg, *, input_item=None, ordinary=False):
-        if self._interrupted(state):
+        if self._interrupted(state) or target.row["seq"] <= state.media_cancelled_before.get(meta["uid"], 0):
+            return
+        pending = target.info.get("pending_media_task")
+        live_task = current_task(state, meta["uid"])
+        if pending and (not live_task or live_task.after_seq != pending.after_seq):
+            return
+        if live_task and live_task.after_seq > target.row["seq"]:
+            return
+        definition = DEFINITIONS.get(action.name)
+        kind = definition.kind if definition else DEFINITIONS[action.args["operation"]].kind
+        if not await self.media.authorized(kind, meta):
+            state.media_clarifications.pop(meta["uid"],None)
+            if not ordinary:
+                await self._send(meta, state, target, fallback_reply(cfg, "media_permission_denied"), cfg, False)
+            return
+        if action.name == "await_media":
+            definition = DEFINITIONS[action.args["operation"]]
+            task = wait_for_task(state, meta["uid"], cfg, kind=definition.kind, operation=definition.operation,
+                          request=request_text(target.info, cfg) or action.args["request_quote"],
+                          waiting_for=action.args["wait_for"], after_seq=target.row["seq"],
+                          content=action.args["content"])
+            if self._bind_queued_attachment(state,target,task):
+                return
+            reason = {"reference": "image_input_missing", "audio": "media_input_missing",
+                      "video": "media_input_missing", "details": "edit_details" if definition.operation == "edit" else
+                      "draw_details" if definition.operation == "draw" else "media_details"}[action.args["wait_for"]]
+            notice = await self.interactions.render(meta, target.persona, reason, kind=definition.kind,
+                task=definition.feedback({"prompt": action.args["content"]}, inputs_ready=False))
+            await self._send(meta, state, target, notice, cfg, False, model_reply=True)
+            return
+        if definition.operation == "caption" and input_item is None:
+            input_item = self.conversation_media.related_audio(
+                state, target, kind, action.args.get("media_type", "auto"))
+            if input_item is None:
+                waiting = "audio" if kind == "stt" or action.args.get("media_type") == "audio" or (
+                    "视频" not in request_text(target.info, cfg) and any(
+                        word in request_text(target.info, cfg) for word in ("音频", "语音", "录音"))) else "video"
+                task = wait_for_task(state, meta["uid"], cfg, kind=kind, operation="caption",
+                              request=request_text(target.info, cfg), waiting_for=waiting,
+                              after_seq=target.row["seq"], content=action.args.get("question", ""))
+                if self._bind_queued_attachment(state,target,task):
+                    return
+                self.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task=kind,
+                              status=waiting, turn_id=target.row["seq"])
+                if not ordinary:
+                    notice = await self.interactions.render(meta, target.persona, "media_input_missing",
+                        kind=kind, task=definition.feedback(action.args, inputs_ready=False))
+                    await self._send(meta, state, target, notice, cfg, False, model_reply=True)
+                return
+        if action.name == "edit_image" and not self.conversation_media.related_pictures(state, target, cfg):
+            if not self.media.enabled("image", meta, cfg):
+                reason = "media_permission_denied"
+            else:
+                task = wait_for_task(state, meta["uid"], cfg, kind="image", operation="edit",
+                              request=request_text(target.info, cfg), waiting_for="reference",
+                              after_seq=target.row["seq"], content=action.args["prompt"])
+                if self._bind_queued_attachment(state,target,task):
+                    return
+                reason = "image_input_missing"
+                self.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task="image",
+                              status="reference", turn_id=target.row["seq"])
+            notice = await self.interactions.render(meta, target.persona, reason, kind="image",
+                task=DEFINITIONS[action.name].feedback(action.args, inputs_ready=False))
+            await self._send(meta, state, target, notice, cfg, False, model_reply=True)
             return
         job = self.media_jobs.schedule(action, meta, state, target, cfg, self.spawn,
                                        self._send, self._record_media_submission,
@@ -1258,13 +1445,38 @@ class Engine:
                 meta, state, target, cfg["decision"]["poke_reply_text"], cfg, False
             )
             return
-        media_request = explicit_request(target.info, cfg) if direct and not target.info["at_others"] else None
+        media_direct=self._media_solicited(meta,target,direct)
+        media_request = explicit_request(target.info, cfg) if media_direct else None
         intent = target.info.get("media_intent") or media_intent(target.info, cfg)
+        task = target.info.get("pending_media_task")
         clarification = "edit_details" if intent.operation == "edit" else "draw_details"
-        if media_request is not None and not intent.needs_details and not intent.creative and not intent.inquiry:
+        if target.info.get("media_cancelled"):
+            await self._send(meta, state, target, fallback_reply(cfg, "media_cancelled"), cfg, False)
+            return
+        if task:
+            live_task = current_task(state, target.row["uid"])
+            if not live_task or live_task.after_seq != task.after_seq:
+                return
+            task = live_task
+            target.info["pending_media_task"] = task
+        if direct and intent.followup and task and task.content and task.waiting_for == "reference" and target.info["images"]:
+            await self._schedule_media(DeferredAction("edit_image", {"prompt": task.content, "count": 1}),
+                                       meta, state, target, cfg)
+            return
+        if direct and intent.followup and task and task.operation == "caption":
+            item = self.conversation_media.related_audio(state, target, task.kind, task.waiting_for)
+            if item and item.message > task.after_seq:
+                action = DeferredAction("transcribe_audio", {}) if task.kind == "stt" else DeferredAction(
+                    "analyze_media", {"question": (task.content or task.request or "概述实际内容")[:400],
+                                      "media_type": item.kind})
+                await self._schedule_media(action, meta, state, target, cfg, input_item=item)
+                return
+        if media_request is not None and not intent.needs_details and not intent.creative and not intent.inquiry and not intent.awaiting:
+            if intent.operation == "edit" and media_request[0] == "image":
+                media_request = (media_request[0], media_request[1], True, media_request[3])
             await self._schedule_media(legacy_action(media_request), meta, state, target, cfg)
             return
-        if direct and not target.info["at_others"] and intent.kind == "stt" and not intent.inquiry:
+        if media_direct and intent.kind == "stt" and not intent.inquiry:
             await self._schedule_media(DeferredAction("transcribe_audio", {}), meta, state, target, cfg)
             return
         if await self._prepare_turn_media(meta, state, batch, target, cfg, rows, direct, intent):
@@ -1316,6 +1528,10 @@ class Engine:
         if isinstance(reply, DeferredAction):
             await self._schedule_media(reply, meta, state, target, cfg)
             return
+        waiting=current_task(state,meta["uid"])
+        if (waiting and waiting.after_seq==target.row["seq"] and
+                self._bind_queued_attachment(state,target,waiting)):
+            return
         if (
             not direct
             and now() - batch[-1].row["ts"] > cfg["decision"]["stale_seconds"]
@@ -1325,7 +1541,7 @@ class Engine:
         reply,filtered=light_filter(reply,cfg["social"],target.scene,target.cooldown)
         if filtered:
             self.log.emit("PERSONA","light_filter",scope=scope)
-        if (direct and reply and intent.kind == "tts" and not intent.inquiry
+        if (media_direct and reply and intent.kind == "tts" and not intent.inquiry and not intent.awaiting and not intent.needs_details
                 and self.media_actions.ready("tts", meta, cfg)
                 and getattr(self.host, "media_supported", lambda *_: False)(target.event, "audio")
                 and not any(marker in reply for marker in ("```", "|---"))):
@@ -1345,6 +1561,7 @@ class Engine:
                 self.log.clean_old, cfg["logs"]["retention_days"]
             )
             for scope, state in list(self.states.items()):
+                expire_attachments(state, cfg["media"]["reference_seconds"])
                 while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
                     state.media.popleft()
                 if (
@@ -1355,6 +1572,7 @@ class Engine:
                     > max(3600, cfg["decision"]["unsolicited_window_seconds"])
                 ):
                     self.states.pop(scope, None)
+            self.private_rate = {k:v for k,v in self.private_rate.items() if v and time.monotonic()-v[-1]<60}
             self.log.emit("CORE", "maintenance", logs_removed=removed, **changed)
             return {**changed, "logs_removed": removed}
 

@@ -311,6 +311,7 @@ class ModelGateway:
         self.reserved_pools = defaultdict(int)
         self.reserved_calls = defaultdict(int)
         self.reserved_module_tokens = defaultdict(int)
+        self.reserved_private = defaultdict(int)
 
     async def provider(self, module: str, umo: str, config: dict | None = None) -> str:
         cfg = config or self.cfg.snapshot()
@@ -345,13 +346,27 @@ class ModelGateway:
             return usage, pools
 
     async def _reserve(
-        self, module: str, estimate: int, background: bool, priority: bool
+        self, module: str, estimate: int, background: bool, priority: bool, account=""
     ):
         d = day_key()
         async with self.lock:
             usage = await self.store.call("usage_today", d)
             live = self.cfg.snapshot()
             settings = live["budget"]
+            access = live["access"]
+            if account and (access["private_open"] or access["private_limits_enabled"]):
+                canonical = await self.store.call("canonical_id",account)
+                total, used_person = await self.store.call("private_usage_today",d,canonical)
+                pending_total = pending_person = 0
+                for (day, aid), value in self.reserved_private.items():
+                    if day == d and value:
+                        pending_total += value
+                        if await self.store.call("canonical_id",aid) == canonical:
+                            pending_person += value
+                if (total+pending_total+estimate > access["private_daily_tokens"]
+                    or used_person+pending_person+estimate > access["private_user_overrides"].get(
+                        canonical,access["private_user_daily_tokens"])):
+                    raise BudgetExceeded("私聊今日 Token 额度不足")
             pool = budget_pool(module)
             used = pool_used(usage, pool) + self.reserved_pools[(d, pool)]
             limit = settings[POOL_FIELDS[pool]]
@@ -395,6 +410,8 @@ class ModelGateway:
             self.reserved_pools[(d, pool)] += estimate
             self.reserved_calls[(d, module)] += 1
             self.reserved_module_tokens[(d,module)] += estimate
+            if account:
+                self.reserved_private[(d,account)] += estimate
         return d
 
     async def _acquire(self, background: bool):
@@ -424,7 +441,7 @@ class ModelGateway:
             self.condition.notify_all()
 
     async def _record(
-        self, day, module, provider, estimate, failed, usage, elapsed, scope, failure=None, items=None
+        self, day, module, provider, estimate, failed, usage, elapsed, scope, failure=None, items=None, account=""
     ):
         other, cached, output, estimated = usage
         async with self.lock:
@@ -440,6 +457,7 @@ class ModelGateway:
                     output,
                     estimated,
                     int(elapsed * 1000),
+                    private_account=account,
                 )
             finally:
                 pool_key = (day, budget_pool(module))
@@ -448,6 +466,11 @@ class ModelGateway:
                     0, self.reserved_calls[(day, module)] - 1
                 )
                 self.reserved_module_tokens[(day,module)] = max(0,self.reserved_module_tokens[(day,module)]-estimate)
+                if account:
+                    k=(day,account)
+                    self.reserved_private[k] = max(0,self.reserved_private[k]-estimate)
+                    if not self.reserved_private[k]:
+                        self.reserved_private.pop(k,None)
         self.log.emit(
             "TOKEN",
             "model_call",
@@ -483,6 +506,7 @@ class ModelGateway:
         tool_results=None,
         images=None,
         output_reserve=300,
+        force_tool=False,
     ):
         cfg = config or self.cfg.snapshot()
         try:
@@ -503,6 +527,7 @@ class ModelGateway:
         if tools:
             estimate_input += conservative_tokens(str(tools))
         reservation = estimate_input + output_reserve
+        account = (await self.store.call("private_account",scope))[0] if scope else ""
         await self._acquire(background)
         d = None
         started = time.monotonic()
@@ -510,7 +535,7 @@ class ModelGateway:
         failed = True
         failure = None
         try:
-            d = await self._reserve(module, reservation, background, priority)
+            d = await self._reserve(module, reservation, background, priority, account)
             try:
                 resp = await asyncio.wait_for(
                     self.host.generate(
@@ -521,8 +546,11 @@ class ModelGateway:
                         contexts=contexts,
                         tool_results=tool_results,
                         images=images,
+                        **({"force_tool": True} if force_tool else {}),
                     ),
-                    timeout=timeout or cfg["models"]["timeout_seconds"],
+                    timeout=timeout or cfg["models"].get(
+                        ("vision" if module == "vision_observe" else module) + "_timeout_seconds",
+                        cfg["models"]["timeout_seconds"]),
                 )
             except Exception as exc:
                 failure = _model_failure(exc)
@@ -566,6 +594,7 @@ class ModelGateway:
                         time.monotonic() - started,
                         scope,
                         failure,
+                        account=account,
                     )
             finally:
                 await self._release()
@@ -613,6 +642,7 @@ class ModelGateway:
     async def _embed_request(self, profile, texts, cfg, scope, background, expected, authorize):
         pid = profile.provider
         estimate = sum(conservative_tokens(t) for t in texts)
+        account = (await self.store.call("private_account",scope))[0] if scope else ""
         await self._acquire(background)
         d = None
         started = time.monotonic()
@@ -622,10 +652,10 @@ class ModelGateway:
         try:
             if self.embedding_profile() != profile or (authorize and not await authorize()):
                 raise BudgetExceeded("Embedding Provider 或会话授权已变化")
-            d = await self._reserve("embedding", estimate, background, False)
+            d = await self._reserve("embedding", estimate, background, False, account)
             try:
                 response = await asyncio.wait_for(
-                    self.host.embed(pid, texts), timeout=cfg["models"]["timeout_seconds"]
+                    self.host.embed(pid, texts), timeout=cfg["models"]["embedding_timeout_seconds"]
                 )
                 vectors = response
                 if isinstance(response, EmbeddingResult):
@@ -657,6 +687,7 @@ class ModelGateway:
                         scope,
                         failure,
                         items=len(texts),
+                        account=account,
                     )
             finally:
                 await self._release()

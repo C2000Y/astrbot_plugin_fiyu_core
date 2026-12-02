@@ -13,6 +13,7 @@ Run from the plugin's parent directory:
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.1.zip
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.2.zip
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.3.zip
+  python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.4.zip
 
 All versions operate solely on a fresh temporary fixture. No real bot data/API.
 """
@@ -34,7 +35,7 @@ from astrbot_plugin_fiyu_core import __version__
 from astrbot_plugin_fiyu_core.core.config import ConfigStore
 from astrbot_plugin_fiyu_core.core.store import Store
 from astrbot_plugin_fiyu_core.core.util import scope_key, now, day_key
-assert __version__ in ("0.1.2","0.2.0","0.2.1","0.2.2","0.2.3","0.2.4","0.2.5","0.2.6","0.2.7","0.3.0","0.3.1","0.3.2","0.3.3")
+assert __version__ in ("0.1.2","0.2.0","0.2.1","0.2.2","0.2.3","0.2.4","0.2.5","0.2.6","0.2.7","0.3.0","0.3.1","0.3.2","0.3.3","0.3.4")
 v3=__version__!="0.1.2"
 v4=__version__ not in ("0.1.2","0.2.0")
 root=Path("fixture")
@@ -47,27 +48,29 @@ cfg["persona"].update(persona_id="test-fish", context_messages=50)
 cfg["models"].update(chat_provider="test-chat",decision_provider="test-judge",
                      memory_provider="test-memory",embedding_provider="test-vector")
 cfg["memory"].update(core_blur_after_days=0,auto_recall_count=3)
-if __version__ in ("0.3.2","0.3.3"):
+if __version__ in ("0.3.2","0.3.3","0.3.4"):
     cfg["budget"].update(chat_daily_tokens=1200000,aux_daily_tokens=350000)
 else:
     cfg["budget"].update(daily_tokens=2000000)
 cfg["dota"].update(existing_snapshots_dir="C:/test/snapshots",auto_sync=False)
 if v4:
     cfg["research"].update(sources=["cs2_news","dota_meta"],daily_topics=2)
-if __version__ in ("0.2.5", "0.2.6", "0.2.7", "0.3.0", "0.3.1", "0.3.2", "0.3.3"):
+if __version__ in ("0.2.5", "0.2.6", "0.2.7", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4"):
     cfg["reply"].update(split_chars=420,split_on_newline=False,max_tool_rounds=2,max_tool_calls=4)
-if __version__ in ("0.3.0","0.3.1","0.3.2","0.3.3"):
+if __version__ in ("0.3.0","0.3.1","0.3.2","0.3.3","0.3.4"):
     cfg["media"]["image"].update(enabled=True,provider="wan2.7-image",allowed_groups=["test-group-a"],timeout_seconds=150)
-if __version__ == "0.3.3":
+if __version__ in ("0.3.3","0.3.4"):
     cfg["media"]["stt"].update(enabled=True,allow_private=True,provider="Qwen/fun-asr-flash-2026-06-15",
         allowed_groups=["test-group-a"],timeout_seconds=90)
     cfg["media"]["tts"].update(enabled=True,provider="host-tts",allowed_groups=["test-group-a"],max_units=100)
     cfg["media"]["omni"].update(enabled=True,provider="Qwen/qwen3.8-omni-flash",allowed_groups=["test-group-a"])
 if __version__ in ("0.3.0","0.3.1"):
     cfg["models"].update(casual_provider="test-casual",deep_provider="test-deep",casual_context_chars=3000,deep_daily_calls=2)
-if __version__ in ("0.3.1","0.3.2","0.3.3"):
+if __version__ in ("0.3.1","0.3.2","0.3.3","0.3.4"):
     cfg["access"]["group_labels"]={"test-platform:GroupMessage:test-group-a":"手工主群"}
     cfg["relay"]["group_aliases"]={"转达别名":"test-platform:GroupMessage:test-group-b"}
+if __version__ == "0.3.4":
+    cfg["models"]["timeout_seconds"]=120
 conf.save(cfg,conf.revision())
 store=Store(root/"fiyu.sqlite3")
 t=now()
@@ -78,7 +81,7 @@ for ix,(location,session_kind,count,npeople) in enumerate([
     kind="GroupMessage" if session_kind=="group" else "FriendMessage"
     meta=dict(scope=sc,platform="qq_official",platform_id="test-platform",kind=session_kind,
               location=location,persona="test-fish",umo=f"test-platform:{kind}:{location}")
-    if __version__ in ("0.3.1","0.3.2","0.3.3") and ix==0:
+    if __version__ in ("0.3.1","0.3.2","0.3.3","0.3.4") and ix==0:
         meta["group_name"]="实际主群"
     refs=[]
     for j in range(npeople):
@@ -140,13 +143,13 @@ if v4:
     store.finish_research(run,"failed","cs2_news","原有失败任务","TimeoutError",613)
     store.add_usage(day_key(),"research","test-chat",False,296,0,317,False,3265)
 store.add_usage(day_key(),"reply","test-chat",False,123,45,67,False,10)
-if __version__ in ("0.3.0","0.3.1","0.3.2","0.3.3"):
+if __version__ in ("0.3.0","0.3.1","0.3.2","0.3.3","0.3.4"):
     from astrbot_plugin_fiyu_core.core.media import MediaLedger
     ledger=MediaLedger(store)
     scope=scope_key("test-platform","group","test-group-a","test-fish")
     key=ledger.reserve(day_key(),"image","wan2.7-image",scope,1,(2,2))
     ledger.finish(day_key(),key,1,"success",1,False)
-    if __version__ == "0.3.3":
+    if __version__ in ("0.3.3","0.3.4"):
         for kind,provider,units in (("stt","Qwen/fun-asr-flash-2026-06-15",3),("tts","host-tts",5)):
             key=ledger.reserve(day_key(),kind,provider,scope,units,(200,200))
             ledger.finish(day_key(),key,units,"success",units,False)
@@ -183,7 +186,7 @@ def verify(previous):
     from astrbot_plugin_fiyu_core import __version__
     from astrbot_plugin_fiyu_core.core.config import ConfigStore
     from astrbot_plugin_fiyu_core.core.store import Store
-    assert __version__=="0.3.4"
+    assert __version__=="0.3.5"
     with TemporaryDirectory(prefix="fiyu-upgrade-fixture-") as d:
         subprocess.run([sys.executable,"-c",OLD_FIXTURE],cwd=d,check=True,
                        env={**os.environ,"PYTHONPATH":str(previous),"PYTHONDONTWRITEBYTECODE":"1"})
@@ -218,6 +221,8 @@ def verify(previous):
             assert expected_config["reply"]["split_chars"]==150
             expected_config["reply"]["split_chars"]=300
         contains_old_values(expected_config,config.snapshot())
+        assert not config.snapshot()["access"]["private_open"]
+        assert config.snapshot()["models"]["style_timeout_seconds"]==expected_config["models"]["timeout_seconds"]
         assert config.snapshot()["reply"]["vision_strategy"] == "economy"
         assert config.snapshot()["decision"]["dynamic_enabled"] is False
         assert config.snapshot()["media"]["image"]["enabled"] == expected_config.get("media",{}).get("image",{}).get("enabled",False)
@@ -226,7 +231,7 @@ def verify(previous):
         assert config.snapshot()["media"]["omni"]["video_max_mb"] == 150
         assert config.snapshot()["media"]["tts"]["backend"] == "astrbot"
         if expected_config.get("media",{}).get("stt",{}).get("provider"):
-            assert config.snapshot()["media"]["stt"]["backend"] == "auto"
+            assert config.snapshot()["media"]["stt"]["backend"] == expected_config["media"]["stt"].get("backend","auto")
             assert config.snapshot()["media"]["stt"]["provider"] == expected_config["media"]["stt"]["provider"]
         assert config.snapshot()["reply"]["split_on_newline"] is expected_config["reply"].get("split_on_newline", True)
         assert config.snapshot()["research"]["enabled"] is False
@@ -242,8 +247,11 @@ def verify(previous):
             assert len(upgraded.research_runs())==2
             assert len(upgraded.research_notes())==1
             assert not list((data/"upgrade_backups").glob("*/fiyu-before-v0.2.1.sqlite3"))
+            backups=list((data/"upgrade_backups").glob("*/fiyu-before-v0.3.5.sqlite3"))
+            assert len(backups)==1 and snapshot(backups[0],tables)==expected
+            assert backups[0].with_name("config-before-v0.3.5.json").read_bytes()==config_bytes
             with upgraded.connection() as db:
-                assert db.execute("PRAGMA user_version").fetchone()[0]==4
+                assert db.execute("PRAGMA user_version").fetchone()[0]==5
                 assert db.execute("SELECT COUNT(*) FROM observed_group_names").fetchone()[0]==len(expected.get("observed_group_names",[]))
             from astrbot_plugin_fiyu_core.core.budget import budget_snapshot
             from astrbot_plugin_fiyu_core.core.util import day_key
@@ -266,6 +274,7 @@ def verify(previous):
                 assert config.snapshot()["media"]["image"]["timeout_seconds"]==150
             Store(path)
             assert snapshot(path,tables)==expected
+            assert len(list((data/"upgrade_backups").glob("*/fiyu-before-v0.3.5.sqlite3")))==1
             print(f"Actual {previous.name} -> v{__version__}: verified all {len(tables)} tables, 37 memories, effective settings and original config bytes.")
             return
         old_version="0.2.0" if schema==3 else "0.1.2"
@@ -276,7 +285,7 @@ def verify(previous):
         with closing(sqlite3.connect(backups[0])) as db:
             assert db.execute("PRAGMA user_version").fetchone()==(schema,)
         with upgraded.connection() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0]==4
+            assert db.execute("PRAGMA user_version").fetchone()[0]==5
             people=db.execute("SELECT scope,uid,ref,name,display_name,role,affinity,blocked,note FROM people ORDER BY scope,uid").fetchall()
             expected_people=[(*r[:4],"" if r[4]=="老大" else r[4],"friend" if r[5]=="owner" else r[5],*r[6:]) for r in old_people] if schema==2 else old_people
             assert [tuple(r) for r in people]==expected_people
@@ -299,10 +308,10 @@ def verify(previous):
         assert len(list((data/"upgrade_backups").glob("*/fiyu-before-v0.2.1.sqlite3")))==1
         print(f"Actual v{old_version} -> v{__version__}: 37 memories, 3 isolated scopes, 9 memberships -> 7 unique users, "+
               f"{len(expected['memory_people'])} identity links, revisions/vectors/styles/usage/config preserved; "+
-              f"verified schema-{schema} backup, schema-4 migration, repeat start and SQLite integrity.")
+              f"verified schema-{schema} backup, schema-5 migration, repeat start and SQLite integrity.")
 
 
 if __name__=="__main__":
     if len(sys.argv)!=2 or not Path(sys.argv[1]).is_file():
-        raise SystemExit("Provide a release ZIP from v0.1.2, v0.2.0–v0.2.7 or v0.3.0–v0.3.3 as the only argument.")
+        raise SystemExit("Provide a release ZIP from v0.1.2, v0.2.0–v0.2.7 or v0.3.0–v0.3.4 as the only argument.")
     verify(Path(sys.argv[1]).resolve())

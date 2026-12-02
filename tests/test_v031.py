@@ -174,7 +174,9 @@ class AsyncImageProviderTests(IsolatedAsyncioTestCase):
         with patch("astrbot_plugin_fiyu_core.core.dashscope_media.asyncio.sleep",new=AsyncMock()):
             result=await api.draw(MODEL,"合成鲸鱼",1,"1024*1024",[])
         self.assertEqual(result,MeteredResult([previous_media.PNG],1))
-        session.get.assert_called_once_with(url,allow_redirects=False)
+        session.get.assert_called_once()
+        self.assertEqual(str(session.get.call_args.args[0]),url)
+        self.assertEqual(session.get.call_args.kwargs,{"allow_redirects":False})
 
 
 class MediaConversationTests(IsolatedAsyncioTestCase):
@@ -405,9 +407,10 @@ class DirectoryUpgradeTests(TestCase):
             with store.connection() as db:
                 old=tuple(db.execute("SELECT * FROM messages ORDER BY seq").fetchall())
                 db.execute("DROP TABLE observed_group_names")  # only this test fixture, simulate 0.3.0
+                db.execute("PRAGMA user_version=4")
             upgraded=Store(path)
             with upgraded.connection() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],4)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],5)
                 self.assertEqual(tuple(db.execute("SELECT * FROM messages ORDER BY seq").fetchall()),old)
             upgraded.session({**first,"group_name":"测试一群"})
             upgraded.session({**second,"group_name":"测试二群"})

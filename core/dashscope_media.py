@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import time
 import wave
@@ -19,9 +20,10 @@ from urllib.parse import urlsplit, urlunsplit
 import aiohttp
 from yarl import URL
 
-from .media import MeteredResult
+from .dependencies import tool_path
+from .media import MeteredResult, note_billed_units
 from .media_ingress import qq_url
-from .media_policy import DASHSCOPE_MODEL_TYPES, INLINE_BYTES, valid_origin
+from .media_policy import DASHSCOPE_MODEL_TYPES, INLINE_BYTES, valid_origin, speech_characters
 from .telemetry import ModelFailure, _model_failure
 from .util import clean, plain_reply_text
 
@@ -29,7 +31,7 @@ MULTIMODAL = "/api/v1/services/aigc/multimodal-generation/generation"
 DRAW = "/api/v1/services/aigc/image-generation/generation"
 SPEECH = "/api/v1/services/audio/tts/SpeechSynthesizer"
 MAX_FILE = INLINE_BYTES
-RESULT_HOST = re.compile(r"dashscope-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com")
+RESULT_HOST = re.compile(r"(?:dashscope|maas|qianwen)-[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com")
 
 
 def data_url(data, mime):
@@ -67,7 +69,7 @@ def wav_seconds(data):
 def duration_seconds(path, data, mime):
     if mime == "audio/wav":
         return wav_seconds(data)
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = tool_path("ffprobe")
     if not ffprobe:
         raise ModelFailure("unsupported_modality")
     try:
@@ -103,6 +105,71 @@ async def body_bytes(response, cap):
         if len(data) > cap:
             raise ModelFailure("invalid_response")
     return bytes(data)
+
+
+async def sse_payloads(response, cap):
+    """Bounded SSE framing across arbitrary TCP boundaries, including large
+    base64 lines that exceed aiohttp's default readline limit."""
+    buffer=bytearray()
+    event=[]
+    total=0
+    async for chunk in response.content.iter_chunked(65536):
+        total+=len(chunk)
+        if total>cap:
+            raise ModelFailure("invalid_response")
+        buffer.extend(chunk)
+        while (end:=buffer.find(b"\n"))>=0:
+            line=bytes(buffer[:end]).rstrip(b"\r")
+            del buffer[:end+1]
+            if line.startswith(b"data:"):
+                event.append(line[5:].lstrip(b" "))
+            elif not line and event:
+                yield b"\n".join(event)
+                event=[]
+    if buffer.startswith(b"data:"):
+        event.append(bytes(buffer[5:]).strip())
+    if event:
+        yield b"\n".join(event)
+
+
+def complete_stream_wav(data):
+    """Validate the complete concatenation; repair only a PCM streaming
+    header's explicit unknown lengths, never guess a truncated MP3/WAV."""
+    if len(data)<44 or data[:4]!=b"RIFF" or data[8:12]!=b"WAVE":
+        raise ValueError("not WAV")
+    riff_size=int.from_bytes(data[4:8],"little")
+    if riff_size+8==len(data):
+        if wav_seconds(data)>60:
+            raise ValueError("duration")
+        return data
+    if riff_size not in (0,0x7fffffff,0xffffffff):
+        raise ValueError("incomplete WAV")
+    frame_size=0
+    pos=12
+    while pos+8<=len(data):
+        kind=data[pos:pos+4]
+        size=int.from_bytes(data[pos+4:pos+8],"little")
+        start=pos+8
+        if kind==b"fmt " and 16<=size<=64 and start+size<=len(data):
+            fmt,channels,rate,_,align,bits=struct.unpack_from("<HHIIHH",data,start)
+            if fmt!=1 or channels not in (1,2) or bits!=16 or align!=channels*2 or not 8000<=rate<=48000:
+                raise ValueError("invalid PCM")
+            frame_size=align
+        if kind==b"data":
+            length=len(data)-start
+            if not frame_size or not length or length%frame_size or size not in (0,0x7fffffff,0xffffffff):
+                raise ValueError("ambiguous PCM length")
+            adjusted=bytearray(data)
+            struct.pack_into("<I",adjusted,4,len(data)-8)
+            struct.pack_into("<I",adjusted,pos+4,length)
+            result=bytes(adjusted)
+            if wav_seconds(result)>60:
+                raise ValueError("duration")
+            return result
+        if size>len(data)-start:
+            break
+        pos=start+size+(size&1)
+    raise ValueError("missing data")
 
 
 def payload_failure(payload, status=None):
@@ -159,7 +226,7 @@ class DashScopeMedia:
         if (parts.scheme != "https" or not parts.hostname or not RESULT_HOST.fullmatch(parts.hostname)
                 or parts.username or parts.password or parts.port not in (None, 443)):
             raise ModelFailure("invalid_response")
-        async with session.get(url, allow_redirects=False) as response:
+        async with session.get(URL(url, encoded=True), allow_redirects=False) as response:
             if response.status != 200:
                 raise ModelFailure("invalid_response")
             image = await body_bytes(response, MAX_FILE)
@@ -220,6 +287,10 @@ class DashScopeMedia:
                 raise ModelFailure(category, provider_code=failure.provider_code if failure else None)
             if status != "SUCCEEDED":
                 raise ModelFailure("media_result_unknown")
+            usage = result.get("usage")
+            actual = usage.get("image_count") if isinstance(usage, dict) else None
+            if type(actual) is int and actual > 0:
+                note_billed_units(actual)
             try:
                 urls = [item.get("url") for item in output.get("results", [])]
                 if not urls:
@@ -228,6 +299,7 @@ class DashScopeMedia:
                             if item.get("type") == "image"]
                 if not 0 < len(urls) <= count or not all(isinstance(url, str) for url in urls):
                     raise ValueError
+                note_billed_units(max(len(urls), actual) if type(actual) is int else len(urls))
                 self.progress("result_download", stage="download", count=len(urls))
                 images = [await self.download_image(session, url) for url in urls]
             except Exception as exc:
@@ -283,14 +355,89 @@ class DashScopeMedia:
             # URL. Use HTTPS on that same official host, retaining the query.
             safe_url = URL(urlunsplit(parts._replace(scheme="https")), encoded=True)
         except (ValueError, TypeError, AttributeError):
+            self.progress("result_url_rejected", stage="download")
             raise ModelFailure("invalid_response") from None
         # Never send the provider's Authorization header to the result CDN.
-        async with session.get(safe_url, allow_redirects=False) as response:
-            if response.status != 200:
-                raise ModelFailure("invalid_response")
-            return await body_bytes(response, MAX_FILE)
+        for attempt in range(2):
+            try:
+                async with session.get(safe_url, allow_redirects=False) as response:
+                    self.progress("result_http", stage="download", http_status=response.status, attempt=attempt+1)
+                    if response.status == 200:
+                        data = await body_bytes(response, MAX_FILE)
+                        self.progress("result_bytes", stage="download", raw_bytes=len(data))
+                        return data
+                    if response.status not in (408, 429, 500, 502, 503, 504) or attempt:
+                        raise ModelFailure("invalid_response", http_status=response.status)
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                self.progress("result_download_retry", stage="download", attempt=attempt+1)
+                if attempt:
+                    raise
+            await asyncio.sleep(0.4)
+        raise ModelFailure("invalid_response")
 
-    async def synthesize(self, model, voice, text):
+    @staticmethod
+    def speech_usage(result, *, final=True):
+        usage = result.get("usage")
+        units = usage.get("characters") if isinstance(usage, dict) else None
+        if type(units) is int and units > 0:
+            note_billed_units(units,final=final)
+            return units
+        return 0
+
+    async def speech_stream(self, session, body):
+        """One paid POST, consume ordered SSE audio blocks, never resubmit."""
+        chunks = bytearray()
+        result = None
+        units = 0
+        async with session.post(self.origin + SPEECH, json=body, allow_redirects=False,
+                                headers=self.headers(**{"X-DashScope-SSE": "enable"})) as response:
+            if response.status != 200:
+                raw = await body_bytes(response, 65536)
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    payload = {}
+                raise payload_failure(payload if isinstance(payload, dict) else {}, response.status)
+            if "text/event-stream" not in str(response.headers.get("Content-Type", "")).lower():
+                # Some gateways ignore SSE; consume their single JSON response.
+                result = json.loads(await body_bytes(response, 1024 * 1024))
+                if not isinstance(result,dict):
+                    raise ModelFailure("invalid_response")
+                failure = payload_failure(result)
+                if failure:
+                    raise failure
+                return result, b"", self.speech_usage(result)
+            async for raw in sse_payloads(response,2*MAX_FILE):
+                if raw == b"[DONE]":
+                    break
+                event = json.loads(raw)
+                if not isinstance(event, dict):
+                    raise ModelFailure("invalid_response")
+                failure = payload_failure(event)
+                if failure:
+                    raise failure
+                output = event.get("output") or {}
+                if not isinstance(output,dict):
+                    raise ModelFailure("invalid_response")
+                finished=output.get("finish_reason")=="stop"
+                units = max(units, self.speech_usage(event,final=finished))
+                audio = output.get("audio") or {}
+                if not isinstance(audio,dict):
+                    raise ModelFailure("invalid_response")
+                data = audio.get("data")
+                if isinstance(data, str) and data and (output.get("type") == "sentence-synthesis" or not chunks):
+                    chunks.extend(base64.b64decode(data, validate=True))
+                    if len(chunks) > MAX_FILE:
+                        raise ModelFailure("invalid_response")
+                if finished:
+                    result = event
+                    break
+        if result is None:
+            raise ModelFailure("media_result_unknown")
+        self.progress("result_streamed", stage="download", raw_bytes=len(chunks), units=units)
+        return result, bytes(chunks), self.speech_usage(result)
+
+    async def synthesize(self, model, voice, text, *, stream=False):
         if model not in DASHSCOPE_MODEL_TYPES["tts"] or not voice or not text:
             raise ModelFailure("unsupported_modality")
         body = {"model": model, "input": {
@@ -299,7 +446,11 @@ class DashScopeMedia:
         async with self.session() as session:
             self.progress("provider_submit", stage="submit")
             try:
-                result = await self.json_request(session, "POST", SPEECH, body=body)
+                if stream:
+                    result, streamed, units = await self.speech_stream(session, body)
+                else:
+                    result = await self.json_request(session, "POST", SPEECH, body=body)
+                    streamed, units = b"", self.speech_usage(result)
             except aiohttp.ClientConnectionError:
                 raise ModelFailure("media_result_unknown") from None
             try:
@@ -309,24 +460,31 @@ class DashScopeMedia:
                 audio = output["audio"]
                 url = audio.get("url")
                 self.progress("provider_accepted", stage="download", status="accepted")
-                if isinstance(url, str) and url:
+                data = streamed
+                if data:
+                    try:
+                        data=complete_stream_wav(data)
+                    except (ModelFailure, ValueError):
+                        self.progress("result_stream_invalid", stage="download", raw_bytes=len(data))
+                        data = b""
+                if not data and isinstance(url, str) and url:
                     self.progress("result_download", stage="download")
                     data = await self.download_audio(session, url)
-                elif isinstance(audio.get("data"), str) and audio["data"]:
+                elif not data and isinstance(audio.get("data"), str) and audio["data"]:
                     data = base64.b64decode(audio["data"], validate=True)
-                else:
+                elif not data:
                     raise ValueError
                 if (not data or len(data) > MAX_FILE or media_format(data) != "audio/wav"
                         or wav_seconds(data) > 60):
+                    self.progress("result_format_invalid", stage="download", raw_bytes=len(data))
                     raise ValueError
             except Exception as exc:
                 # Generation has succeeded or may have incurred cost. No
                 # second synthesis or another provider fallback.
                 raise self._uncertain(exc) from None
-        units = (result.get("usage") or {}).get("characters")
-        actual = type(units) is int and units > 0
+        actual = units > 0
         self.progress("result_ready", stage="download")
-        return MeteredResult((data, "audio/wav"), units if actual else len(text), not actual)
+        return MeteredResult((data, "audio/wav"), units if actual else speech_characters(text), not actual)
 
     async def understand(self, model, data, mime, question, reserve, *, url=None):
         if model not in DASHSCOPE_MODEL_TYPES["omni"]:

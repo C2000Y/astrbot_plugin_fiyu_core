@@ -1096,6 +1096,11 @@ function fieldControl(group, f, parent = null, refresh = drawConfig) {
     return directoryPicker(f.widget, val, update, f.type === "array");
   if (f.widget === "group_labels") return h("div", {class:"toolbar"},
     h("small",{},`已维护 ${Object.keys(val || {}).length} 个群聊名称`), btn("前往群聊管理", () => pageChange("groups"), "small"));
+  if (group.key === "access" && f.key === "private_user_overrides")
+    return h("div", {class:"toolbar"}, h("small",{},`已设置 ${Object.keys(val||{}).length} 位用户`),
+      btn("前往用户管理",()=>pageChange("users"),"small"));
+  if (group.key === "media" && f.key === "ffmpeg_directory")
+    return h("div",{},input(val,update,"留空自动检测"),dependencyControl());
   if (f.widget === "relay_groups")
     return relayMappingEditor(val, update, fieldPath(group,f,parent));
   if (f.widget?.endsWith("_provider") || f.widget === "persona")
@@ -1251,6 +1256,50 @@ function mediaCredentialStatus(kind) {
         (response.http_status ? " · HTTP " + response.http_status : "") +
         (response.message ? " · " + response.message : "");
     }), "small"), helpTip("插件原生检查配置及固定模型列表接口连接/鉴权；AstrBot 路径仅检查宿主配置。不消耗媒体额度，不代表实际生成或识别成功。"));
+}
+function dependencyControl() {
+  const initial=state.mediaStatus?.preprocessing||{};
+  const token=state.epoch;
+  const value=h("span",{class:"help"});
+  const install=btn("一键安装",()=>safe(async()=>{
+    if(state.dirty)throw new Error("请先保存配置");
+    if(!confirm("从 Gyan 官方发布站下载 Windows x64 FFmpeg 9.0.2（约109 MB），校验固定 SHA-256 后安装到插件目录。不改变系统 PATH。继续？"))return;
+    install.disabled=true;
+    try{
+      const result=await post("media/dependencies/install",{confirm:true});
+      render(result);
+      if(["downloading","verifying","installing"].includes(result.status))await poll();
+    }finally{ if(still(token))install.disabled=false; }
+  }),"small");
+  function render(data) {
+    const sources={manual:"手动目录",managed:"插件安装版",system:"系统 PATH"};
+    const progress=["downloading","verifying","installing"].includes(data.status);
+    value.textContent=(sources[data.source]||"自动检测")+" · FFmpeg "+(data.ffmpeg?"可用":"缺失")+
+      " · FFprobe "+(data.ffprobe?"可用":"缺失")+
+      (progress?" · "+label(data.status)+" "+Math.round((data.downloaded_bytes||0)/1048576)+" MB":"")+
+      (data.message?" · "+data.message:"");
+    install.hidden=!data.install_supported||data.source==="manual"||(data.ffmpeg&&data.ffprobe);
+    install.disabled=progress;
+  }
+  async function poll() {
+    // Installation is a server-side background operation. Leaving this
+    // page stops the UI polling, never interrupts or duplicates the install.
+    for(let attempt=0;attempt<310&&still(token);attempt++){
+      await new Promise(resolve=>setTimeout(resolve,2000));
+      if(!still(token))return;
+      const status=await get("media/status");
+      state.mediaStatus=status;
+      render(status.preprocessing||{});
+      if(!["downloading","verifying","installing"].includes(status.preprocessing?.status))return;
+    }
+  }
+  render(initial);
+  const refresh=btn("刷新状态",()=>safe(async()=>{
+    state.mediaStatus=await get("media/status");
+    render(state.mediaStatus.preprocessing||{});
+  }),"small");
+  return h("div",{class:"toolbar"},value,install,refresh,
+    helpTip("安装从服务器联网下载，不需要在浏览器电脑安装。手动目录优先；安装失败不覆盖旧文件。Linux 等平台请自行安装系统 FFmpeg。"));
 }
 function configSection(group, q, refresh) {
   const matches = (f, parent=null) => !q || [
@@ -1484,7 +1533,7 @@ async function renderConfig(force, token) {
 function showDialog(title, fields, submit, button = "保存") {
   const dlg = $("dialog");
   $("dialogTitle").textContent = title;
-  $("dialogBody").replaceChildren(...fields);
+  $("dialogBody").replaceChildren(...fields.filter(node=>node!==null&&node!==undefined));
   $("dialogSubmit").textContent = button;
   $("dialogSubmit").hidden = !submit;
   $("dialogForm").onsubmit = async (e) => {
@@ -1707,7 +1756,7 @@ async function renderUsers(token) {
       h(
         "p",
         { class: "help" },
-        "同一平台实例下相同的真实发送者 ID 合并为一位用户。通用称呼与同人格的关系共用；展开会话可单独维护备注、屏蔽、习惯授权及旧称呼。聊天与记忆仍按原会话隔离。",
+        "同平台身份自动关联；跨平台账号仅由管理员确认绑定。通用称呼与同人格关系共用，聊天记录和会话权限仍隔离。展开可管理跨平台、认知概述与私聊额度。",
       ),
       filterToolbar("users"),
       h("div",{class:"identity-list"},rows.length?rows:h("div",{class:"empty"},"没有匹配的用户档案")),
@@ -1729,12 +1778,35 @@ function identityCard(r, selectedScope) {
     h("div",{class:"identity-member-heading"},h("strong",{},membershipName(m)),
       badge(m.blocked?"该会话已屏蔽":"该会话允许",m.blocked?"bad":"good")),
     h("div",{class:"help"},"平台昵称："+(m.name||"—")+" · 称呼："+(m.display_name||r.display_name||m.name||"—")),
-    h("div",{class:"help"},"会话身份："+m.ref+" · 互动 "+fmt(m.interactions)+" 次 · "+(m.habit_opt_in?"习惯已授权":"习惯未授权")),
+    h("div",{class:"help"},(m.platform||"")+" · "+m.uid+" · "+m.ref+" · 互动 "+fmt(m.interactions)+" 次 · "+(m.habit_opt_in?"习惯已授权":"习惯未授权")),
     (m.custom_aliases||[]).length?h("div",{class:"help"},"专属别名："+m.custom_aliases.join("、")):null,
     m.note?h("div",{class:"identity-member-note"},m.note):null,
     h("div",{class:"actions"},
       btn("会话设置",()=>editUser(m),"small"),
       btn("迁移旧称呼",()=>editLegacyTitles(m),"small")))));
+  const bound=r.bound_accounts||[];
+  body.prepend(h("div",{class:"identity-membership"},
+    h("div",{class:"identity-member-heading"},h("strong",{},"跨平台账号"),
+      btn("关联已有账号",()=>safe(()=>linkUser(r)),"small")),
+    h("div",{class:"help"},"统一身份："+r.identity_id+" · "+(r.platform||"")+" · "+r.uid),
+    ...bound.map(a=>h("div",{class:"identity-member-heading"},
+      h("div",{},h("div",{},a.platform+" · "+a.uid),h("small",{class:"help"},a.share_private?"共享已授权私聊个人事实":"仅共享通用称呼和关系")),
+      h("div",{class:"actions"},
+        btn(a.share_private?"关闭事实共享":"开启事实共享",()=>safe(()=>changeLink(r,a,"share")),"small"),
+        btn("解除关联",()=>safe(()=>changeLink(r,a,"unbind")),"small danger")))),
+    r.private_budget?h("div",{class:"identity-member-heading"},
+      h("div",{},h("strong",{},"私聊今日 Token"),h("div",{class:"help"},
+        fmt(r.private_budget.used)+" / "+fmt(r.private_budget.limit)+(r.private_budget.enabled?"":" · 暂未限制")+
+        (r.private_budget.override!==null?" · 专属":" · 默认"))),
+      btn("调整额度",()=>editPrivateLimit(r),"small")):null,
+    ...(r.relationships||[]).map(rel=>{
+      const profile=(r.profiles||[]).find(p=>p.persona===rel.persona);
+      return h("div",{class:"identity-member-heading"},
+        h("div",{},h("strong",{},rel.persona+" · 认知概述"),
+          profile?h("div",{class:"help"},profile.summary.slice(0,160)+(profile.summary.length>160?"…":""),
+            profile.stale?badge("来源已变化","warn"):null):h("small",{class:"help"},"尚未生成")),
+        btn("查看/编辑概述",()=>editIdentityProfile(r,rel.persona),"small"));
+    })));
   body.hidden=!expanded;
   const toggle=btn(expanded?"收起会话":"展开会话",()=>{
     body.hidden=!body.hidden;
@@ -1749,6 +1821,7 @@ function identityCard(r, selectedScope) {
       h("div",{class:"identity-person"},
         h("strong",{},r.display_name||(r.name!==r.identity_id?r.name:"未提供昵称")),
         h("div",{class:"help mono"},"ID："+r.uid),
+        bound.length?badge((bound.length+1)+" 个已关联账号","good"):null,
         h("div",{class:"help"},r.platform_id||r.platform||""),
         aliases.length?h("div",{class:"help",title:aliases.join("、")},"别名："+aliases.slice(0,6).join("、")+(aliases.length>6?"…":"")):null),
       h("div",{class:"identity-scope-count"},
@@ -1762,6 +1835,96 @@ function identityCard(r, selectedScope) {
         btn("编辑档案",()=>editGlobalUser(r),"primary small"),toggle,
         btn("关联记忆",()=>{const f=filterFor("memory");Object.assign(f,{scope:"",q:r.identity_id,kind:"",state:"",offset:0});pageChange("memory");},"small"))),
     body);
+}
+
+async function linkUser(target) {
+  const token=state.epoch;
+  let items=[],query="",chosen="",share=false,confirmed=false;
+  let name=target.display_name||(target.name!==target.identity_id?target.name:"");
+  const choices=selected("",[["","选择已观察的另一平台账号"]],v=>chosen=v);
+  async function search() {
+    const response=await get("users/identities",{q:query,limit:200});
+    items=(response.items||[]).filter(u=>u.identity_id!==target.identity_id&&u.platform!==target.platform&&!(u.bound_accounts||[]).length);
+    chosen="";
+    choices.replaceChildren(h("option",{value:""},"选择已观察的另一平台账号"),
+      ...items.map(u=>h("option",{value:u.identity_id},(u.display_name||(u.name===u.identity_id?"未提供昵称":u.name))+
+        " · "+u.platform+" · "+u.uid)));
+    choices.value="";
+  }
+  await search();
+  if(!still(token))return;
+  showDialog("跨平台账号关联",[
+    line("保留为统一身份",h("div",{},target.display_name||target.name," · ",target.platform," · ",target.uid)),
+    line("查找可关联账号",h("div",{class:"toolbar"},input(query,v=>query=v,"昵称 / ID"),btn("查询",()=>safe(search),"small"))),
+    line("关联账号",choices,"先让另一个平台发送消息并进入用户管理。不会按同名自动合并。"),
+    line("共同称呼",input(name,v=>name=v),"用于各已关联账号；不会覆盖会话专属称呼。"),
+    check("共享两个已授权私聊中本人稳定事实（不共享群聊、聊天记录、其他人记忆）",share,v=>share=v),
+    check("已确认两个账号属于同一人，并获得事实共享所需授权",confirmed,v=>confirmed=v),
+  ],async()=>{
+    const source=items.find(u=>u.identity_id===chosen);
+    if(!source||!confirmed)throw new Error("请选择账号并确认身份");
+    await post("users/identity/link",{action:"bind",source:source.identity_id,target:target.identity_id,
+      source_revision:source.revision,target_revision:target.revision,display_name:name.trim(),share_private:share,confirm:true});
+    notice("账号已关联。原会话、记忆证据及访问权限未改动。","success");
+    if(still(token))await renderUsers(token);
+  },"确认关联");
+}
+async function changeLink(target,source,action) {
+  const token=state.epoch;
+  const message=action==="unbind"?"解除关联？原会话及原记忆不删除，关系和预算恢复分开。":
+    source.share_private?"停止两个账号之间的私聊事实共享？":"确认本人同意共享两个已授权私聊中的个人稳定事实？";
+  if(!confirm(message))return;
+  await post("users/identity/link",{action,source:source.identity_id,target:target.identity_id,
+    source_revision:source.revision,target_revision:target.revision,share_private:!source.share_private,confirm:true});
+  if(still(token))await renderUsers(token);
+}
+function editPrivateLimit(r) {
+  const token=state.epoch, budget=r.private_budget;
+  let value=budget.override??"";
+  showDialog("专属私聊额度 · "+(r.display_name||r.name),[
+    line("今日用量",h("div",{},fmt(budget.used)+" Token")),
+    line("每日 Token 上限",input(value,v=>value=v,"留空继承默认","number"),
+      "0 表示不允许模型调用。跨平台统一身份合计；全局私聊预算与主/辅助预算仍同时生效。"),
+  ],async()=>{
+    const parsed=String(value).trim()===""?null:Number(value);
+    if(parsed!==null&&(!Number.isInteger(parsed)||parsed<0||parsed>10000000))throw new Error("范围 0 ～ 10000000");
+    await post("users/identity/private_limit",{identity_id:r.identity_id,revision:budget.config_revision,daily_tokens:parsed});
+    notice("已保存专属额度","success");
+    if(still(token))await renderUsers(token);
+  });
+}
+function editIdentityProfile(r,persona) {
+  const token=state.epoch, existing=(r.profiles||[]).find(p=>p.persona===persona);
+  let summary=existing?.summary||"", sources=clone(existing?.source_ids||[]);
+  const field=textarea(summary,v=>summary=v,8);
+  const evidence=h("div",{class:"help"});
+  const renderSources=()=>{evidence.textContent=sources.length?
+    "来源："+sources.map(s=>"#"+s.id+(s.title?" "+s.title:"")).join(" · "):
+    "无来源记忆；手动概述仅供管理查看。";};
+  renderSources();
+  const request=btn("按现有记忆生成",()=>safe(async()=>{
+    if(!confirm("使用辅助模型生成一份可审核概述？本次会消耗辅助 Token，不自动保存。"))return;
+    request.disabled=true;
+    try{
+      const result=await post("users/identity/profile",{action:"generate",identity_id:r.identity_id,persona,confirm:true});
+      summary=result.summary;field.value=summary;sources=result.sources||[];renderSources();
+    }finally{request.disabled=false;}
+  }),"small");
+  showDialog("认知概述 · "+(r.display_name||r.name)+" / "+persona,[
+    line("概述",field,"只有已保存、全部来源仍有效且在当前会话可见的摘要才提供给聊天模型；不根据跨群资料推断。"),
+    evidence,existing?.stale?badge("来源已变化，请重新生成","warn"):null,
+    h("div",{class:"toolbar"},request,existing?btn("清除概述",()=>safe(async()=>{
+      if(!confirm("清除概述？原始记忆不删除。"))return;
+      await post("users/identity/profile",{action:"clear",identity_id:r.identity_id,persona,revision:existing.revision,confirm:true});
+      $("dialog").close();if(still(token))await renderUsers(token);
+    }),"small danger"):null)
+  ],async()=>{
+    if(!summary.trim())throw new Error("概述不能为空");
+    await post("users/identity/profile",{action:"save",identity_id:r.identity_id,persona,
+      revision:existing?.revision||0,summary:summary.trim(),sources});
+    notice("概述已保存","success");
+    if(still(token))await renderUsers(token);
+  });
 }
 
 function editGlobalUser(r) {
@@ -1910,8 +2073,14 @@ async function renderMemory(token) {
     ],
     (v) => (f.state = v),
   );
-  const res = await get("memories", f);
+  const [res,directory] = await Promise.all([get("memories", f),get("directory").catch(()=>state.directory)]);
   if (!still(token)) return;
+  const persons=new Map();
+  for(const u of (directory?.users||[]))if(u.identity_id&&!persons.has(u.identity_id))
+    persons.set(u.identity_id,(u.name||"未提供昵称")+" · "+u.id);
+  const personFilter=selected(persons.has(f.q)?f.q:"",[["","全部相关人物"],...[...persons].map(([id,name])=>[id,name])],v=>{
+    f.q=v;f.offset=0;pageChange("memory");
+  });
   const rows = (res.items || []).map((r) => [
     h(
       "div",
@@ -1919,7 +2088,7 @@ async function renderMemory(token) {
       h("strong", {}, r.title),
       h("div", { class: "help" }, r.subject === "group" ? "该会话公共事实/事件" : r.subject_name || r.subject),
       ...(r.participants || []).map((p) => h("div", { class: "help identity-detail" },
-        `${p.display_name || p.name} · ${p.uid}`)),
+        `${p.display_name || p.common_display_name || (p.ref===r.subject?r.subject_name:p.name) || p.ref} · ${p.uid}`)),
       h("div", { class: "help" }, scopeName(r.scope)),
     ),
     h(
@@ -1986,7 +2155,7 @@ async function renderMemory(token) {
         btn("人格数据管理", editPersonaMerge, "small"),
         btn("整理一批", () => runAction("memory_flush", f.scope), "small"),
       ),
-      filterToolbar("memory", [kind, stat]),
+      filterToolbar("memory", [personFilter,kind, stat]),
       table(
         [
           "记忆",
@@ -2362,7 +2531,8 @@ async function renderLearning(token) {
     ),
     r.meaning,
     h("div", {}, r.example),
-    `${Number(r.confidence).toFixed(2)} · ${r.count} 次`,
+    h("div",{},`${Number(r.confidence).toFixed(2)} · ${r.count} 次`,
+      h("small",{class:"help"},r.verified_batches?`学习价值 ${Number(r.learning_value).toFixed(2)} · 独立证据 ${r.verified_batches} 批`:"旧版 / 手动记录")),
     badge(
       r.status,
       r.status === "approved"
@@ -2391,7 +2561,7 @@ async function renderLearning(token) {
       h(
         "p",
         { class: "help" },
-        "默认需要审核；仅批准的模式进入回复参考。学习结果不会改写人格，反复检测到同一模式只更新支持次数。",
+        "优先学习群独有含义与重复群梗；置信度和学习价值独立。新记录需真实证据，自动审批需独立批次支持。已审核的旧记录保留。",
       ),
       h(
         "div",
@@ -2400,7 +2570,7 @@ async function renderLearning(token) {
       ),
       filterToolbar("learning", [sel]),
       table(
-        ["会话", "表达", "含义", "示例", "置信度 / 证据批数", "状态", "操作"],
+        ["会话", "表达", "含义", "示例", "置信度 / 学习价值", "状态", "操作"],
         rows,
       ),
       pager(f, rows.length, () => pageChange("learning")),
@@ -2491,6 +2661,10 @@ async function renderUsage(token) {
     );
   page.replaceChildren(
     panel("今日独立 Token 预算", budgetBars(res.budgets), btn("配置预算",()=>goToConfig("budget"),"small")),
+    ...((res.private||[]).length?[panel("今日私聊 Token",
+      h("p",{class:"help"},"按统一身份汇总已接管私聊的主聊天与辅助用量。专属额度在用户管理中设置。"),
+      table(["统一身份","Token","调用数"],res.private.map(r=>[r.identity_id,fmt(r.tokens),fmt(r.calls)])),
+      btn("用户管理",()=>pageChange("users"),"small"))]:[]),
     h(
       "div",
       { class: "cards" },

@@ -54,6 +54,13 @@ def configured_allowance(settings, day):
     return total, settings["scope_daily_units"]
 
 
+def speech_characters(text):
+    # CosyVoice bills CJK ideographs twice; punctuation, kana, other letters
+    # and spaces once. Use the provider's actual receipt when available.
+    return sum(2 if (0x3400 <= ord(c) <= 0x9fff or 0xf900 <= ord(c) <= 0xfaff
+                    or 0x20000 <= ord(c) <= 0x323af) else 1 for c in text)
+
+
 def valid_origin(value):
     return isinstance(value, str) and (value in OFFICIAL_ORIGINS or bool(
         WORKSPACE_ORIGIN.fullmatch(value)
@@ -79,6 +86,7 @@ def media_fields(kind):
     unit = UNIT_LABELS[kind]
     maximum = {"image": 1, "stt": 30, "tts": 150, "omni": 18000}[kind]
     daily = {"image": 2, "stt": 120, "tts": 600, "omni": 36000}[kind]
+    unit_help = ("插件原生按计费字符预留（汉字双计、其余单计），供应商最终用量优先；AstrBot 路径按可得字符数估算。" if kind=="tts" else "")
 
     def spec(key, label, default, description="", *, low=None, high=None, widget=None, choices=None):
         result = dict(key=key, label=label, default=default, description=description,
@@ -129,9 +137,9 @@ def media_fields(kind):
     fields.extend([
         spec("allowed_groups", "授权群", [], "须同时通过全局会话白名单。", widget="groups"),
         spec("allow_private", "允许已接管私聊", False, "仍须在私聊白名单中。"),
-        spec("max_units", f"单次上限（{unit}）", maximum, low=0, high=MAX_UNITS[kind]),
-        spec("daily_units", f"每日上限（{unit}）", daily, low=0, high=DAILY_MAX[kind]),
-        spec("scope_daily_units", f"每会话每日上限（{unit}）", daily, low=0, high=DAILY_MAX[kind]),
+        spec("max_units", f"单次上限（{unit}）", maximum, unit_help, low=0, high=MAX_UNITS[kind]),
+        spec("daily_units", f"每日上限（{unit}）", daily, unit_help, low=0, high=DAILY_MAX[kind]),
+        spec("scope_daily_units", f"每会话每日上限（{unit}）", daily, unit_help, low=0, high=DAILY_MAX[kind]),
         spec("timeout_seconds", "超时（秒）", 180 if kind == "image" else 35,
              "包含供应商处理和等待；超时后不自动重复付费请求。", low=5, high=TIMEOUT_MAX[kind]),
         spec("price_per_unit", "每单位估算价（元）", 0.0, "仅为成本估算，并非实际账单。", low=0, high=10000),
@@ -142,7 +150,9 @@ def media_fields(kind):
     if kind == "image":
         fields.append(spec("size", "绘图尺寸", "1024*1024", choices=["1024*1024", "1280*720", "720*1280", "2048*2048"]))
     if kind == "tts":
-        fields.extend([spec("text_with_audio", "同时提交文字", False),
+        fields.extend([{**spec("native_stream", "原生流式获取音频", True,
+                       "直接接收合成音频块，避免结果 CDN 下载失败；关闭可用非流式接口。不重复生成。"), "backend":"native"},
+                       spec("text_with_audio", "同时提交文字", False),
                        spec("fallback_text", "合成失败时回退文字", True)])
     if kind == "omni":
         fields.extend([

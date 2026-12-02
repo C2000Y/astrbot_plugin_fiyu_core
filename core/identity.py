@@ -35,6 +35,18 @@ CREATE TABLE IF NOT EXISTS identity_relationships (
  PRIMARY KEY(identity_id,persona),
  FOREIGN KEY(identity_id) REFERENCES person_identities(identity_id) ON DELETE CASCADE
 );
+-- Account IDs retain their original platform/instance/uid. Bindings only
+-- change the administrative canonical identity and scoped memberships.
+CREATE TABLE IF NOT EXISTS identity_bindings (
+ account_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL, share_private INTEGER NOT NULL DEFAULT 0,
+ created REAL NOT NULL, FOREIGN KEY(account_id) REFERENCES person_identities(identity_id),
+ FOREIGN KEY(canonical_id) REFERENCES person_identities(identity_id)
+);
+CREATE TABLE IF NOT EXISTS identity_profiles (
+ identity_id TEXT NOT NULL, persona TEXT NOT NULL, summary TEXT NOT NULL,
+ source_ids TEXT NOT NULL DEFAULT '[]', updated REAL NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(identity_id,persona), FOREIGN KEY(identity_id) REFERENCES person_identities(identity_id)
+);
 """
 
 FAMILIARITY = ("auto", "stranger", "normal", "familiar", "close")
@@ -85,10 +97,77 @@ def ensure_member(db, scope, ref):
     db.execute("""INSERT INTO person_identities(identity_id,platform,platform_id,uid,created,updated)
         VALUES(?,?,?,?,?,?) ON CONFLICT(platform,platform_id,uid) DO NOTHING""",
         (gid,row["platform"],row["platform_id"],row["uid"],row["last_seen"],now()))
+    gid = canonical_account(db, gid)
     db.execute("INSERT INTO identity_memberships(scope,person_ref,identity_id) VALUES(?,?,?)", (scope,ref,gid))
     db.execute("""INSERT INTO identity_relationships(identity_id,persona) VALUES(?,?)
         ON CONFLICT(identity_id,persona) DO NOTHING""", (gid,row["persona"]))
     return affiliation(db,scope,ref)
+
+
+def canonical_account(db, account_id):
+    link = db.execute("SELECT canonical_id FROM identity_bindings WHERE account_id=?", (account_id,)).fetchone()
+    return link[0] if link else account_id
+
+
+def bound_accounts(db, gid):
+    rows = _rows(db, """SELECT g.identity_id,g.platform,g.platform_id,g.uid,g.revision,b.share_private,b.created
+        FROM identity_bindings b JOIN person_identities g ON g.identity_id=b.account_id
+        WHERE b.canonical_id=? ORDER BY b.created""", (gid,))
+    return rows
+
+
+def bind_account(db, source, target, share_private):
+    if source == target or not source or not target or type(share_private) is not bool:
+        raise ValueError("请选择两个不同的已观察身份")
+    a = db.execute("SELECT * FROM person_identities WHERE identity_id=?", (source,)).fetchone()
+    b = db.execute("SELECT * FROM person_identities WHERE identity_id=?", (target,)).fetchone()
+    if not a or not b or a["platform"] == b["platform"]:
+        raise ValueError("仅允许明确的跨平台账号绑定")
+    if canonical_account(db, source) != source or canonical_account(db, target) != target or bound_accounts(db, source):
+        raise ValueError("来源必须是独立账号；目标必须是统一身份，避免形成链式绑定")
+    if any(not db.execute("SELECT 1 FROM identity_memberships WHERE identity_id=?", (gid,)).fetchone()
+           for gid in (source,target)):
+        raise ValueError("须先观察两个平台的真实消息")
+    db.execute("INSERT INTO identity_bindings VALUES(?,?,?,?)", (source,target,int(share_private),now()))
+    # Keep target's existing relationship values; copy only missing personas.
+    db.execute("""INSERT OR IGNORE INTO identity_relationships(identity_id,persona,role,affinity,familiarity_override)
+        SELECT ?,persona,role,affinity,familiarity_override FROM identity_relationships WHERE identity_id=?""", (target,source))
+    db.execute("UPDATE identity_memberships SET identity_id=? WHERE identity_id=?", (target,source))
+    for gid in (source,target):
+        db.execute("UPDATE person_identities SET revision=revision+1,updated=? WHERE identity_id=?", (now(),gid))
+
+
+def unbind_account(db, source, target):
+    row = db.execute("""SELECT g.*,b.canonical_id FROM identity_bindings b JOIN person_identities g
+        ON g.identity_id=b.account_id WHERE b.account_id=? AND b.canonical_id=?""", (source,target)).fetchone()
+    if not row:
+        raise ValueError("绑定已经变化，请刷新")
+    db.execute("""UPDATE identity_memberships SET identity_id=? WHERE identity_id=? AND EXISTS (
+       SELECT 1 FROM people p JOIN sessions s ON s.scope=p.scope WHERE p.scope=identity_memberships.scope
+        AND p.ref=identity_memberships.person_ref AND p.uid=? AND s.platform=? AND s.platform_id=?)""",
+        (source,target,row["uid"],row["platform"],row["platform_id"]))
+    db.execute("""INSERT OR IGNORE INTO identity_relationships(identity_id,persona)
+       SELECT ?,s.persona FROM identity_memberships m JOIN sessions s ON s.scope=m.scope WHERE m.identity_id=?""",
+        (source,source))
+    db.execute("DELETE FROM identity_bindings WHERE account_id=?", (source,))
+    for gid in (source,target):
+        db.execute("UPDATE person_identities SET revision=revision+1,updated=? WHERE identity_id=?", (now(),gid))
+
+
+def update_binding_share(db, source, target, enabled):
+    if type(enabled) is not bool or db.execute(
+            "UPDATE identity_bindings SET share_private=? WHERE account_id=? AND canonical_id=?",
+            (int(enabled),source,target)).rowcount != 1:
+        raise ValueError("绑定已经变化，请刷新")
+    db.execute("UPDATE person_identities SET revision=revision+1,updated=? WHERE identity_id IN (?,?)",
+               (now(),source,target))
+
+
+def account_for_scope(db, scope):
+    row = db.execute("SELECT platform,platform_id,location,kind FROM sessions WHERE scope=?", (scope,)).fetchone()
+    if not row or row["kind"] != "private":
+        return ""
+    return global_id(row["platform"], row["platform_id"], row["location"])
 
 
 def backfill(db):
@@ -252,13 +331,13 @@ def assemble(rows, members, relations):
     for p in rows:
         members=p["memberships"]
         p["last_seen"]=max(m["last_seen"] for m in members)
-        p["name"]=next((m["display_name"] or m["name"] for m in members
-                       if (m["display_name"] or m["name"]) and not legacy_title(m["display_name"] or m["name"])
-                       and (m["display_name"] or m["name"]) not in (m["ref"],m["uid"])), "") or p["identity_id"]
+        from .store import identity_name
+        p["name"]=next((name for m in members for value in (m["display_name"],m["name"],*m.get("aliases",[]))
+                        if (name := identity_name(value,m["uid"],m["ref"])) and not legacy_title(name)), "") or p["identity_id"]
         aliases=[a for a in p["display_history"] if a not in (p["name"],p["display_name"])]
         for m in members:
             for name in (m["name"],m["display_name"],*m.get("aliases",[])):
-                if name and name not in (m["ref"],m["uid"],p["name"],p["display_name"]) and name not in aliases:
+                if identity_name(name,m["uid"],m["ref"]) and name not in (p["name"],p["display_name"]) and name not in aliases:
                     aliases.append(name)
         p["historical_aliases"]=aliases
         p["membership_count"]=len(members)

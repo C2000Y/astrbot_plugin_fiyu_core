@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from .interaction import fallback_reply
 from .media_actions import DEFINITIONS, CANCEL_MEDIA
 from .media_policy import media_target
-from .memory import allowed
+from .access import allowed
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
 from .util import normalized, now
 
@@ -72,6 +72,10 @@ class MediaJobs:
             # message arriving while the job waits cannot replace its source.
             input_item = self.conversation.related_audio(state, target, definition.kind,
                 action.args.get("media_type", "auto"))
+        if definition.operation == "edit":
+            input_item = tuple(self.conversation.related_pictures(state, target, cfg)[-2:])
+            self.log.emit("MEDIA", "reference_bound", scope=job.scope, job=job.id, task="image",
+                          count=len(input_item), turn_id=target.row["seq"])
         self.active[key] = job
         self.log.emit("MEDIA", "job_queued", scope=job.scope, task=job.kind,
                       provider=job.provider, backend=job.backend, job=job.id)
@@ -135,7 +139,8 @@ class MediaJobs:
                 raise ModelFailure("provider_unavailable")
             if definition.operation in ("draw", "edit"):
                 delivery = await self.conversation.draw(meta, state, target, args["prompt"],
-                    definition.operation == "edit", args.get("count", 1), interrupt, before=before)
+                    definition.operation == "edit", args.get("count", 1), interrupt, before=before,
+                    bound_pictures=input_item if definition.operation == "edit" else None)
                 if interrupt.is_set():
                     return
                 if delivery is None and definition.operation == "edit":

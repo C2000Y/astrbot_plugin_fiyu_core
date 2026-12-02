@@ -6,8 +6,9 @@ import json
 from dataclasses import dataclass
 
 from .interaction import DEFAULT_FAILURE_REPLIES, fallback_reply
+from .media_actions import DEFINITIONS
 from .tool_contracts import DeferredAction
-from .memory import allowed
+from .access import allowed, private_whitelisted
 from .personality import SILENT
 from .routing import ToolPlan, domain_rules
 from .telemetry import BudgetExceeded
@@ -86,15 +87,18 @@ class ReplyService:
         rounds = 0
         recovery_used = False
         recovering = False
+        media_recovery = False
         force_summary = False
         scope, turn_id = meta["scope"], turn.turn_id
         fallback = fallback_reply(cfg, silent=turn.can_silent, seed=turn_id)
+        def still_authorized(live):
+            return (live["access"]["mode"]=="active" and allowed(meta,live)
+                    and (not meta.get("trusted_private") or private_whitelisted(meta,live)))
         # Normal path: at most max_rounds tool rounds + one final answer.
         # One extra model request per turn may recover a malformed response.
         for _ in range(max_rounds + 2):
             live = self.config.snapshot()
-            if (not is_open()
-                    or live["access"]["mode"] != "active" or not allowed(meta, live)):
+            if not is_open() or not still_authorized(live):
                 return ""
             if recovering:
                 person = await self.store.call("person", scope, meta["uid"])
@@ -108,6 +112,10 @@ class ReplyService:
             plan.restrict(self.tools.specs(meta, live, turn.explicit))
             if not force_summary and rounds < max_rounds and used < max_calls:
                 ready = plan.ready(rounds + 1 < max_rounds and used + 1 < max_calls)
+            if media_recovery:
+                ready = [spec for spec in ready if spec["name"] in DEFINITIONS]
+                if not ready:
+                    return fallback
             system = turn.system
             rules = domain_rules(plan.selected, can_call=bool(ready))
             if rules:
@@ -116,6 +124,10 @@ class ReplyService:
                 system += "\n若现有工具不足，可以调用 open_tools 展开已授权类别，再实际查询；展开本身不代表查到了资料。"
             if recovering:
                 system += "\n\n" + TOOL_RETRY_RULES
+            if media_recovery:
+                system += ("\n已确认本人明确请求、实际素材可用、当前已授权。"
+                           "上一轮遗漏了执行步骤。请依据原请求提交实际媒体工具，"
+                           "不要重复追问已提供的内容，不要虚构能力或结果。")
             prompt, history = turn.prompt, tool_results
             if not ready:
                 system += "\n\n" + FINAL_REPLY_RULES
@@ -136,6 +148,7 @@ class ReplyService:
                     contexts=turn.examples,
                     tool_results=history,
                     output_reserve=min(1500, cfg["reply"]["max_reply_chars"]),
+                    **({"force_tool": True} if media_recovery else {}),
                 )
             except Exception as exc:
                 if not recovering:
@@ -145,7 +158,7 @@ class ReplyService:
                               reason="budget" if isinstance(exc, BudgetExceeded) else "model_error",
                               exception=type(exc).__name__)
                 return fallback
-            if not is_open():
+            if not is_open() or not still_authorized(self.config.snapshot()):
                 return ""
             last = str(resp.completion_text or "").strip()
             names = getattr(resp, "tools_call_name", []) or []
@@ -180,12 +193,24 @@ class ReplyService:
                               tool_rounds=rounds, tool_calls=used, status="tool_call" if names else "answer")
                 recovering = False
             if not names:
+                if media_recovery:
+                    self.log.emit("REPLY", "media_tool_missing", "WARNING", scope=scope, turn_id=turn_id)
+                    return fallback
+                if (meta.get("media_confirmed") and turn.direct and not used and not recovery_used
+                        and any(s["name"] in DEFINITIONS for s in ready)):
+                    recovery_used = recovering = media_recovery = True
+                    self.log.emit("REPLY", "media_tool_retry", scope=scope, turn_id=turn_id,
+                                  offered_tools=len(ready))
+                    continue
                 if SILENT in last:
                     if last == SILENT and turn.can_silent and not used:
                         self.log.emit("REPLY", "casual_silent", scope=meta["scope"])
                         return ""
                     return last.replace(SILENT, "").strip() or fallback
                 return last
+            # A real tool round after the one bounded omission recovery
+            # proceeds normally; never force further calls.
+            media_recovery = False
             if raw_protocol:
                 # A valid structured call remains authoritative. The host also
                 # omits the malformed text from its next assistant tool message.

@@ -557,7 +557,7 @@ class EngineMediaTests(IsolatedAsyncioTestCase):
         self.save()
         self.host.responses.append("测试语音")
         await self.deliver(event("native-tts", "用语音回复：你好"))
-        native.assert_awaited_once_with("cosyvoice-v3.5-flash", VOICE, "测试语音")
+        native.assert_awaited_once_with("cosyvoice-v3.5-flash", VOICE, "测试语音", stream=True)
         self.host.synthesize.assert_not_awaited()
         self.assertEqual(self.host.attachments[0][:2], ("audio", previous.sound()))
         native.side_effect = ModelFailure("timeout")

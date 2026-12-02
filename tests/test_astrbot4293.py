@@ -207,6 +207,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                         ("overview", "GET"), ("config", "GET"), ("config/save", "POST"),
                         ("usage", "GET"), ("action", "POST"), ("personas/merge_options", "GET"),
                         ("personas/merge_preview", "POST"), ("personas/merge_apply", "POST"),
+                        ("users/identity/link", "POST"), ("users/identity/profile", "POST"),
+                        ("users/identity/private_limit", "POST"), ("media/dependencies/install", "POST"),
                     ):
                         handler, methods = c.routes[f"/astrbot_plugin_fiyu_core/{route}"]
                         self.assertTrue(callable(handler))

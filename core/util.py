@@ -73,7 +73,11 @@ def entity_key(value: Any) -> str:
     return re.sub(r"[\W_]+", "", normalized(value), flags=re.UNICODE)
 
 
-def scope_key(platform: str, kind: str, location: str, persona: str) -> str:
+def scope_key(platform: str, kind: str, location: str, persona: str, platform_type="") -> str:
+    # Preserve all established QQ / OneBot scope IDs. A newly supported
+    # WeChat adapter has its own namespace even if an instance ID is reused.
+    if platform_type=="weixin_oc":
+        return ident(dump([platform_type,platform,kind,location,persona]),24)
     return ident(dump([platform, kind, location, persona]), 24)
 
 

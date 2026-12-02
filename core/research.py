@@ -10,7 +10,7 @@ import time
 import aiohttp
 
 from .. import __version__
-from .memory import allowed
+from .access import allowed
 from .telemetry import BudgetExceeded, ModelFailure
 from .research_sources import (STEAM_NEWS, STEAM_RSS, PRO_LIST, PRO_MATCH,
     SOURCE_NAMES, NEWS_SOURCES, DOTA_SOURCES, LOCAL_SOURCES, SOURCE_FOCUS, ENDPOINTS, HEALTH_KEY, RequestBudget,

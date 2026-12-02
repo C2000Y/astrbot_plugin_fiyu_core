@@ -5,6 +5,7 @@ are attached to a status response. Deterministic short text is a last resort.
 """
 from __future__ import annotations
 
+import re
 from .personality import persona_prompt
 from .util import contains_dsml, dump, plain_reply_text, unsafe_secret
 
@@ -29,6 +30,8 @@ STATUS_TEXT = {
     "image_input_missing": "先发张你想改的图给我吧。",
     "draw_details": "你想画什么？我试试看。",
     "edit_details": "你想怎么改这张图呀？",
+    "media_details": "你想让我具体处理什么呀？",
+    "media_cancelled": "好，那先不弄啦。",
     "media_job_busy": "还在处理上一个任务呢，稍等一下。",
     "timeout": "等了好久还是没拿到结果诶。",
     "content_rejected": "这个请求没能通过模型服务的检查。",
@@ -70,6 +73,10 @@ def safe_ack(text):
     if "?" in value or "？" in value:
         return ""
     if any(claim in value for claim in ("画好了", "已经完成", "已生成", "已经生成", "已发送", "搞定了")):
+        return ""
+    # The input has already been checked. Reject even punctuation-free
+    # requests to supply the same input or clarify the completed task.
+    if re.search(r"(?:发(?:张|一张|一下|个)?(?:原图|参考图|图|素材)|上传(?:原图|参考图|素材))(?:吧|哦|过来|给我)|(?:想|要)(?:让我|我)?(?:画|改)(?:啥|什么)",value):
         return ""
     return value
 

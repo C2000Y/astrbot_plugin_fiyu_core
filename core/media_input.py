@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 import aiohttp
 from yarl import URL
 
+from .dependencies import tool_path
 from .media_ingress import qq_url
 from .media_policy import AUDIO_SOURCE_BYTES, INLINE_BYTES, MIB
 from .telemetry import ModelFailure
@@ -54,12 +55,12 @@ class Prepared:
     compressed: bool = False
 
 
-def converter_status():
+def converter_status(directory=None):
     try:
         silk = importlib.util.find_spec("pysilk") is not None
     except (ImportError, ValueError):
         silk = False
-    return {"ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe")),
+    return {"ffmpeg": bool(tool_path("ffmpeg", directory)), "ffprobe": bool(tool_path("ffprobe", directory)),
             "silk": silk}
 
 
@@ -266,7 +267,7 @@ def check_silk_packets(path, maximum):
 
 
 async def process(executable, args, timeout, *, capture=False):
-    program = shutil.which(executable)
+    program = tool_path(executable)
     if not program:
         raise ModelFailure("media_converter_missing")
     try:

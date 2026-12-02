@@ -192,7 +192,7 @@ class IdentityTests(unittest.IsolatedAsyncioTestCase):
             db.execute("PRAGMA user_version=1")
         upgraded = Store(self.path)
         with upgraded.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM memories ORDER BY id")], before)
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
         rows = {r["id"]: r for r in upgraded.list_memories(self.scope)}

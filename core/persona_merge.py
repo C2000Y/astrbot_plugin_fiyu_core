@@ -12,7 +12,7 @@ from pathlib import Path
 from . import identity
 from .groups import session_names
 from .habits import SENSITIVE_ROUTINES
-from .memory import allowed
+from .access import allowed
 from .personality import legacy_title
 from .store import evidence_refs, identity_name
 from .util import clean, dump, normalized, now, unsafe_secret, user_ref
@@ -65,7 +65,8 @@ def _identity_matches(db, session, person):
     actual = identity.affiliation(db, session["scope"], person["ref"])
     if not actual:
         return False
-    return actual["identity_id"] == identity.global_id(session["platform"], session["platform_id"], person["uid"])
+    return actual["identity_id"] == identity.canonical_account(db,
+        identity.global_id(session["platform"], session["platform_id"], person["uid"]))
 
 
 def _put_record(db, table, values, row_id=None):
@@ -258,7 +259,7 @@ class PersonaMerge:
             if "relationships" in sections:
                 for ref, member in refs.items():
                     uid = member["source"]["uid"]
-                    gid = identity.global_id(source["platform"], source["platform_id"], uid)
+                    gid = identity.canonical_account(db,identity.global_id(source["platform"], source["platform_id"], uid))
                     local_days = _rows(db, """SELECT day,turns FROM relationship_days
                         WHERE scope=? AND person_ref=? ORDER BY day""", (source["scope"], ref))
                     target_days = _rows(db, """SELECT day,turns FROM relationship_days

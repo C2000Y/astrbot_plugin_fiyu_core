@@ -172,6 +172,15 @@ class ToolPlan:
             name = spec["name"]
             if name not in live:
                 continue
+            if name == "plan_media":
+                initial=spec["parameters"]["properties"]["operation"]["enum"]
+                permitted=[kind for kind in initial if kind in live[name]["parameters"]["properties"]["operation"]["enum"]]
+                if not permitted:
+                    continue
+                params=spec["parameters"]
+                props=params["properties"]
+                spec={**spec,"parameters":{**params,"properties":{**props,
+                    "operation":{**props["operation"],"enum":permitted}}}}
             if name == "search_knowledge":
                 original = set(spec["parameters"]["properties"]["source"]["enum"])
                 current = live[name]["parameters"]["properties"]["source"]["enum"]

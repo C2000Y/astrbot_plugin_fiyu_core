@@ -26,6 +26,7 @@ class NodeFixture {
     }};
   }
   append(...children) { this.children.push(...children); }
+  prepend(...children) { this.children.unshift(...children); }
   replaceChildren(...children) { this.text = ""; this.children = children; }
   addEventListener(k, fn) { this.events[k] = fn; }
   setAttribute(k, v) { this[k] = v; }
@@ -76,20 +77,22 @@ const people = [
   {scope: "scope-2", uid: "test-a", ref: "Uother", name: "小蓝", display_name: "", historical_aliases: [], custom_aliases: []},
   {scope: "scope-private", uid:"test-a",ref:"Uprivate",name:"私聊蓝",display_name:"",note:"私聊限定备注",historical_aliases:[],custom_aliases:[]},
 ];
+let extraProfiles=[];
 const profiles=()=>["test-a","test-b"].map(uid=>{
   const members=people.filter(p=>p.uid===uid).map(p=>({...p,...sessions.find(s=>s.scope===p.scope)}));
   return {identity_id:"G-"+uid,uid,name:members[0].name,display_name:"",revision:1,platform:"qq_official",platform_id:"test-bot",
     custom_aliases:[],historical_aliases:members.flatMap(m=>m.historical_aliases),membership_count:members.length,
+    private_budget:{used:140,override:null,limit:20000,enabled:true,config_revision:"budget-r1"},profiles:[],
     group_count:members.filter(m=>m.kind==="group").length,private_count:members.filter(m=>m.kind==="private").length,
     blocked_count:0,memberships:members,relationships:[{persona:"fish",revision:1,role:"member",affinity:50,
       familiarity_override:"auto",familiarity:"初识",interactions:0,recent_interactions:0,membership_count:members.length}]};
-});
+}).concat(extraProfiles);
 const memory = {id: 1, scope, subject: "Uaaa", subject_name: "小蓝", kind: "core", title: "生日", topic_key: "birthday", full_text: "生日7月22日", visible_text: "生日7月22日", gist: "生日7月", trace: "生日", importance: 95, confidence: 0.96, updated: 1780000000, state: "active", clarity: "vivid", pinned: 0, participant_refs: ["Uaaa"], participants: [people[0]], evidence: []};
 const calls = [];
 const bridge = {
   async apiGet(p, q) {
     if (p === "overview") return {
-      version: "0.3.4", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
+      version: "0.3.5", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
       dota: {state: "部分同步成功", sources: {
         public: {state: "同步成功", date: "2026-11-23", weighted_win_rate_pct: 50.00001},
         weekly: {state: "同步失败，保留旧数据", date: "2026-11-22", reason: "选取率总和异常",
@@ -114,7 +117,7 @@ const bridge = {
         {uid:"test-b",name:"小白",scope,memberships:1,blocked_memberships:0,personas:["fish"],last_seen:1780000000}].filter(p=>!q.q||p.name.includes(q.q));
       return {items:members,total:members.length};
     }
-    if (p === "directory") return {sessions:copy(sessions),users:people.slice(0,2).map(p=>({id:p.uid,name:p.name,platform_id:"test-bot"}))};
+    if (p === "directory") return {sessions:copy(sessions),users:people.slice(0,2).map(p=>({id:p.uid,name:p.name,identity_id:"G-"+p.uid,platform_id:"test-bot"}))};
     if (p === "usage") return {budgets:copy(budgets),items:[
       {day:"2026-11-23",module:"reply_deep",budget_pool:"chat",provider:"same",calls:1,failures:0,input_other:100,input_cached:20,output:20,estimated:0,elapsed_ms:200},
       {day:"2026-11-23",module:"decision",budget_pool:"auxiliary",provider:"same",calls:1,failures:0,input_other:800,input_cached:0,output:100,estimated:0,elapsed_ms:200},
@@ -150,6 +153,8 @@ const bridge = {
   },
   async apiPost(p, value) {
     calls.push([p, copy(value)]);
+    if(p==="users/identity/profile"&&value.action==="generate")return {summary:"喜欢蓝鲸",sources:[{id:1,revision:2,title:"测试事实"}]};
+    if(p==="media/dependencies/install")return {status:"ready",source:"managed",ffmpeg:true,ffprobe:true,install_supported:true,message:"已安装"};
     if (p === "groups/save") {
       assert.equal(value.revision,groupRevision);
       for(const s of sessions.filter(s=>s.umo===value.umo)){
@@ -183,7 +188,7 @@ const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js")
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 assert.ok(beforeBoot > 0);
 vm.runInContext(source.slice(0, beforeBoot) + `
-showDialog = (title, fields, submit) => { $("dialog").open = true; globalThis.dialog = {title, fields, submit}; };
+showDialog = (title, fields, submit) => { $("dialog").open = true; globalThis.dialog = {title, fields:fields.filter(node=>node!==null&&node!==undefined), submit}; };
 globalThis.ui = {state, renderOverview, renderUsers, renderMemory, editUser, editGlobalUser, editMemory, scopeName, directoryOptions,
   drawConfig, currentConfig, saveConfig, renderResearch, renderRelay, editLegacyTitles, pageChange, openModule, modules};
 `, context);
@@ -207,8 +212,8 @@ function allNodes(node,condition) {
 async function main() {
   const {ui} = context;
   await ui.renderOverview(0);
-  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.4");
-  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.4");
+  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.5");
+  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.5");
   const overview = ids.get("page").textContent;
   assert.ok(overview.includes("OpenDota · 公开/段位胜率"));
   assert.ok(overview.includes("加权 50.00%"));
@@ -244,7 +249,8 @@ async function main() {
   toggle.fire("click");
   assert.equal(members.hidden,false);
   assert.equal(toggle["aria-expanded"],"true");
-  assert.equal(members.children.length,3);
+  assert.equal(members.children.length,4);
+  assert.ok(members.textContent.includes("跨平台账号")&&members.textContent.includes("认知概述"));
   assert.ok(members.textContent.includes("小鲸群")&&members.textContent.includes("刀塔群"));
   findNode(alice,n=>n.tag==="button"&&n.textContent==="编辑档案").fire("click");
   field("通用称呼").fire("input","小鲸");
@@ -652,6 +658,48 @@ async function main() {
   // The handler changes page asynchronously; a fresh render verifies filtering.
   await ui.pageChange("usage");
   assert.ok(!p.textContent.includes("深度回答（历史）")&&p.textContent.includes("读空气"));
-  console.log("Dashboard: six modules, ten leaf pages, group directory/rename/member lookup, budget pools, and existing configuration, identity and research flows passed.");
+  extraProfiles=[{identity_id:"G-wx-fixture",uid:"wx-user",name:"微信用户",display_name:"",revision:3,
+    platform:"weixin_oc",platform_id:"wx-bot",memberships:[],relationships:[],group_count:0,private_count:1}];
+  await ui.pageChange("users");
+  p=ids.get("page");
+  const canonical=findNode(p,n=>n["data-user"]==="G-test-a");
+  await findNode(canonical,n=>n.tag==="button"&&n.textContent==="关联已有账号").fire("click");
+  field("关联账号").fire("change","G-wx-fixture");
+  field("共同称呼").fire("input","蓝鲸");
+  const checkLink=findNode({children:context.dialog.fields},n=>n.tag==="label"&&n.textContent.startsWith("已确认两个账号"));
+  const shareLink=findNode({children:context.dialog.fields},n=>n.tag==="label"&&n.textContent.startsWith("共享两个已授权私聊"));
+  checkLink.children[0].fire("change",true);
+  shareLink.children[0].fire("change",true);
+  await context.dialog.submit();
+  assert.equal(calls.at(-1)[0],"users/identity/link");
+  assert.equal(calls.at(-1)[1].source,"G-wx-fixture");
+  assert.equal(calls.at(-1)[1].target,"G-test-a");
+  assert.equal(calls.at(-1)[1].share_private,true);
+  assert.equal(calls.at(-1)[1].source_revision,3);
+  let current=findNode(p,n=>n["data-user"]==="G-test-a");
+  findNode(current,n=>n.tag==="button"&&n.textContent==="调整额度").fire("click");
+  field("每日 Token 上限").fire("input","5000");
+  await context.dialog.submit();
+  assert.deepEqual(calls.at(-1),["users/identity/private_limit",{identity_id:"G-test-a",revision:"budget-r1",daily_tokens:5000}]);
+  current=findNode(p,n=>n["data-user"]==="G-test-a");
+  findNode(current,n=>n.tag==="button"&&n.textContent==="查看/编辑概述").fire("click");
+  await findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent==="按现有记忆生成").fire("click");
+  assert.equal(field("概述").value,"喜欢蓝鲸");
+  assert.equal(calls.at(-1)[1].confirm,true);
+  await context.dialog.submit();
+  assert.equal(calls.at(-1)[0],"users/identity/profile");
+  assert.equal(calls.at(-1)[1].action,"save");
+  assert.equal(calls.at(-1)[1].sources[0].revision,2);
+  ui.state.dirty=false;
+  ui.state.config={schema:real[0],config:real[1],revision:"all-r1",backups:[]};
+  ui.state.draft=copy(real[1]);
+  ui.state.configCategory="";
+  ui.state.configSearch="media.ffmpeg_directory";
+  ui.state.mediaStatus.preprocessing={status:"idle",source:"system",ffmpeg:false,ffprobe:false,install_supported:true};
+  ui.drawConfig();
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="一键安装").fire("click");
+  assert.deepEqual(calls.at(-1),["media/dependencies/install",{confirm:true}]);
+  assert.ok(p.textContent.includes("插件安装版")&&p.textContent.includes("FFprobe 可用"));
+  console.log("Dashboard: existing flows plus cross-platform link, personal quota, profile preview/save and dependency installation controls passed.");
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });
