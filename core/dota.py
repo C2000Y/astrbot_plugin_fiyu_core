@@ -580,6 +580,13 @@ def fit_stats_payload(data, maximum):
     if len(dump(out)) <= maximum:
         return out
     out["truncated"] = True
+    # Keep both sides of a trend query useful when the character budget is tight.
+    if isinstance(out.get("rising"), list) and isinstance(out.get("falling"), list):
+        while len(dump(out)) > maximum:
+            candidates = [k for k in ("rising", "falling") if len(out[k]) > 1]
+            if not candidates:
+                break
+            out[max(candidates, key=lambda k: len(out[k]))].pop()
     for key in ("series", "ranking", "rows", "hero_rows", "candidates"):
         rows = out.get(key)
         if isinstance(rows, list):
@@ -1119,10 +1126,17 @@ class DotaService:
         mode="counters",
         days=None,
         observed_date="",
+        previous_date="",
+        sort_by="",
+        heroes=None,
+        min_picks=0,
+        min_win_rate=0,
+        max_win_rate=100,
+        min_abs_change=0,
     ):
         limit = max(1, min(30, int(limit)))
-        if order not in ("desc", "asc"):
-            return {"error": "order 必须为 desc 或 asc"}
+        if order not in ("desc", "asc", "both") or order == "both" and action != "trends":
+            return {"error": "order 必须为 desc 或 asc；趋势另支持 both"}
         if observed_date:
             try:
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", observed_date):
@@ -1179,10 +1193,12 @@ class DotaService:
                 reply["matchup"] = await self._matchups(cfg, hero, other, matchup_rank, mode, limit, observed_date)
             return reply
         if action == "ranking":
-            return {**meta, "ranking": s.ranked(key, order, limit)}
+            from .dota_query import ranking
+            return {**meta, **ranking(s, key, order, limit, sort_by=sort_by or "win_rate",
+                heroes=heroes, min_picks=min_picks, min_win_rate=min_win_rate, max_win_rate=max_win_rate)}
         if action == "trends":
             if source == "weekly":
-                if days is not None:
+                if days is not None or previous_date:
                     return {**meta, "error": "Valve 周统计请用 week/previous_week 原始周索引，不传 days。"}
                 previous_week = key[1] + 1 if previous_week is None else previous_week
                 if type(previous_week) is not int or not 1 <= previous_week <= 8 or previous_week == key[1]:
@@ -1191,22 +1207,35 @@ class DotaService:
                 old = s
                 comparison = {
                     "previous_week": previous_week,
-                    "comparison_note": "同一抓取快照的两个原始周索引之差（百分点）；具体日期范围及版本未核实。",
+                    "comparison_note": "同一抓取快照的两个原始周索引之差；变化单位见 metric_unit。具体日期范围及版本未核实。",
                 }
             else:
-                days = 7 if days is None else days
-                if type(days) is not int or not 1 <= days <= 180:
-                    return {**meta, "error": "历史间隔需为 1..180 天"}
-                past = (date.fromisoformat(s.day) - timedelta(days=days)).isoformat()
+                if previous_date:
+                    if days is not None:
+                        return {**meta, "error": "previous_date 与 days 二选一"}
+                    try:
+                        before = date.fromisoformat(previous_date)
+                        if before.isoformat() != previous_date or before >= date.fromisoformat(s.day):
+                            raise ValueError
+                        past = before.isoformat()
+                    except (TypeError, ValueError):
+                        return {**meta, "error": "previous_date 应为早于当前快照的 YYYY-MM-DD"}
+                else:
+                    days = 7 if days is None else days
+                    if type(days) is not int or not 1 <= days <= 180:
+                        return {**meta, "error": "历史间隔需为 1..180 天"}
+                    past = (date.fromisoformat(s.day) - timedelta(days=days)).isoformat()
                 old = await self.latest(cfg, past, source)
                 previous_key = key
                 comparison = {
                     "previous_date": past,
-                    "comparison_note": "同一来源、同一口径的两个日快照之差（百分点），不是该时间段实际比赛统计；可能跨版本。",
+                    "comparison_note": "同一来源、同一口径的两个日快照之差，单位见 metric_unit。不是该时间段实际比赛统计；可能跨版本。",
                 }
             if not old or previous_key not in old.groups:
                 return {**meta, **comparison, "error": "缺少同口径的历史样本，不能比较；不拿旧对抗数据补充。"}
-            result = self._compare_periods(s, key, old, previous_key, hero, limit, order)
+            result = self._compare_periods(s, key, old, previous_key, hero, limit, order,
+                sort_by=sort_by or "win_rate_change", heroes=heroes, min_picks=min_picks,
+                min_win_rate=min_win_rate, max_win_rate=max_win_rate, min_abs_change=min_abs_change)
             if source == "weekly" and hero and "error" not in result:
                 a, _ = s.index.resolve(hero)
                 result["series"] = []
@@ -1242,30 +1271,9 @@ class DotaService:
         return {"error": "未知统计操作"}
 
     @staticmethod
-    def _compare_periods(s, key, old, previous_key, hero, limit, order):
-        ids = set(s.groups[key]) & set(old.groups[previous_key])
-        if hero:
-            a, err = s.index.resolve(hero)
-            if err:
-                return err
-            ids &= {a["id"]}
-        if not ids:
-            return {"error": "两个时期没有共同的有效英雄样本"}
-        delta = {hid: (s.rate(hid, key) - old.rate(hid, previous_key)) * 100 for hid in ids}
-        direction = -1 if order == "desc" else 1
-        ordered = sorted(ids, key=lambda hid: (direction * delta[hid], hid))
-        rows = []
-        for hid in ordered[:limit]:
-            previous = old.row(hid, previous_key)
-            row = {
-                **s.row(hid, key),
-                "previous_pct": previous["win_rate_pct"],
-                "delta_percentage_points": round(delta[hid], 2),
-            }
-            if "picks" in previous:
-                row["previous_picks"] = previous["picks"]
-            rows.append(row)
-        return {"compared_heroes": len(ids), "rows": rows}
+    def _compare_periods(s, key, old, previous_key, hero, limit, order, **options):
+        from .dota_query import compare
+        return compare(s, key, old, previous_key, hero, limit, order, **options)
 
     async def _matchups(self, cfg, hero, other, rank, mode, limit, observed_date):
         rank = cfg["default_rank"] if rank is None else rank
@@ -1790,7 +1798,7 @@ class DotaService:
                 changes.append({"code":after.get("name"),"field":"talents","before":x,"after":y})
         return changes
 
-    async def patch_changes(self,cfg,*,patch="",hero="",item="",from_patch="",offset=0,limit=15):
+    async def patch_changes(self,cfg,*,patch="",hero="",item="",from_patch="",offset=0,limit=15,view="overview"):
         if hero and item:
             return {"error":"请分别查询单个英雄或物品"}
         if not patch or patch=="latest":
@@ -1854,10 +1862,36 @@ class DotaService:
                     lines=[{**x,**({"ability":ability_names[x["ability_id"]]} if x.get("ability_id") in ability_names else {})} for x in lines]
             header["entity"]=idx.label(row["id"])
         else:
-            if not notes["sections"].get("general"):
-                return {**header,"error":"这份公告未提供通用改动栏目。可指定英雄或物品。"}
-            lines=[*notes["general"]]
-            header.update(affected_heroes=len(notes["hero_notes"]),affected_items=len(notes["item_notes"]))
-            header["note"]+=" 全局查询只返回通用公告；逐英雄、物品查询改动明细。"
+            if view not in ("overview", "general", "heroes", "items", "all"):
+                return {**header, "error": "未知公告视图"}
+            header.update(affected_heroes=len(notes["hero_notes"]),affected_items=len(notes["item_notes"]),
+                          sections=notes["sections"], view=view)
+            if view == "general":
+                if not notes["sections"].get("general"):
+                    return {**header, "error": "这份公告未提供通用改动栏目。"}
+                lines = [*notes["general"]]
+            else:
+                from .dota_knowledge import patch_overview
+                indexes = {}
+                # Name catalogs only; they do not prove values for this patch.
+                for entity_kind, cat_key in (("hero", "heroes"), ("item", "items")):
+                    if view not in ("overview", "all", cat_key):
+                        continue
+                    snapshot = await self.knowledge.get(entity_kind, patch) or await self.knowledge.get(entity_kind)
+                    if snapshot:
+                        indexes[entity_kind] = self._snapshot_index(snapshot)
+                    elif self.catalog_cache and self.catalog_cache.get(cat_key):
+                        indexes[entity_kind] = AliasIndex(self.catalog_cache[cat_key], self.aliases[cat_key], hero=entity_kind=="hero")
+                    elif entity_kind == "hero":
+                        old = await self.latest(cfg, source="public")
+                        if old:
+                            indexes[entity_kind] = old.index
+                lines = patch_overview(notes, indexes, view)
+                if view == "overview" or view == "all":
+                    header["general"] = notes["general"][:min(limit, 10)]
+                    header["general_total"] = len(notes["general"])
+                header["note"] += " 每个实体最多显示3条原文摘要；可指定英雄/物品查完整明细。按改动条数排列方便浏览，不代表强度或因果排名。"
+                if not lines and not notes["general"] and not any(notes["sections"].values()):
+                    return {**header, "error": "该公告没有可用栏目"}
         return {**header,"changes":lines[offset:offset+limit],"offset":offset,"total":len(lines),
                 "next_offset":offset+limit if offset+limit<len(lines) else None}

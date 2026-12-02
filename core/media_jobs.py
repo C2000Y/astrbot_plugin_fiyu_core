@@ -1,0 +1,188 @@
+"""Independent, cancellable media jobs. Chat turns never wait for image polling."""
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+
+from .interaction import fallback_reply
+from .media_actions import DEFINITIONS, CANCEL_MEDIA
+from .memory import allowed
+from .telemetry import BudgetExceeded, ModelFailure, _model_failure
+from .util import now
+
+
+@dataclass
+class MediaJob:
+    id: str
+    scope: str
+    uid: str
+    kind: str
+    provider: str
+    started: float = field(default_factory=now)
+    status: str = "queued"
+    interruption: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+    reason: str = ""
+
+    def public(self):
+        return {"job": self.id, "scope": self.scope[:12], "kind": self.kind,
+                "provider": self.provider, "status": self.status, "reason": self.reason,
+                "started": self.started}
+
+
+class MediaJobs:
+    def __init__(self, conversation, meter, config, interactions, log):
+        self.conversation, self.meter, self.config = conversation, meter, config
+        self.interactions, self.log = interactions, log
+        self.active = {}
+        self.recent = deque(maxlen=30)
+
+    def overview(self):
+        return [j.public() for j in self.active.values()] + list(reversed(self.recent))
+
+    def has_scope(self, scope):
+        return any(job.scope == scope for job in self.active.values())
+
+    def cancel(self, scope, uid, text):
+        job = self.active.get((scope, uid))
+        if not job or not CANCEL_MEDIA.fullmatch(text.strip()):
+            return False
+        job.interruption.set()
+        self.log.emit("MEDIA", "cancel_requested", scope=scope, task=job.kind, job=job.id)
+        return True
+
+    def schedule(self, action, meta, state, target, cfg, spawn, send, record):
+        definition = DEFINITIONS.get(action.name)
+        if not definition:
+            return None
+        key = meta["scope"], meta["uid"]
+        # One active task per requester and bounded queue per instance.
+        if key in self.active or len(self.active) >= 24:
+            return None
+        job = MediaJob(uuid.uuid4().hex[:12], *key, definition.kind,
+                       cfg["media"][definition.kind]["provider"])
+        self.active[key] = job
+        self.log.emit("MEDIA", "job_queued", scope=job.scope, task=job.kind,
+                      provider=job.provider, job=job.id)
+        task = spawn(self._run(job, definition, action.args, {**meta, "job": job.id},
+                               state, target, cfg, send, record), "media")
+        if task is None:
+            self.active.pop(key, None)
+            return None
+        job.task = task
+        return job
+
+    async def _run(self, job, definition, args, meta, state, target, cfg, send, record):
+        kind = definition.kind
+        interrupt = job.interruption
+        settings = cfg["media"][kind]
+        delivered = False
+
+        async def text(value):
+            if value and not interrupt.is_set():
+                return await send(meta, state, target, value, self.config.snapshot(),
+                                  False, model_reply=True, interruption=interrupt)
+            return False
+
+        async def status(reason, supplied=""):
+            if interrupt.is_set():
+                return
+            live = self.config.snapshot()
+            if live["access"]["mode"] != "active" or not allowed(meta, live):
+                return
+            person = await self.meter.store.call("person", meta["scope"], meta["uid"])
+            if person and person["blocked"]:
+                return
+            try:
+                value = await asyncio.wait_for(self.interactions.render(
+                    meta, target.persona, reason, kind=kind, supplied=supplied,
+                    seed=target.row["seq"]), timeout=16)
+            except asyncio.TimeoutError:
+                value = fallback_reply(self.config.snapshot(), reason, seed=target.row["seq"])
+            await text(value)
+
+        async def before():
+            job.status = "running"
+            if definition.long_running and self.config.snapshot()["media"]["acknowledge_long_tasks"]:
+                self.log.emit("MEDIA", "acknowledging", scope=job.scope, task=kind,
+                              job=job.id, stage="acknowledge")
+                await status("started", args.get("ack", ""))
+            if interrupt.is_set():
+                raise asyncio.CancelledError
+
+        try:
+            job.status = "preparing"
+            self.log.emit("MEDIA", "job_started", scope=job.scope, task=kind, job=job.id,
+                          provider=job.provider, stage="prepare")
+            if not await self.meter.authorized(kind, meta):
+                raise ModelFailure("media_permission_denied")
+            if definition.operation in ("draw", "edit"):
+                delivery = await self.conversation.draw(meta, state, target, args["prompt"],
+                    definition.operation == "edit", args.get("count", 1), interrupt, before=before)
+                if interrupt.is_set():
+                    return
+                if delivery is None and definition.operation == "edit":
+                    raise ModelFailure("image_input_missing")
+                if delivery and delivery.submitted:
+                    delivered = True
+                    await record(meta, state, target, delivery.submitted, cfg)
+                elif delivery and delivery.attempted:
+                    raise ModelFailure("submission_unknown")
+                elif await self.meter.authorized(kind, meta):
+                    raise ModelFailure("invalid_response")
+            elif definition.operation == "caption":
+                item = self.conversation.related_audio(state, target, kind, args.get("media_type", "auto"))
+                if item is None:
+                    raise ModelFailure("media_input_missing")
+                answer = await self.conversation.caption(kind, meta, target, item,
+                    args.get("question", ""), interrupt, before=before)
+                if answer:
+                    delivered = await text(("语音转写：" if kind == "stt" else "") + answer)
+                elif not interrupt.is_set() and await self.meter.authorized(kind, meta):
+                    raise ModelFailure("invalid_response")
+            elif definition.operation == "speak":
+                job.status = "running"
+                answer = args["text"]
+                delivery = await self.conversation.speak(meta, target, answer, interrupt)
+                if delivery and delivery.submitted:
+                    delivered = True
+                    await record(meta, state, target, delivery.submitted, cfg, spoken=answer)
+                    if settings["text_with_audio"]:
+                        await text(answer)
+                elif delivery and delivery.attempted:
+                    raise ModelFailure("submission_unknown")
+                elif not interrupt.is_set() and settings["fallback_text"]:
+                    delivered = await text(answer)
+                elif not interrupt.is_set():
+                    raise ModelFailure("invalid_response")
+            else:
+                raise ModelFailure("unsupported_modality")
+            job.status = "succeeded" if delivered else "cancelled"
+        except BudgetExceeded:
+            job.reason, job.status = "budget", "failed"
+            await status("budget")
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            raise
+        except Exception as exc:
+            failure = _model_failure(exc)
+            job.reason = failure.category
+            job.status = "unknown" if failure.category in ("submission_unknown", "media_result_unknown") or (
+                job.status == "running" and failure.category in ("timeout", "invalid_response", "unknown")) else "failed"
+            self.log.emit("MEDIA", "request_failed", "WARNING", scope=job.scope, task=kind, job=job.id,
+                          **failure.log_fields())
+            if kind == "tts" and settings.get("fallback_text") and failure.category != "submission_unknown":
+                await text(args["text"])
+            else:
+                await status(failure.category)
+        finally:
+            if interrupt.is_set():
+                job.status = "cancelled"
+            if job.status in ("preparing", "queued", "running"):
+                job.status = "cancelled"
+            self.active.pop((job.scope, job.uid), None)
+            self.recent.append(job.public())
+            self.log.emit("MEDIA", "job_finished", scope=job.scope, task=kind, job=job.id,
+                          status=job.status, reason=job.reason)

@@ -540,3 +540,27 @@ def parse_constant_notes(payload, patch):
             result[target][code]=lines
     result["general"]=[{"text":s} for s in note_lines(raw.get("general"))]
     return result
+
+
+def patch_overview(notes, indexes, view="overview"):
+    """Compact, paginatable official change groups (not inferred buff/nerf labels)."""
+    rows = []
+    for kind, group in (("hero", "hero_notes"), ("item", "item_notes")):
+        if view not in ("overview", "all", kind+"es" if kind == "hero" else kind+"s"):
+            continue
+        index = indexes.get(kind)
+        for raw_id, lines in notes[group].items():
+            if not lines:
+                continue
+            entity = {"key": raw_id, "name": "ID "+raw_id if raw_id.isdecimal() else raw_id}
+            if index:
+                if raw_id.isdecimal() and int(raw_id) in index.by_id:
+                    entity = index.label(int(raw_id))
+                else:
+                    matched = next((r for r in index.by_id.values()
+                                    if raw_id in (r.get("name"), r.get("key"))), None)
+                    if matched:
+                        entity = index.label(matched["id"])
+            rows.append({"kind": kind, "entity": entity, "change_count": len(lines),
+                         "notes": lines[:3], "more_notes": max(0, len(lines)-3)})
+    return sorted(rows, key=lambda row: (-row["change_count"], row["kind"], str(row["entity"].get("id", row["entity"].get("key","")))))

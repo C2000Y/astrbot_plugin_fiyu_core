@@ -1540,7 +1540,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(FINAL_REPLY_RULES, call["system"])
             self.assertNotIn("Dota自身胜率/排名/比较使用", call["system"])
             self.assertIn("完整5v5样本", call["system"])
-            self.assertEqual(len(call["tool_results"]), 3)
+            self.assertEqual(call["tool_results"], [])
+            evidence = json.loads(call["prompt"])["tool_evidence"]
+            self.assertEqual(len(evidence), 6)
+            self.assertTrue(all("合成测试资料" in row["result"] for row in evidence))
         self.assertNotIn(TOOL_RETRY_RULES, self.host.calls[3]["system"])
         self.assertIn(TOOL_RETRY_RULES, self.host.calls[4]["system"])
         self.assertEqual([text for _, text in self.host.sent], ["查了几种资料，暂时没核实到准确金币数。"])
@@ -1581,7 +1584,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.web_calls, ["public fixture query"])
         self.assertEqual(len(self.host.calls), 3)
         self.assertEqual(self.host.calls[-1]["tools"], [])
-        self.assertEqual([text for _, text in self.host.sent], [TOOL_PROTOCOL_FALLBACK])
+        self.assertEqual(len(self.host.sent), 1)
+        self.assertIn(self.host.sent[0][1], self.engine.config.snapshot()["reply"]["failure_replies"])
         errors = [r for r in self.engine.log.recent if r["code"] == "tool_protocol_error"]
         self.assertEqual([r["retry"] for r in errors], [True, False])
 
@@ -1634,7 +1638,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.idle()
         self.assertEqual(len(self.host.calls), 1)
         self.assertEqual(self.host.web_calls, [])
-        self.assertEqual([text for _, text in self.host.sent], [TOOL_PROTOCOL_FALLBACK])
+        self.assertEqual(len(self.host.sent), 1)
+        self.assertIn(self.host.sent[0][1], self.engine.config.snapshot()["reply"]["failure_replies"])
         failure = next(r for r in self.engine.log.recent if r["code"] == "tool_protocol_retry_failed")
         self.assertEqual(failure["reason"], "budget")
 

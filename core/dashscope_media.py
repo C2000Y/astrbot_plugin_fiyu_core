@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import wave
 from types import SimpleNamespace
 from io import BytesIO
@@ -102,21 +103,29 @@ async def body_bytes(response, cap):
 
 
 def payload_failure(payload, status=None):
+    if status == 401 or payload.get("code") in ("InvalidApiKey", "invalid_api_key"):
+        return ModelFailure("credential_invalid", http_status=status, provider_code=payload.get("code"))
     if status is not None or payload.get("code"):
-        return _model_failure(SimpleNamespace(status_code=status, code=payload.get("code")))
+        failure = _model_failure(SimpleNamespace(status_code=status, code=payload.get("code")))
+        if failure.category == "unknown" and status == 400:
+            return ModelFailure("provider_request_invalid", http_status=status)
+        return failure
     return None
 
 
 class DashScopeMedia:
-    def __init__(self, origin, api_key=None):
+    def __init__(self, origin, api_key=None, *, timeout_seconds=180, progress=None):
         if not valid_origin(origin):
-            raise ModelFailure("provider_unavailable")
+            raise ModelFailure("provider_endpoint_invalid")
         self.origin = origin
-        self.api_key = api_key if api_key is not None else os.environ.get("FIYU_DASHSCOPE_API_KEY", "")
+        self.api_key = api_key if api_key is not None else (
+            os.environ.get("FIYU_DASHSCOPE_API_KEY") or os.environ.get("DASHSCOPE_API_KEY", ""))
+        self.timeout_seconds = max(5, min(300, int(timeout_seconds)))
+        self.progress = progress or (lambda *_args, **_kwargs: None)
 
     def headers(self, **extra):
         if not self.api_key:
-            raise ModelFailure("provider_unavailable")
+            raise ModelFailure("credential_missing")
         return {"Authorization": "Bearer " + self.api_key, **extra}
 
     @staticmethod
@@ -151,7 +160,7 @@ class DashScopeMedia:
             if response.status != 200:
                 raise ModelFailure("invalid_response")
             image = await body_bytes(response, MAX_FILE)
-            if media_format(image) != "image/png":
+            if media_format(image) not in ("image/png", "image/jpeg"):
                 raise ModelFailure("invalid_response")
             return image
 
@@ -162,30 +171,71 @@ class DashScopeMedia:
         content.append({"text": prompt})
         body = {"model": model, "input": {"messages": [{"role": "user", "content": content}]},
                 "parameters": {"size": size, "n": count, "watermark": False}}
+        deadline = time.monotonic() + self.timeout_seconds
         async with self.session() as session:
-            created = await self.json_request(session, "POST", DRAW, body=body,
-                                              extra={"X-DashScope-Async": "enable"})
+            self.progress("provider_submit", stage="submit")
+            try:
+                created = await self.json_request(session, "POST", DRAW, body=body,
+                                                  extra={"X-DashScope-Async": "enable"})
+            except aiohttp.ClientConnectionError:
+                # The connection can fail after submission. Never auto-resubmit.
+                raise ModelFailure("media_result_unknown") from None
             task = created.get("output", {}).get("task_id")
             if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task):
                 raise ModelFailure("invalid_response")
-            for _ in range(60):
-                await asyncio.sleep(2)
+            self.progress("provider_accepted", stage="poll", status="accepted")
+            return await self._wait_for_image_task(session, task, count, deadline)
+
+    @staticmethod
+    def _uncertain(exc):
+        failure = _model_failure(exc)
+        return ModelFailure("media_result_unknown", http_status=failure.http_status,
+                            provider_code=failure.provider_code)
+
+    async def _wait_for_image_task(self, session, task, count, deadline):
+        previous_status = ""
+        for attempt in range(max(1, math.ceil(self.timeout_seconds / 2))):
+            if time.monotonic() >= deadline:
+                raise ModelFailure("timeout")
+            await asyncio.sleep(2)
+            try:
                 result = await self.json_request(session, "GET", f"/api/v1/tasks/{task}")
                 output = result.get("output", {})
                 status = output.get("task_status")
-                if status in ("PENDING", "RUNNING"):
-                    continue
-                if status != "SUCCEEDED":
-                    raise payload_failure(output) or ModelFailure("unknown")
+            except Exception as exc:
+                raise self._uncertain(exc) from None
+            if status != previous_status or attempt % 15 == 0:
+                self.progress("provider_poll", stage="poll",
+                              status=status if status in ("PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN") else "invalid")
+                previous_status = status
+            if status in ("PENDING", "RUNNING"):
+                continue
+            if status in ("FAILED", "CANCELED"):
+                failure = payload_failure(output)
+                category = failure.category if failure and failure.category in (
+                    "content_rejected", "quota_exhausted", "rate_limit", "credential_invalid") else "media_generation_failed"
+                raise ModelFailure(category, provider_code=failure.provider_code if failure else None)
+            if status != "SUCCEEDED":
+                raise ModelFailure("media_result_unknown")
+            try:
                 urls = [item.get("url") for item in output.get("results", [])]
                 if not urls:
                     urls = [item.get("image") for choice in output.get("choices", [])
                             for item in choice.get("message", {}).get("content", [])
                             if item.get("type") == "image"]
                 if not 0 < len(urls) <= count or not all(isinstance(url, str) for url in urls):
-                    raise ModelFailure("invalid_response")
+                    raise ValueError
+                self.progress("result_download", stage="download", count=len(urls))
                 images = [await self.download_image(session, url) for url in urls]
-                return MeteredResult(images, len(images))
+            except Exception as exc:
+                raise self._uncertain(exc) from None
+            self.progress("result_ready", stage="download", count=len(images))
+            usage = result.get("usage")
+            actual = usage.get("image_count") if isinstance(usage, dict) else None
+            # A successful task may report more images than could be delivered.
+            # Never undercount a valid provider-reported used quantity.
+            units = max(len(images), actual) if type(actual) is int and len(images) <= actual <= count else len(images)
+            return MeteredResult(images, units)
         raise ModelFailure("timeout")
 
     async def transcribe(self, model, data, mime, seconds):

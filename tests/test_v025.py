@@ -133,6 +133,29 @@ class AdapterBoundaryTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, sdk):
             spec.loader.exec_module(cls.module)
 
+    async def test_reuse_actual_host_provider_catalog_origin_and_key(self):
+        def provider(pid,model,base):
+            return SimpleNamespace(meta=lambda: SimpleNamespace(id=pid), get_model=lambda:model,
+                get_keys=Mock(return_value=["fixture-host-key"]), provider_config={"api_base":base})
+        official=provider("Qwen/wan2.7-image","wan2.7-image","https://maas.qianwenaiapi.com/compatible-mode/v1")
+        unsupported=provider("Other/wan2.7-image","wan2.7-image","https://relay.invalid/v1")
+        entries={p.meta().id:p for p in (official,unsupported)}
+        context=SimpleNamespace(get_all_providers=lambda:list(entries.values()),get_provider_by_id=entries.get,
+            get_all_embedding_providers=lambda:[],get_all_stt_providers=lambda:[],get_all_tts_providers=lambda:[])
+        host=self.module.AstrHost(context)
+        catalog=host.media_provider_catalog()
+        self.assertEqual(catalog[0]["origin"],"https://maas.qianwenaiapi.com")
+        self.assertIsNone(catalog[1]["origin"])
+        official.get_keys.assert_not_called()
+        self.assertEqual(host.media_provider_key(official.meta().id),"fixture-host-key")
+        with self.assertRaises(ModelFailure) as error:
+            host.media_provider_key(unsupported.meta().id)
+        self.assertEqual(error.exception.category,"provider_endpoint_invalid")
+        unsupported.get_keys.assert_not_called()
+        choices=await host.options()
+        self.assertEqual([x["id"] for x in choices["image_provider"]],[official.meta().id])
+        self.assertNotIn("fixture-host-key",str(choices))
+
     async def test_sdk_failure_types_remain_distinguishable(self):
         context = SimpleNamespace(llm_generate=AsyncMock(), get_current_chat_provider_id=AsyncMock())
         host = self.module.AstrHost(context)

@@ -233,7 +233,8 @@ async function main() {
   category.value="";
   category.dispatchEvent(new w.Event("change",{bubbles:true}));
   const paths=[...doc.querySelectorAll(".field .key")].map(k=>k.textContent);
-  assert.deepEqual(paths.sort(),raw.schema.flatMap(g=>g.fields.map(f=>g.key+"."+f.key)).sort());
+  assert.deepEqual(paths.sort(),raw.schema.flatMap(g=>g.fields.flatMap(f=>
+    f.children?.length ? f.children.map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
   fill(search, "budget.pricing");
   await until(() => $(".field textarea"));
   fill($(".field textarea"), "{broken");

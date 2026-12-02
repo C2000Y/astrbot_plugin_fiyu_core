@@ -22,6 +22,7 @@ from astrbot.core.provider.entities import ToolCallsResult
 from openai import APIConnectionError, APITimeoutError
 
 from .core.embedding import EmbeddingProtocolError, EmbeddingProviderError, EmbeddingResult, ordered_vectors
+from .core.media_policy import DASHSCOPE_MODEL_TYPES, native_origin
 from .core.telemetry import BalanceCheckError, ModelFailure
 from .core.util import clean, contains_dsml, dump, ident, now, plain_reply_text, unsafe_secret
 
@@ -118,6 +119,15 @@ class AstrHost:
         private = event.is_private_chat() and not group
         if not group and not private:
             return None
+        # QQ official message payloads do not always carry a group name.
+        # Prefer an actual adapter-supplied name, never infer one from prose.
+        group_name = ""
+        if group:
+            if isinstance(raw, dict):
+                group_name = str(raw.get("group_name") or "")
+            if not group_name:
+                group_name = str(getattr(event.message_obj, "group_name", "") or "")
+            group_name = clean(group_name, 80)
         poke = False
         other_poke = False
         if (
@@ -195,6 +205,7 @@ class AstrHost:
             "platform": platform,
             "platform_id": str(event.get_platform_id()),
             "group": group,
+            "group_name": group_name,
             "kind": "private" if private else "group",
             "location": uid if private else group,
             "umo": str(event.unified_msg_origin),
@@ -506,6 +517,39 @@ class AstrHost:
         return await provider.get_text(path)
 
     @staticmethod
+    def _native_provider_origin(provider):
+        cfg = getattr(provider, "provider_config", {})
+        raw = cfg.get("api_base", "") if isinstance(cfg, Mapping) else ""
+        if not raw:
+            raw = getattr(getattr(provider, "client", None), "base_url", "")
+        return native_origin(raw)
+
+    def media_provider_catalog(self):
+        """Metadata only. The key is obtained from the selected provider on demand."""
+        result = []
+        for provider in self.context.get_all_providers():
+            try:
+                result.append({"id": str(provider.meta().id), "model": str(provider.get_model()),
+                               "origin": self._native_provider_origin(provider)})
+            except (AttributeError, TypeError, ValueError):
+                continue
+        return result
+
+    def media_provider_key(self, provider_id):
+        provider = self.context.get_provider_by_id(provider_id)
+        if not provider or not self._native_provider_origin(provider):
+            raise ModelFailure("provider_endpoint_invalid")
+        keys = provider.get_keys()
+        if not isinstance(keys, (list, tuple)):
+            return ""
+        return next((key for key in keys if isinstance(key, str) and key.strip()), "")
+
+    def has_media_provider(self, kind, provider_id):
+        provider = self.context.get_provider_by_id(provider_id)
+        method = {"stt": "get_text", "tts": "get_audio"}.get(kind, "")
+        return bool(provider and method and callable(getattr(provider, method, None)))
+
+    @staticmethod
     def media_supported(event, kind):
         return kind in ("image", "audio") and event.get_platform_name() in {
             "aiocqhttp", "qq_official", "qq_official_webhook"
@@ -617,13 +661,22 @@ class AstrHost:
             ]
         except Exception:
             personas = []
+        native = [p for p in self.media_provider_catalog() if p["origin"]]
+        def direct_options(kind):
+            return [{"id": p["id"], "label": f"{p['id']} · {p['model']}"}
+                    for p in native if p["model"] in DASHSCOPE_MODEL_TYPES[kind]]
+
+        stt = providers(self.context.get_all_stt_providers()) if hasattr(self.context, "get_all_stt_providers") else []
         return {
             "chat_provider": chat,
             "embedding_provider": embedding,
             "tts_provider": providers(self.context.get_all_tts_providers())
                 if hasattr(self.context, "get_all_tts_providers") else [],
-            "stt_provider": providers(self.context.get_all_stt_providers())
-                if hasattr(self.context, "get_all_stt_providers") else [],
+            "stt_provider": stt + [p for p in direct_options("stt") if p["id"] not in {x["id"] for x in stt}],
+            "image_provider": direct_options("image"),
+            "omni_provider": direct_options("omni"),
+            "media_credential_provider": [{"id": p["id"], "label": f"{p['id']} · {p['origin']}"}
+                                          for p in native],
             "persona": personas,
             "knowledge_bases": kbs,
         }

@@ -527,7 +527,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         await self.idle()
         self.assertEqual(len(self.host.sent),1)
         self.assertNotIn(SILENT,self.host.sent[-1][1])
-        self.assertIn("回答",self.host.sent[-1][1])
+        self.assertIn(self.host.sent[-1][1], self.e.config.snapshot()["reply"]["failure_replies"])
 
     async def test_learned_style_must_be_relevant(self):
         class StyleStore:

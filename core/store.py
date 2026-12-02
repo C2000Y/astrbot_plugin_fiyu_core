@@ -27,6 +27,9 @@ CREATE TABLE IF NOT EXISTS sessions (
  kind TEXT NOT NULL, location TEXT NOT NULL, persona TEXT NOT NULL, umo TEXT NOT NULL,
  last_seen REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS observed_group_names (
+ umo TEXT PRIMARY KEY, name TEXT NOT NULL, last_seen REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS people (
  scope TEXT NOT NULL, uid TEXT NOT NULL, ref TEXT NOT NULL, name TEXT NOT NULL,
  display_name TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
@@ -391,6 +394,14 @@ class Store:
     async def call(self, method: str, *args, **kwargs):
         return await asyncio.to_thread(getattr(self, method), *args, **kwargs)
 
+    @staticmethod
+    def _observe_group(db, meta):
+        name = clean(meta.get("group_name", ""), 80).strip()
+        if meta["kind"] == "group" and name:
+            db.execute("""INSERT INTO observed_group_names(umo,name,last_seen)
+                VALUES(?,?,?) ON CONFLICT(umo) DO UPDATE SET
+                name=excluded.name,last_seen=excluded.last_seen""", (meta["umo"], name, now()))
+
     def session(self, meta: dict) -> None:
         with self.connection() as db:
             db.execute(
@@ -407,15 +418,42 @@ class Store:
                     now(),
                 ),
             )
+            self._observe_group(db, meta)
 
     def sessions(self) -> list[dict]:
         with self.connection() as db:
             return [
                 dict(r)
                 for r in db.execute(
-                    "SELECT * FROM sessions ORDER BY last_seen DESC LIMIT 1000"
+                    """SELECT s.*,COALESCE(g.name,'') group_name FROM sessions s
+                    LEFT JOIN observed_group_names g ON s.umo=g.umo
+                    ORDER BY s.last_seen DESC LIMIT 1000"""
                 )
             ]
+
+    def selection_directory(self):
+        """Admin-only candidate list, aggregated by actual platform-instance IDs."""
+        with self.connection() as db:
+            sessions = [dict(row) for row in db.execute("""
+                SELECT s.platform,s.platform_id,s.kind,s.location,s.umo,
+                       COALESCE(MAX(g.name),'') group_name,MAX(s.last_seen) last_seen
+                FROM sessions s LEFT JOIN observed_group_names g ON g.umo=s.umo
+                GROUP BY s.platform,s.platform_id,s.kind,s.location,s.umo
+                ORDER BY last_seen DESC LIMIT 2000""")]
+            rows = db.execute("""SELECT s.platform,s.platform_id,p.uid,s.umo,s.kind,
+                COALESCE(NULLIF(i.display_name,''),NULLIF(p.display_name,''),NULLIF(p.name,''),p.uid) name,
+                p.last_seen FROM people p JOIN sessions s ON s.scope=p.scope
+                LEFT JOIN identity_memberships m ON m.scope=p.scope AND m.person_ref=p.ref
+                LEFT JOIN person_identities i ON i.identity_id=m.identity_id
+                ORDER BY p.last_seen DESC LIMIT 10000""").fetchall()
+            users = {}
+            for row in rows:
+                key = (row["platform"], row["platform_id"], row["uid"])
+                item = users.setdefault(key, {"id": row["uid"], "name": row["name"],
+                    "platform": row["platform"], "platform_id": row["platform_id"], "sessions": []})
+                if row["umo"] not in item["sessions"] and len(item["sessions"]) < 30:
+                    item["sessions"].append(row["umo"])
+            return {"sessions": sessions, "users": list(users.values())[:4000]}
 
     def get_session(self, scope: str) -> dict | None:
         with self.connection() as db:
@@ -738,6 +776,7 @@ class Store:
                 ).fetchone()
                 if old and old["blocked"]:
                     return {"blocked": True}
+                self._observe_group(db, meta)
                 incoming = identity_name(msg.get("name"), uid, ref)
                 seen = msg["ts"]
                 # Do not replace an observed nickname with a missing-name placeholder or a late message.

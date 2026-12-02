@@ -9,6 +9,7 @@ Run from the plugin's parent directory:
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.2.5.zip
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.2.6.zip
   python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.2.7.zip
+  python astrbot_plugin_fiyu_core/tests/verify_upgrade_v012.py /path/to/Fiyu-Core-v0.3.0.zip
 
 All versions operate solely on a fresh temporary fixture. No real bot data/API.
 """
@@ -30,7 +31,7 @@ from astrbot_plugin_fiyu_core import __version__
 from astrbot_plugin_fiyu_core.core.config import ConfigStore
 from astrbot_plugin_fiyu_core.core.store import Store
 from astrbot_plugin_fiyu_core.core.util import scope_key, now, day_key
-assert __version__ in ("0.1.2","0.2.0","0.2.1","0.2.2","0.2.3","0.2.4","0.2.5","0.2.6","0.2.7")
+assert __version__ in ("0.1.2","0.2.0","0.2.1","0.2.2","0.2.3","0.2.4","0.2.5","0.2.6","0.2.7","0.3.0")
 v3=__version__!="0.1.2"
 v4=__version__ not in ("0.1.2","0.2.0")
 root=Path("fixture")
@@ -47,8 +48,10 @@ cfg["budget"].update(daily_tokens=2000000)
 cfg["dota"].update(existing_snapshots_dir="C:/test/snapshots",auto_sync=False)
 if v4:
     cfg["research"].update(sources=["cs2_news","dota_meta"],daily_topics=2)
-if __version__ in ("0.2.5", "0.2.6", "0.2.7"):
+if __version__ in ("0.2.5", "0.2.6", "0.2.7", "0.3.0"):
     cfg["reply"].update(split_chars=420,split_on_newline=False,max_tool_rounds=2,max_tool_calls=4)
+if __version__ == "0.3.0":
+    cfg["media"]["image"].update(enabled=True,provider="wan2.7-image",allowed_groups=["test-group-a"],timeout_seconds=150)
 conf.save(cfg,conf.revision())
 store=Store(root/"fiyu.sqlite3")
 t=now()
@@ -119,6 +122,12 @@ if v4:
     store.finish_research(run,"failed","cs2_news","原有失败任务","TimeoutError",613)
     store.add_usage(day_key(),"research","test-chat",False,296,0,317,False,3265)
 store.add_usage(day_key(),"reply","test-chat",False,123,45,67,False,10)
+if __version__ == "0.3.0":
+    from astrbot_plugin_fiyu_core.core.media import MediaLedger
+    ledger=MediaLedger(store)
+    scope=scope_key("test-platform","group","test-group-a","test-fish")
+    key=ledger.reserve(day_key(),"image","wan2.7-image",scope,1,(2,2))
+    ledger.finish(day_key(),key,1,"success",1,False)
 with store.connection() as db:
     assert db.execute("PRAGMA user_version").fetchone()[0]==(4 if v4 else 3 if v3 else 2)
     assert db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]==37
@@ -150,7 +159,7 @@ def verify(previous):
     from astrbot_plugin_fiyu_core import __version__
     from astrbot_plugin_fiyu_core.core.config import ConfigStore
     from astrbot_plugin_fiyu_core.core.store import Store
-    assert __version__=="0.3.0"
+    assert __version__=="0.3.1"
     with TemporaryDirectory(prefix="fiyu-upgrade-fixture-") as d:
         subprocess.run([sys.executable,"-c",OLD_FIXTURE],cwd=d,check=True,
                        env={**os.environ,"PYTHONPATH":str(previous),"PYTHONDONTWRITEBYTECODE":"1"})
@@ -178,7 +187,8 @@ def verify(previous):
         contains_old_values(expected_config,config.snapshot())
         assert config.snapshot()["reply"]["vision_strategy"] == "economy"
         assert config.snapshot()["decision"]["dynamic_enabled"] is False
-        assert all(not config.snapshot()["media"][kind]["enabled"] for kind in ("image","stt","tts","omni"))
+        assert config.snapshot()["media"]["image"]["enabled"] == expected_config.get("media",{}).get("image",{}).get("enabled",False)
+        assert all(not config.snapshot()["media"][kind]["enabled"] for kind in ("stt","tts","omni"))
         assert config.snapshot()["reply"]["split_on_newline"] is expected_config["reply"].get("split_on_newline", True)
         assert config.snapshot()["research"]["enabled"] is False
         upgraded=Store(path)
@@ -195,6 +205,12 @@ def verify(previous):
             assert not list((data/"upgrade_backups").glob("*/fiyu-before-v0.2.1.sqlite3"))
             with upgraded.connection() as db:
                 assert db.execute("PRAGMA user_version").fetchone()[0]==4
+                assert db.execute("SELECT COUNT(*) FROM observed_group_names").fetchone()[0]==0
+            if expected_config.get("media",{}).get("image",{}).get("enabled"):
+                from astrbot_plugin_fiyu_core.core.media import MediaLedger
+                rows=MediaLedger(upgraded).overview(1)
+                assert len(rows)==1 and rows[0]["used"]==1
+                assert config.snapshot()["media"]["image"]["timeout_seconds"]==150
             Store(path)
             assert snapshot(path,tables)==expected
             print(f"Actual {previous.name} -> v{__version__}: verified all {len(tables)} tables, 37 memories, effective settings and original config bytes.")
@@ -235,5 +251,5 @@ def verify(previous):
 
 if __name__=="__main__":
     if len(sys.argv)!=2 or not Path(sys.argv[1]).is_file():
-        raise SystemExit("Provide a release ZIP from v0.1.2 or v0.2.0–v0.2.7 as the only argument.")
+        raise SystemExit("Provide a release ZIP from v0.1.2, v0.2.0–v0.2.7 or v0.3.0 as the only argument.")
     verify(Path(sys.argv[1]).resolve())

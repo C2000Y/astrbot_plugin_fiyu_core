@@ -23,13 +23,16 @@ GROUP_LABELS = {
     "dota_info": "刀塔英雄、装备、机制、版本",
     "dota_stats": "刀塔胜率、排名、对抗、趋势",
     "web": "公开网页",
+    "media": "绘图、语音和音视频",
 }
-STATS = re.compile(r"胜率|登场率|出场率|选取率|禁用率|ban率|克制|counter|配合率|对阵|排名|win.?rate|picked", re.I)
+STATS = re.compile(r"胜率|登场率|出场率|选取率|禁用率|ban率|克制|counter|配合率|对阵|排名|涨幅|跌幅|涨跌|win.?rate|picked", re.I)
+DOTA_PATCH = re.compile(r"(?<![A-Za-z0-9_.])\d{1,2}\.\d{2}(?:[a-z](?![A-Za-z0-9_.])|(?=\s*(?:补丁|版本|改动|更新|影响)))|(?:刀塔|dota|英雄).{0,20}(?:补丁|版本|更新)", re.I)
+PATCH_IMPACT = re.compile(r"影响|受益|加强|削弱|增强|谁.{0,6}(?:变强|变弱)|涨跌|强度变化")
 MATCHUP = re.compile(r"同队|队友|对抗|搭档|配合|搭配|对位|对比|比较|组合",re.I)
 DOTA = re.compile(r"刀塔|dota\s*2?|英雄|技能|装备|神杖|魔晶|大招|先天|天赋|补刀|bp\b|野区|肉山|段位|公开比赛|施法|驱散|无视减益免疫|中立物品", re.I)
 DOTA_SAMPLES = re.compile(r"出装|购买(?:时间|顺序)|职业(?:赛|比赛|联赛)|阵容|\bbp\b", re.I)
 TECH = re.compile(r"\b(?:sap|abap|sql|python|api|json|java|astrbot|http|idoc|wms|edi)\b|报错|接口|代码|文档|配置|脚本|字段|日志", re.I)
-REQUEST = re.compile(r"怎么样|能不能|可不可以|有没有|如何|怎么|为何|为什么|什么|多少|谁|哪些|哪个|哪位|是否|查|搜|看一下|看看|看下|解释|告诉|确认|核实|帮我|真的假的|对不对|[？?]", re.I)
+REQUEST = re.compile(r"怎么样|能不能|可不可以|有没有|如何|怎么|为何|有何|为什么|什么|多少|谁|哪些|哪个|哪位|是否|查|搜|看一下|看看|看下|解释|告诉|确认|核实|帮我|真的假的|对不对|[？?]", re.I)
 LOOKUP = re.compile(r"查(?:一下|下|找|询|证)?|搜(?:一下|下|索)?|核实|确认一下|数据|资料|百科|统计|具体数值|是多少|多少钱|最新消息|帮我看看|解释",re.I)
 SOCIAL_QUESTION = re.compile(r"(?:吃[了过]?饭[了没嘛吗]?|吃了没|吃[的了]?啥|吃什么|饿[了不吗没]|在[干忙]嘛|干嘛呢|你在吗|睡[了没吗]|困[了不吗]|下班了[没吗]|你呢|怎么啦|咋啦|你喜欢|要不要一起|来不来|打不打|开黑吗|哈哈.*[？?])",re.I)
 DEICTIC = re.compile(r"这个|那个|这种|上面|刚才|前面|之前|他说|她说|他们说|它|其|帮我看看|帮我查|查一下|查下|看下|看看|真的假的|再查|再看看|那呢|那[他她]呢|[呢嘛]$", re.I)
@@ -55,7 +58,7 @@ def reply_module(config, *, focus, text, scene, explicit, solicited=False, media
     models = config["models"]
     if not (models.get("casual_provider") or models.get("deep_provider")):
         return "reply"
-    if explicit or media or CAPABILITY_REQUEST.search(focus) or MEMORY.search(focus):
+    if explicit or media or CAPABILITY_REQUEST.search(focus) or MEMORY.search(focus) or DOTA_PATCH.search(focus):
         return "reply"
     if LOOKUP.search(focus) or (focus != text and DEICTIC.search(text)):
         return "reply"
@@ -110,9 +113,9 @@ def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
     wanted = set()
     ask = bool(REQUEST.search(str(text))) or scene in ("game", "technical", "question", "correction")
     is_tech = bool(TECH.search(focus))
-    is_dota = dota_enabled and bool(DOTA.search(focus) or alias_topic(focus, aliases))
+    is_dota = dota_enabled and bool(DOTA.search(focus) or DOTA_PATCH.search(focus) or alias_topic(focus, aliases))
     is_stats = dota_enabled and bool(STATS.search(focus) or is_dota and
-                                    (MATCHUP.search(focus) or DOTA_SAMPLES.search(focus)))
+                                    (MATCHUP.search(focus) or DOTA_SAMPLES.search(focus) or PATCH_IMPACT.search(focus)))
     # "吃饭了吗？" is still a question, so don't silently ignore it, but
     # doesn't need an entire dictionary of statistics and business schemas.
     simple_social = bool(SOCIAL_QUESTION.search(text)) and not (is_tech or is_dota or is_stats or LOOKUP.search(text) or MEMORY.search(text))
@@ -121,7 +124,7 @@ def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
     if ask and (is_dota or is_stats) and (not is_tech or is_dota):
         if is_stats:
             wanted.add("dota_stats")
-        if not is_stats or re.search(r"技能|装备|机制|天赋|版本|改动|补丁|神杖|魔晶|控制|眩晕|驱散|伤害|治疗|沉默", focus):
+        if not is_stats or DOTA_PATCH.search(focus) or re.search(r"技能|装备|机制|天赋|版本|改动|补丁|神杖|魔晶|控制|眩晕|驱散|伤害|治疗|沉默", focus):
             wanted.add("dota_info")
     if ask and is_tech:
         wanted.update(("knowledge", "web"))
@@ -144,10 +147,23 @@ class ToolPlan:
     def __init__(self, specs, cfg, focus, text, scene, direct, aliases):
         self.specs = specs
         names = {x["name"] for x in specs}
-        self.available = {g for g, tools in GROUPS.items() if tools & names}
+        self.groups = {g: set(tools) for g, tools in GROUPS.items()}
+        self.labels = dict(GROUP_LABELS)
+        for spec in specs:
+            if group := spec.get("group"):
+                self.groups.setdefault(group, set()).add(spec["name"])
+                self.labels.setdefault(group, spec.get("group_label", group))
+        self.available = {g for g, tools in self.groups.items() if tools & names}
         wanted, ask, uncertain = interests(
             focus, text, scene, direct, aliases, dota_enabled=cfg["dota"]["enabled"]
         )
+        # Additional tool families can declare a cheap contextual hint.
+        for spec in specs:
+            if (direct or ask) and spec.get("group") and spec.get("routing_hint"):
+                if re.search(spec["routing_hint"], focus, re.I):
+                    wanted.add(spec["group"])
+        if wanted:
+            uncertain = False
         self.enabled = cfg["tools"]["contextual_tools"]
         can_expand = cfg["reply"]["max_tool_rounds"] >= 2 and cfg["reply"]["max_tool_calls"] >= 2
         if not cfg["reply"]["max_tool_rounds"] or not cfg["reply"]["max_tool_calls"]:
@@ -163,7 +179,7 @@ class ToolPlan:
         self.ask = ask
 
     def visible(self):
-        names = set().union(*(GROUPS[g] for g in self.selected)) if self.selected else set()
+        names = set().union(*(self.groups[g] for g in self.selected)) if self.selected else set()
         return [x for x in self.specs if x["name"] in names]
 
     def ready(self, more_rounds=True):
@@ -173,7 +189,7 @@ class ToolPlan:
             out.append({
                 "name": "open_tools",
                 "description": "当前工具不足时，展开其他已授权类别：" +
-                    "；".join(g + "=" + GROUP_LABELS[g] for g in sorted(missing)),
+                    "；".join(g + "=" + self.labels.get(g, g) for g in sorted(missing)),
                 "parameters": {"type": "object", "additionalProperties": False,
                     "properties": {"groups": {"type": "array", "minItems": 1, "maxItems": len(missing),
                         "uniqueItems": True, "items": {"type": "string", "enum": sorted(missing)}}},
@@ -183,7 +199,7 @@ class ToolPlan:
 
     def expand(self, groups, live_specs):
         live_names = {x["name"] for x in live_specs}
-        granted = {g for g in groups if g in self.available and GROUPS[g] & live_names}
+        granted = {g for g in groups if g in self.available and self.groups[g] & live_names}
         self.selected.update(granted)
         return {"expanded": sorted(granted), "note": "下一轮可用相应工具。请根据真实问题选择；未查询实际资料。"}
 
@@ -209,7 +225,7 @@ class ToolPlan:
             kept.append(spec)
         self.specs = kept
         names = {s["name"] for s in kept}
-        self.available &= {g for g, tools in GROUPS.items() if tools & names}
+        self.available &= {g for g, tools in self.groups.items() if tools & names}
         self.selected &= self.available
 
 
@@ -217,12 +233,16 @@ class ToolPlan:
 # response still needs the latter even after its tool budget is exhausted.
 DOMAIN_RULES = {
     "dota_stats": (
-        "Dota自身胜率/排名/比较使用 get_hero_stats/rank_hero_stats/compare_hero_stats。未指定段位省略分组参数（OpenDota 公开样本）；明确段位用 bracket，Valve周原始统计才用 rank_chunk/week。对抗/同队用 get_dota_matchups。",
+        "Dota自身胜率/排名/比较使用 get_hero_stats/rank_hero_stats/compare_hero_stats。"
+        "胜率涨跌、版本影响、谁受益/受损优先 get_dota_trends，不要逐个猜英雄；全英雄涨跌极值可用 order=both 和 days=1。"
+        "未指定段位省略分组参数（OpenDota 公开样本）；明确段位用 bracket，Valve周原始统计才用 rank_chunk/week。对抗/同队用 get_dota_matchups。",
         "完整5v5样本按选取场次加权应接近50%，不是简单平均。不拿条件胜率冒充全体。缺样本不换口径冒充，stale=true 不称最新；日期为观察日，未核实的段位映射不猜。"
+        "版本影响结合真实补丁公告与同期趋势，优先简明列出几个最显著变化；滚动抓取差异不是严格补丁因果，更新太新时明确未积累足够样本。"
         "部分对阵快照的空值保持未知，不补旧数据或跨 rank 取数。职业阵容、BP 和购买频次只代表工具所标样本范围，缺失的分层或精确样本量不要推断。",
     ),
     "dota_info": (
-        "Dota技能、装备与版本优先用结构化资料。按技能名或按键查询；特殊英雄槽位不确定时用名称。失败时可核对公开官方公告。",
+        "Dota技能、装备与版本优先用结构化资料。宽泛版本问题先查 query_dota_patch 综述，再结合趋势、挑选重要改动；避免重复同一失败查询。"
+        "按技能名或按键查询；特殊英雄槽位不确定时用名称。失败时可核对公开官方公告。",
         "以实际补丁、说明、数值及来源为准；注意旧快照、未覆盖效果、变体和天赋。文本机制只是候选，不等于确认实战机制；可驱散与主动驱散不同，魔免/减益免疫不混同。公告不是完整旧版数值。",
     ),
     "knowledge": (
@@ -236,6 +256,11 @@ DOMAIN_RULES = {
     ),
     "research": ("", "已阅读的公开资料与自己的看法分开；未读过不假称已经研究。"),
     "web": ("公开搜索仅发送必要的公开关键词；不用用户ID、聊天隐私、密钥或非公开业务数据作为查询词。", ""),
+    "media": (
+        "明确请求时选择已授权的媒体工具。绘图需要具体主题或明确授权自由发挥；不完整先问，不为未请求的普通聊天启动付费媒体任务。"
+        "绘图/分析长任务的 ack 是发送前的自然应答，完成与否由插件真实结果决定。",
+        "不得声称已生成或发送尚未实际完成的媒体，不对失败状态编造结果。",
+    ),
 }
 
 

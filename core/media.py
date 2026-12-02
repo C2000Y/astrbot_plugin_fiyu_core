@@ -15,7 +15,7 @@ from .util import day_key, dump, now
 
 LEDGER_PREFIX = "media_usage:"
 MEDIA_LIMIT = 2000
-UNCERTAIN = {"timeout", "invalid_response", "unknown"}
+UNCERTAIN = {"timeout", "invalid_response", "unknown", "media_result_unknown"}
 
 
 @dataclass(frozen=True)
@@ -128,6 +128,9 @@ class MediaGateway:
         self.log = log
         self.ledger = MediaLedger(store)
         self.available = True
+        # Long media polling must not occupy the chat/decision model semaphore.
+        self.condition = asyncio.Condition()
+        self.inflight = 0
 
     async def start(self):
         try:
@@ -144,21 +147,38 @@ class MediaGateway:
         person = await self.store.call("person", meta["scope"], meta["uid"])
         return not (person and person["blocked"]) and self.enabled(kind, meta, self.config.snapshot())
 
-    async def run(self, kind, meta, reserve, operation):
+    async def _acquire(self):
+        async with self.condition:
+            await asyncio.wait_for(self.condition.wait_for(
+                lambda: self.inflight < self.config.snapshot()["media"]["max_parallel_jobs"]
+            ), timeout=15)
+            self.inflight += 1
+
+    async def _release(self):
+        async with self.condition:
+            self.inflight -= 1
+            self.condition.notify_all()
+
+    async def run(self, kind, meta, reserve, operation, *, before=None, expected=None):
+        job = meta.get("job", "")
         try:
-            await asyncio.wait_for(self.gateway._acquire(False), timeout=15)
+            await self._acquire()
         except asyncio.TimeoutError:
-            raise ModelFailure("timeout") from None
+            raise ModelFailure("media_job_busy") from None
         key = None
         day = day_key()
         actual, estimated, outcome = 0, False, "failed"
         started = time.monotonic()
+        provider = ""
+        entered = False
         try:
             if not await self.authorized(kind, meta):
-                raise ModelFailure("provider_unavailable")
+                raise ModelFailure("media_permission_denied")
             cfg = self.config.snapshot()
             settings = cfg["media"][kind]
             if not self.enabled(kind, meta, cfg):
+                raise ModelFailure("media_permission_denied")
+            if expected is not None and expected != settings:
                 raise ModelFailure("provider_unavailable")
             if type(reserve) is not int or not 0 < reserve <= settings["max_units"]:
                 raise BudgetExceeded("超出媒体单次额度")
@@ -166,6 +186,9 @@ class MediaGateway:
             if settings["free_only"]:
                 limit = min(limit, settings["free_units_per_day"]) if settings["free_until"] >= day else 0
             provider = settings["provider"]
+            self.log.emit("MEDIA", "operation_started", scope=meta["scope"], task=kind, job=job,
+                          provider=provider, stage="reserve", units=reserve,
+                          timeout_seconds=settings["timeout_seconds"])
             reservation = asyncio.create_task(asyncio.to_thread(
                 self.ledger.reserve, day, kind, provider, meta["scope"], reserve,
                 (limit, settings["scope_daily_units"]),
@@ -179,31 +202,42 @@ class MediaGateway:
             try:
                 if not await self.authorized(kind, meta) or settings != self.config.snapshot()["media"][kind]:
                     outcome = "cancelled"
-                    raise ModelFailure("provider_unavailable")
+                    raise ModelFailure("media_permission_denied")
+                if before:
+                    await before()
+                if not await self.authorized(kind, meta) or settings != self.config.snapshot()["media"][kind]:
+                    outcome = "cancelled"
+                    raise ModelFailure("media_permission_denied")
+                entered = True
+                self.log.emit("MEDIA", "provider_call", scope=meta["scope"], task=kind, job=job,
+                              provider=provider, stage="submit")
                 result = await asyncio.wait_for(operation(settings), timeout=settings["timeout_seconds"])
                 if not isinstance(result, MeteredResult) or type(result.units) is not int or result.units < 0:
                     raise ModelFailure("invalid_response")
                 actual, estimated, outcome = result.units, result.estimated, "success"
                 return result.value
             except asyncio.CancelledError:
-                actual, estimated, outcome = reserve, True, "unknown"
+                if entered:
+                    actual, estimated, outcome = reserve, True, "unknown"
+                else:
+                    outcome = "cancelled"
                 raise
             except Exception as exc:
                 failure = _model_failure(exc)
-                if failure.category in UNCERTAIN:
+                if entered and failure.category in UNCERTAIN:
                     actual, estimated, outcome = reserve, True, "unknown"
                 self.log.emit("MEDIA", "operation_failed", "WARNING", scope=meta["scope"], task=kind,
-                              provider=provider, units=actual, **failure.log_fields())
+                              provider=provider, units=actual, job=job, **failure.log_fields())
                 raise failure from None
         finally:
             try:
                 if key:
                     await asyncio.to_thread(self.ledger.finish, day, key, reserve, outcome, actual, estimated)
                     self.log.emit("MEDIA", "operation_finished", scope=meta["scope"], task=kind,
-                                  status=outcome, provider=provider, units=actual,
+                                   status=outcome, provider=provider, units=actual, job=job,
                                   elapsed_ms=int((time.monotonic() - started) * 1000))
             finally:
-                await self.gateway._release()
+                await self._release()
 
     async def overview(self, days=15):
         if not self.available:

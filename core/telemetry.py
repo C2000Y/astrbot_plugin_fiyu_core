@@ -36,6 +36,18 @@ class BalanceCheckError(ValueError):
 
 _MODEL_ERROR_REASONS = {
     "provider_unavailable": "模型服务当前不可用",
+    "credential_missing": "未获取到所选媒体 Provider 的 API Key",
+    "provider_endpoint_invalid": "媒体 Provider 的接口地址不属于受支持的官方服务",
+    "provider_request_invalid": "媒体接口拒绝了请求参数",
+    "provider_ambiguous": "存在多个同模型 Provider，需要明确选择",
+    "media_permission_denied": "当前会话没有此媒体能力的授权",
+    "media_input_missing": "没有可用的媒体输入或绘图内容",
+    "image_input_missing": "没有当前请求者可用于编辑的近期图片",
+    "submission_unknown": "媒体结果的发送状态无法确认",
+    "media_result_unknown": "供应商可能已受理，但未取得可确认的生成结果",
+    "media_generation_failed": "供应商确认媒体任务未生成成功",
+    "credential_invalid": "媒体接口拒绝了密钥鉴权",
+    "media_job_busy": "媒体任务正在处理，请稍后再试",
     "timeout": "模型服务响应超时",
     "rate_limit": "模型服务限制了调用频率",
     "quota_exhausted": "模型服务额度不足",
@@ -174,14 +186,15 @@ class DailyLog:
             elif k == "http_status":
                 if status := _http_error_status(v):
                     entry[k] = status
-            elif module == "VISION" and k == "stage":
-                if v in ("observe", "pre-decision", "reply"):
+            elif k == "stage":
+                if v in ("observe", "pre-decision", "reply", "prepare", "reserve", "acknowledge",
+                         "submit", "poll", "download", "deliver", "credentials", "summary"):
                     entry[k] = v
             elif type(v) in (float, int, bool) or v is None:
                 entry[k] = v
             elif module == "REPLY" and k == "part_chars" and isinstance(v, list):
                 entry[k] = [n for n in v[:8] if type(n) is int and 0 <= n <= MAX_REPLY_CHARS]
-            elif k in ("provider", "tool", "exception", "task", "status"):
+            elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome"):
                 entry[k] = clean(v, 120)
         with self.lock:
             self.recent.append(entry)

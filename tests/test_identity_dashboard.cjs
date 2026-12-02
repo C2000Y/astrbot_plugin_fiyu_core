@@ -70,7 +70,7 @@ const calls = [];
 const bridge = {
   async apiGet(p, q) {
     if (p === "overview") return {
-      mode: "active", today: "2026-11-23", budget: 0, totals: {}, usage: {}, actions: {},
+      version: "0.3.1", mode: "active", today: "2026-11-23", budget: 0, totals: {}, usage: {}, actions: {},
       dota: {state: "部分同步成功", sources: {
         public: {state: "同步成功", date: "2026-11-23", weighted_win_rate_pct: 50.00001},
         weekly: {state: "同步失败，保留旧数据", date: "2026-11-22", reason: "选取率总和异常",
@@ -164,6 +164,8 @@ function allNodes(node,condition) {
 async function main() {
   const {ui} = context;
   await ui.renderOverview(0);
+  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.1");
+  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.1");
   const overview = ids.get("page").textContent;
   assert.ok(overview.includes("OpenDota · 公开/段位胜率"));
   assert.ok(overview.includes("加权 50.00%"));
@@ -407,7 +409,8 @@ async function main() {
   const groups=allNodes(p,n=>n.className==="panel config-group");
   const paths=allNodes(p,n=>n.className==="key").map(n=>n.textContent);
   assert.equal(groups.length,6);
-  assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.map(f=>g.key+"."+f.key)).sort());
+  assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.flatMap(f=>
+    f.children?.length ? f.children.map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
   const categories=findNode(p,n=>n["aria-label"]==="配置模块分类");
   assert.equal(categories.children.length,7);
   categories.fire("change","conversation");
@@ -423,6 +426,59 @@ async function main() {
   assert.equal(saved.revision,"all-r1");
   const edited=copy(real[1]); edited.reply.split_chars=420;
   assert.deepEqual(saved.config,edited);
+
+  // The real backend schema describes child fields, their bounds, and the
+  // same directory controls for global permissions, media and relay.
+  const umo = "fixture-adapter:GroupMessage:group-1";
+  ui.state.directory = {sessions:[{kind:"group",location:"group-1",umo,
+    platform_id:"fixture-adapter",group_name:"蓝色鲸鱼群"}],
+    users:[{id:"test-a",name:"小蓝",platform_id:"fixture-adapter"}]};
+  ui.state.options.image_provider=[{id:"Qwen/wan2.7-image",label:"Qwen/wan2.7-image"}];
+  ui.state.mediaStatus={items:[{kind:"image",status:"ready",source:"astrbot",origin:"https://maas.qianwenaiapi.com"}]};
+  ui.state.configCategory=""; ui.state.configSearch="media.image";
+  ui.drawConfig(); p=ids.get("page");
+  assert.ok(findNode(p,n=>n.className==="config-subheading"&&n.textContent.includes("绘图与编辑")));
+  const groupField=findNode(p,n=>n["data-field"]==="media.image.allowed_groups");
+  const groupSearch=findNode(groupField,n=>n.type==="search");
+  const groupSelect=findNode(groupField,n=>n.tag==="select");
+  groupSearch.fire("input","蓝色鲸鱼");
+  assert.ok(groupSelect.textContent.includes("蓝色鲸鱼群 · group-1"));
+  groupSelect.fire("change",umo);
+  assert.deepEqual(copy(ui.state.draft.media.image.allowed_groups),[umo]);
+  const manual=findNode(groupField,n=>n.tag==="textarea");
+  manual.value="custom-group";
+  findNode(groupField,n=>n.tag==="button"&&n.textContent==="添加").fire("click");
+  assert.deepEqual(copy(ui.state.draft.media.image.allowed_groups),[umo,"custom-group"]);
+  assert.ok(findNode(groupField,n=>n.className==="selection-chip"&&n.textContent.includes("custom-group")));
+  const timeoutField=findNode(p,n=>n["data-field"]==="media.image.timeout_seconds");
+  const timeout=findNode(timeoutField,n=>n.type==="number");
+  assert.equal(timeout.max,300);
+  assert.ok(timeoutField.textContent.includes("范围 5 ～ 300"));
+  const help=findNode(timeoutField,n=>n.className==="help-trigger");
+  assert.equal(help.textContent,"?");
+  assert.ok(findNode(timeoutField,n=>n.role==="tooltip"&&n.textContent.includes("超时后不自动重复")));
+  help.fire("click");
+  assert.equal(help["aria-expanded"],"true");
+  help.events.keydown({key:"Escape"});
+  assert.equal(help["aria-expanded"],"false");
+  timeout.fire("input","300");
+  assert.equal(ui.currentConfig().media.image.timeout_seconds,300);
+  timeout.fire("input","301");
+  assert.throws(()=>ui.currentConfig(),/media\.image\.timeout_seconds/);
+  timeout.fire("input","300");
+  const provider=findNode(p,n=>n["data-field"]==="media.image.provider");
+  findNode(provider,n=>n.tag==="select").fire("change","Qwen/wan2.7-image");
+  assert.equal(ui.currentConfig().media.image.provider,"Qwen/wan2.7-image");
+  // Searching text hidden behind the help icon still finds the field.
+  findNode(p,n=>n.placeholder==="搜索名称、字段、描述…").fire("input","超时后不自动重复");
+  assert.ok(findNode(p,n=>n["data-field"]==="media.image.timeout_seconds"));
+  findNode(p,n=>n.placeholder==="搜索名称、字段、描述…").fire("input","access.private_users");
+  const usersField=findNode(p,n=>n["data-field"]==="access.private_users");
+  assert.ok(findNode(usersField,n=>n.tag==="select").textContent.includes("小蓝 · test-a"));
+  findNode(usersField,n=>n.tag==="select").fire("change","test-a");
+  assert.deepEqual(copy(ui.currentConfig().access.private_users),["test-a"]);
+  // Restore only the synthetic draft for the independent preset test below.
+  ui.state.draft=copy(edited); ui.state.dirty=false; ui.state.configSearch="";
   ui.state.config.presets = {questions: {decision: {ordinary_check_probability: 0, dynamic_enabled: false}}};
   ui.drawConfig();
   const presetsButton = findNode(ids.get("page"), n => n.tag==="button" && n.textContent==="场景预设与会话覆盖");

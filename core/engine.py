@@ -30,6 +30,10 @@ from .telemetry import BalanceCheckError, BudgetExceeded, DailyLog, ModelFailure
 from .tools import ToolRouter
 from .media import MediaGateway
 from .conversation_media import ConversationMedia, RecentMedia, VOICE_REQUEST, explicit_request, request_text
+from .interaction import InteractionResponder, fallback_reply
+from .media_actions import MediaActions, media_intent, legacy_action, CANCEL_MEDIA
+from .tool_contracts import DeferredAction
+from .media_jobs import MediaJobs
 from .vision import RecentImage, VisionService, VisionTurn, needs_description, related_images, wants_ocr
 from .util import (
     CN_TZ,
@@ -98,6 +102,7 @@ class SessionState:
     turn: TurnControl | None = None
     last_vision_observation: float | None = None
     traffic: DecisionTraffic = field(default_factory=DecisionTraffic)
+    media_clarifications: dict = field(default_factory=dict)
 
 
 class Engine:
@@ -112,6 +117,9 @@ class Engine:
         self.vision = VisionService(host, self.store, self.gateway, self.log)
         self.media = MediaGateway(self.gateway, self.store, self.config, self.log)
         self.conversation_media = ConversationMedia(host, self.store, self.media, self.config, self.log)
+        self.interactions = InteractionResponder(self.gateway, self.config, self.log)
+        self.media_actions = MediaActions(self.media, self.conversation_media.credentials)
+        self.media_jobs = MediaJobs(self.conversation_media, self.media, self.config, self.interactions, self.log)
         self.memory = MemoryService(
             self.store, self.gateway, host, self.config, self.log
         )
@@ -119,7 +127,8 @@ class Engine:
         self.research = ResearchService(self.store,self.config,self.log,self.gateway,self._get_dota)
         self.relay = RelayService(self.store,self.config,self.log,self.gateway,self.host)
         self.tools = ToolRouter(
-            host, self.store, self.memory, self._get_dota, self.log, self.config, self.research
+            host, self.store, self.memory, self._get_dota, self.log, self.config, self.research,
+            actions=self.media_actions
         )
         self.reply_service = ReplyService(
             host, self.store, self.config, self.gateway, self.tools, self.log,
@@ -251,6 +260,7 @@ class Engine:
             for k in ("platform", "platform_id", "kind", "location", "umo", "uid")
         }
         meta.update(scope=scope, persona=persona["id"])
+        meta["group_name"] = info.get("group_name", "")
         state = self.states.setdefault(scope, SessionState())
         state.last_seen = now()
         person = await self.store.call("person", scope, info["uid"])
@@ -293,11 +303,25 @@ class Engine:
         if info["poke"] and not cfg["decision"]["poke_reply"]:
             return
         if active and not info["at_others"] and not denied:
+            state.media_clarifications = {uid: value for uid, value in state.media_clarifications.items()
+                                          if value[1] > now()}
+            pending_kind, _, pending_operation = state.media_clarifications.get(info["uid"], ("", 0, ""))
+            intent = media_intent(info, cfg, pending_kind, pending_operation)
+            info["media_intent"] = intent
             media_request = explicit_request(info, cfg)
             if ((media_request and self.media.enabled(media_request[0], meta, cfg))
                     or (VOICE_REQUEST.match(request_text(info, cfg)) and self.media.enabled("tts", meta, cfg))):
                 directed = True
                 info["direct_reason"] = "media_request"
+            elif (intent.kind or intent.inquiry) and (directed or name_hit or intent.followup):
+                # Addressed media requests are not ordinary read-air samples.
+                directed = True
+                info["direct_reason"] = "media_intent"
+            if directed and intent.needs_details:
+                state.media_clarifications[info["uid"]] = (intent.kind, now() + 180, intent.operation)
+            if directed and (intent.kind or intent.inquiry):
+                self.log.emit("MEDIA", "intent_detected", scope=scope, task=intent.kind or "inquiry",
+                    status="clarify" if intent.needs_details else "inquiry" if intent.inquiry else "direct")
         explicit = bool(
             cfg["memory"]["enabled"]
             and cfg["memory"]["explicit_immediate"]
@@ -355,6 +379,13 @@ class Engine:
                 state.media.append(RecentMedia(row["seq"], row["uid"], row["ts"], kind, component))
         info["name_hit"] = name_hit
         pending = Pending(event, row, info, persona, denied)
+        if active and not denied and not info["at_others"] and self.media_jobs.cancel(
+                scope, info["uid"], request_text(info, cfg)):
+            state.media_clarifications.pop(info["uid"], None)
+            self._interrupt(state, pending, cfg)
+            return
+        if CANCEL_MEDIA.fullmatch(request_text(info, cfg)):
+            state.media_clarifications.pop(info["uid"], None)
         if active and self._interrupt(state,pending,cfg)=="stop":
             return
         max_p = cfg["decision"]["max_pending_messages"]
@@ -734,6 +765,12 @@ class Engine:
             solicited=direct,
             media=bool(vision) or any(p.row["image_count"] or p.info.get("media") for p in batch),
         )
+        intent = target.info.get("media_intent") or media_intent(target.info, cfg)
+        if direct and (intent.kind or intent.inquiry):
+            task = "reply"
+        turn_meta = {**meta, "solicited": direct and not target.info["at_others"],
+                     "media_kind": intent.kind, "media_clarify": intent.needs_details,
+                     "media_inquiry": intent.inquiry, "media_operation": intent.operation}
         context_chars = cfg["persona"]["context_chars"]
         if task == "reply_casual":
             context_chars = min(context_chars, cfg["models"]["casual_context_chars"])
@@ -800,9 +837,26 @@ class Engine:
             request_data["remember_notice"] = (
                 "本人明确要求记住；只有 remember_memory 实际保存成功后才能确认。"
             )
-        specs = self.tools.specs(meta, cfg, explicit) if task == "reply" else []
+        if direct and (intent.kind or intent.inquiry):
+            request_data["media_capabilities"] = self.media_actions.describe(meta, cfg)
+            if intent.needs_details:
+                request_data["media_notice"] = ("用户未说明要如何改图，请追问修改要求。" if intent.operation == "edit" else
+                    "用户只提出绘图请求而没有具体画面；用人格自然追问，不能自行补主题或启动生成。")
+            elif intent.inquiry:
+                request_data["media_notice"] = "只回答用户询问的能力和真实配置状态，不执行媒体任务。"
+            elif intent.followup:
+                request_data["media_notice"] = "同一用户上一轮缺少媒体需求；结合本轮补充与上下文判断是否已有完整要求。无明确主题仍需询问。"
+            elif intent.creative:
+                request_data["media_notice"] = "用户明确授权你自由创作，按人格自主组织具体画面提示词并使用已授权工具。"
+            else:
+                request_data["media_notice"] = "有直接媒体请求，若内容完整应使用实际授权工具。没有输入或权限时如实回应，不模拟完成。"
+        specs = self.tools.specs(turn_meta, cfg, explicit) if task == "reply" else []
         aliases = self.dota.aliases if cfg["dota"]["enabled"] and task == "reply" else {}
         plan = ToolPlan(specs, cfg, focus, prompt_text, scene, direct, aliases)
+        if intent.kind and "media" in plan.available:
+            plan.selected.add("media")
+        if task == "reply":
+            request_data["available_tool_categories"] = [plan.labels.get(g, g) for g in sorted(plan.available)]
         can_silent = bool(
             social["enabled"] and social["casual_silence"]
             and meta["kind"] == "group" and not direct and not explicit
@@ -827,25 +881,28 @@ class Engine:
         if can_silent:
             sys += "\n本轮仅普通闲聊，若不适合接话，可只输出 " + SILENT + "（不要附加任何文字）；查询过工具后仍需作答。"
         turn = ReplyTurn(
-            meta=meta, config=cfg, task=task, prompt=prompt, system=sys, examples=examples,
+            meta=turn_meta, config=cfg, task=task, prompt=prompt, system=sys, examples=examples,
             plan=plan, explicit=explicit, direct=direct, can_silent=can_silent,
             turn_id=target.row["seq"], event=target.event, current=current,
             batch_rows=[p.row for p in batch],
         )
         return await self.reply_service.run(turn, lambda: self.running and not self._interrupted(state))
 
-    async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False):
+    async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False, interruption=None):
         r = cfg["reply"]
+        signal = interruption if interruption is not None else (state.turn.event if state.turn else None)
+        def cancelled():
+            return bool(signal and signal.is_set())
         content = plain_reply_text(text)
         if model_reply and contains_dsml(content):
             self.log.emit("REPLY", "tool_protocol_blocked_at_send", "WARNING",
                           scope=meta["scope"], turn_id=target.row["seq"], chars=len(content))
             if ordinary:
                 return False
-            content = TOOL_PROTOCOL_FALLBACK
+            content = fallback_reply(cfg)
         if meta["platform"] in ("qq_official", "qq_official_webhook"):
             content = qq_literal_ordered_lists(content)
-        if not content or self._interrupted(state):
+        if not content or cancelled():
             return False
         original_chars = len(content)
         content = limit_reply(content, r["max_reply_chars"])
@@ -874,15 +931,15 @@ class Engine:
             for i, part in enumerate(parts):
                 if i:
                     delay = self.rng.uniform(r["gap_min"], r["gap_max"])
-                    if delay and state.turn:
+                    if delay and signal:
                         try:
-                            await asyncio.wait_for(state.turn.event.wait(), timeout=delay)
+                            await asyncio.wait_for(signal.wait(), timeout=delay)
                         except asyncio.TimeoutError:
                             pass
                     elif delay:
                         await asyncio.sleep(delay)
                 stage = "access_check"
-                if self._interrupted(state):
+                if cancelled():
                     status = "interrupted"
                     break
                 person = await self.store.call("person", scope, uid)
@@ -890,7 +947,7 @@ class Engine:
                 if not self.running or live["access"]["mode"] != "active" or not allowed({**meta, "uid": uid}, live):
                     status = "access_changed"
                     break
-                if self._interrupted(state):
+                if cancelled():
                     status = "interrupted"
                     break
                 if person and person["blocked"]:
@@ -1056,43 +1113,16 @@ class Engine:
             self.log.emit("MEDIA", "accounting_failed", "WARNING", scope=scope,
                           exception=type(exc).__name__)
 
-    async def _respond_media(self, request, meta, state, target, cfg):
-        kind, prompt, edit, count = request
-        interruption = state.turn.event
-        message = ""
-        if not self.media.enabled(kind, meta, cfg):
-            message = "这个会话暂未启用这项媒体能力。"
+    async def _schedule_media(self, action, meta, state, target, cfg):
+        if self._interrupted(state):
+            return
+        job = self.media_jobs.schedule(action, meta, state, target, cfg, self.spawn,
+                                       self._send, self._record_media_submission)
+        if job:
+            state.media_clarifications.pop(meta["uid"], None)
         else:
-            try:
-                if not await self.media.authorized(kind, meta):
-                    return
-                if kind == "image":
-                    delivery = await self.conversation_media.draw(meta, state, target, prompt, edit, count, interruption)
-                    if delivery and delivery.submitted:
-                        await self._record_media_submission(meta, state, target, delivery.submitted, cfg)
-                    elif delivery is None and edit:
-                        message = "请在当前会话发来或引用要编辑的图片。"
-                    elif delivery and not delivery.attempted:
-                        message = "本次没有提交图片。"
-                else:
-                    item = self.conversation_media.related_audio(state, target, kind)
-                    if item is None:
-                        message = "当前会话没有收到可读取的近期音视频文件。"
-                    else:
-                        text = await self.conversation_media.caption(kind, meta, target, item, prompt, interruption)
-                        if text:
-                            message = ("语音转写：" if kind == "stt" else "") + text
-                        elif await self.media.authorized(kind, meta):
-                            message = "这次没有取得可用的媒体结果。"
-            except BudgetExceeded:
-                message = "这次媒体处理超出了配置额度。"
-            except Exception as exc:
-                failure = exc if isinstance(exc, ModelFailure) else ModelFailure("unknown")
-                self.log.emit("MEDIA", "request_failed", "WARNING", scope=meta["scope"], task=kind,
-                              **failure.log_fields())
-                message = f"{failure}，本次未获得可用的媒体结果。"
-        if message and not interruption.is_set():
-            await self._send(meta, state, target, message, cfg, False, model_reply=True)
+            text = await self.interactions.render(meta, target.persona, "media_job_busy")
+            await self._send(meta, state, target, text, cfg, False, model_reply=True)
 
     async def _respond(self,meta,state,batch,target,cfg,rows,people,direct):
         scope=meta["scope"]
@@ -1102,8 +1132,10 @@ class Engine:
             )
             return
         media_request = explicit_request(target.info, cfg) if direct and not target.info["at_others"] else None
-        if media_request is not None and state.turn:
-            await self._respond_media(media_request, meta, state, target, cfg)
+        intent = target.info.get("media_intent") or media_intent(target.info, cfg)
+        clarification = "edit_details" if intent.operation == "edit" else "draw_details"
+        if media_request is not None and not intent.needs_details and not intent.creative and not intent.inquiry:
+            await self._schedule_media(legacy_action(media_request), meta, state, target, cfg)
             return
         try:
             reply = await self._model_reply(
@@ -1116,7 +1148,7 @@ class Engine:
                     meta,
                     state,
                     target,
-                    "今天的调用额度暂时用完啦，过些时候再聊。",
+                    fallback_reply(cfg, clarification if intent.needs_details else "budget"),
                     cfg,
                     False,
                 )
@@ -1131,8 +1163,8 @@ class Engine:
                 **failure.log_fields(),
             )
             if direct and not self._interrupted(state):
-                notice = (f"{failure}，这条消息暂时没能处理。" if failure.category != "unknown"
-                          else "刚刚没能正常处理这条消息，稍后再试一下吧。")
+                notice = fallback_reply(cfg, clarification if intent.needs_details else failure.category,
+                                        seed=target.row["seq"])
                 await self._send(
                     meta,
                     state,
@@ -1145,6 +1177,9 @@ class Engine:
         if self._interrupted(state):
             self.log.emit("INTERRUPT","discarded_draft",scope=scope)
             return
+        if isinstance(reply, DeferredAction):
+            await self._schedule_media(reply, meta, state, target, cfg)
+            return
         if (
             not direct
             and now() - batch[-1].row["ts"] > cfg["decision"]["stale_seconds"]
@@ -1154,35 +1189,12 @@ class Engine:
         reply,filtered=light_filter(reply,cfg["social"],target.scene,target.cooldown)
         if filtered:
             self.log.emit("PERSONA","light_filter",scope=scope)
-        if (state.turn and direct and reply and VOICE_REQUEST.match(request_text(target.info, cfg))
+        if (direct and reply and intent.kind == "tts" and not intent.inquiry
                 and self.media.enabled("tts", meta, cfg) and not any(marker in reply for marker in ("```", "|---"))):
-            settings = cfg["media"]["tts"]
-            try:
-                delivery = await self.conversation_media.speak(meta, target, reply, state.turn.event)
-            except BudgetExceeded:
-                self.log.emit("MEDIA", "synthesis_budget", scope=scope, task="tts")
-                delivery = None
-            except Exception as exc:
-                failure = exc if isinstance(exc, ModelFailure) else ModelFailure("unknown")
-                self.log.emit("MEDIA", "synthesis_failed", "WARNING", scope=scope, task="tts",
-                              **failure.log_fields())
-                delivery = None
-            if delivery and delivery.attempted:
-                if delivery.submitted:
-                    if settings["text_with_audio"] and not self._interrupted(state):
-                        sent = await self._send(meta, state, target, reply, cfg, False, model_reply=True)
-                        if sent:
-                            await self.store.call("event_count", scope, "sent_parts", delivery.submitted)
-                        else:
-                            await self._record_media_submission(meta, state, target, delivery.submitted, cfg, spoken=reply)
-                    else:
-                        await self._record_media_submission(meta, state, target, delivery.submitted, cfg, spoken=reply)
-                return
-            if self._interrupted(state):
-                return
-            if not settings["fallback_text"]:
-                await self._send(meta, state, target, "本次未获得可提交的语音。", cfg, False)
-                return
+            await self._schedule_media(DeferredAction("speak", {"text": reply}), meta, state, target, cfg)
+            return
+        if direct and intent.needs_details and not reply:
+            reply = fallback_reply(cfg, clarification)
         await self._send(meta, state, target, reply, cfg, not direct, model_reply=True)
 
     async def maintain(self):
@@ -1198,6 +1210,7 @@ class Engine:
                 if (
                     not state.pending
                     and (not state.worker or state.worker.done())
+                    and not self.media_jobs.has_scope(scope)
                     and now() - state.last_seen
                     > max(3600, cfg["decision"]["unsolicited_window_seconds"])
                 ):

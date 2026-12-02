@@ -8,9 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .media_policy import MEDIA_LABELS, media_defaults, valid_origin, validate_media
+from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
-from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, dump, read_json
+from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
 
 
 class ConfigError(ValueError):
@@ -20,7 +20,7 @@ class ConfigError(ValueError):
 DEFAULT_SPLIT_CHARS = 300
 
 
-def field(key, label, default, desc, *, low=None, high=None, choices=None, widget=None):
+def field(key, label, default, desc, *, low=None, high=None, choices=None, widget=None, children=None):
     kind = {
         bool: "boolean",
         int: "integer",
@@ -36,6 +36,8 @@ def field(key, label, default, desc, *, low=None, high=None, choices=None, widge
         out["choices"] = choices
     if widget:
         out["widget"] = widget
+    if children:
+        out["children"] = children
     return out
 
 
@@ -56,8 +58,11 @@ SCHEMA = [
                 "群聊白名单",
                 [],
                 "填 QQ 群 OpenID 或 AstrBot /sid 显示的完整 UMO，每行一项。空列表不处理群聊。",
-                widget="lines",
+                widget="groups",
             ),
+            field("group_labels", "群聊显示名称", {},
+                  "按完整群 UMO 设置管理备注。平台提供群名称时自动显示；本字段仅改显示名称，不修改权限。",
+                  widget="group_labels"),
             field(
                 "allow_all_groups",
                 "允许全部群聊",
@@ -75,14 +80,14 @@ SCHEMA = [
                 "私聊用户白名单",
                 [],
                 "填接口提供的用户 OpenID（或 OneBot QQ 号），空时不接管。",
-                widget="lines",
+                widget="users",
             ),
             field(
                 "blocked_users",
                 "用户黑名单",
                 [],
                 "匹配平台发送者 ID；不保存、不学习、不回复。",
-                widget="lines",
+                widget="users",
             ),
             field(
                 "allowed_platforms",
@@ -491,6 +496,9 @@ SCHEMA = [
                 low=500,
                 high=18000,
             ),
+            field("failure_replies", "模型不可用时的备用短句", ["这次没弄明白诶。", "我也没查清楚。", "这个我先不乱猜啦。"],
+                  "仅在无法生成自然回复时使用；普通非直接请求可静默。工具失败时优先由人格模型理解实际状态再回复。",
+                  widget="lines"),
             field(
                 "image_enabled",
                 "启用图片理解",
@@ -938,7 +946,7 @@ SCHEMA = [
         "label": "自主学习",
         "fields": [
             field("enabled", "启用自主学习", False, "正式运行且拥有允许的研究会话时，后台自行选择公开游戏主题；不主动定时发群。"),
-            field("session_umo", "研究所属会话 UMO", "", "选填已观察到的授权群聊 UMO，用于选择人格和已有 Provider；空值取最近符合条件的群聊。"),
+            field("session_umo", "研究所属会话 UMO", "", "选填已观察到的授权群聊 UMO，用于选择人格和已有 Provider；空值取最近符合条件的群聊。", widget="group_umo"),
             field("daily_topics", "每日自主主题数", 1, "0=暂停。以北京时间计；同一任务的重试/备用选题不另占次数，最终失败仍记录一次尝试。已知无可用来源时不发起选题。", low=0, high=10),
             field("start_hour", "每日最早查阅时间（北京时间）", 12, "后台低优先级；聊天繁忙时让行。", low=0, high=23),
             field("interval_minutes", "主题间隔（分钟）", 60, "多主题也按间隔执行，避免集中消耗。", low=15, high=720),
@@ -972,8 +980,8 @@ SCHEMA = [
         "label": "跨会话消息",
         "fields": [
             field("enabled", "允许受控私聊转达", False, "明确授权的私聊用户可以要求向指定群发送文字。"),
-            field("allowed_users", "有转达权限的私聊用户 ID", [], "与聊天人格和管理员身份无关，且须在私聊白名单中。", widget="lines"),
-            field("group_aliases", "群聊别名与完整 UMO", {}, '例如 {"刀塔群":"bot_id:GroupMessage:group_openid"}，目标必须是同平台实例、同人格、已观察并在白名单内的群。', widget="json"),
+            field("allowed_users", "有转达权限的私聊用户 ID", [], "与聊天人格和管理员身份无关，且须在私聊白名单中。", widget="users"),
+            field("group_aliases", "群聊别名与完整 UMO", {}, '例如 {"刀塔群":"bot_id:GroupMessage:group_openid"}，目标必须是同平台实例、同人格、已观察并在白名单内的群。', widget="relay_groups"),
             field("daily_limit", "每日转达任务上限（每个授权私聊）", 5, "0=暂停；提交失败也计入，不自动重发。", low=0, high=30),
             field("max_chars", "单条转达字符上限", 600, "仅普通文字，不解释 CQ/At 标记。", low=20, high=1500),
             field("confirmation_minutes", "改写草稿确认有效期", 5, "明确要求原文时直接发送；需要组织语言时须本人确认最终正文。", low=1, high=30),
@@ -1071,12 +1079,14 @@ SCHEMA = [
                 "余额提醒发送目标 UMO",
                 "",
                 "只能是已观察到且当前允许的群/私聊 UMO；空值只记录状态。",
+                widget="session_umo",
             ),
             field(
                 "balance_mention_id",
                 "余额提醒 @ 用户 ID",
                 "",
                 "选填已在目标群中出现的 OpenID；私聊忽略。",
+                widget="user_id",
             ),
             field(
                 "balance_remind_hours",
@@ -1091,10 +1101,16 @@ SCHEMA = [
     {
         "key": "media", "label": "媒体能力与用量",
         "fields": [
-            field("api_origin", "百炼地域地址", "https://dashscope.aliyuncs.com",
-                  "独立接口使用宿主环境变量 FIYU_DASHSCOPE_API_KEY。配置填写地域地址，密钥留在部署环境。"),
+            field("credential_provider", "百炼备用凭证 Provider", "",
+                  "仅在填写原始模型名且没有唯一同模型 Provider 时，可显式选择已有百炼 Provider。默认优先复用所选模型的 Provider。密钥不会进入插件配置。",
+                  widget="media_credential_provider"),
+            field("api_origin", "环境变量备用接口地址", "https://dashscope.aliyuncs.com",
+                  "仅 FIYU_DASHSCOPE_API_KEY / DASHSCOPE_API_KEY 备用路径使用。已配置 Provider 自动采用其官方域名；千问AI平台使用 https://maas.qianwenaiapi.com。"),
+            field("max_parallel_jobs", "媒体并行任务数", 2, "独立于聊天模型并行额度，避免绘图长任务阻塞群聊。", low=1, high=4),
+            field("acknowledge_long_tasks", "长任务开始前应答", True,
+                  "绘图与音视频长任务在权限及额度确认后先回应再执行；自然语言调用由聊天模型组织应答。"),
             *[field(kind, title, media_defaults(kind),
-                    "默认关闭。填写授权会话、Provider、每次与每日额度、超时及估算价格。")
+                    "默认关闭。独立授权、预算、Provider 和超时。", children=media_fields(kind))
               for kind, title in MEDIA_LABELS.items()],
         ],
     },
@@ -1189,12 +1205,24 @@ def validate(raw: Any) -> dict:
                 raise ConfigError(f"{path} 必须为 {f['choices']} 之一")
             if isinstance(v, str) and len(v) > 16000:
                 raise ConfigError(f"{path} 内容过长")
-            if f.get("widget") == "lines":
+            if f.get("widget") in ("lines", "groups", "users"):
                 v = bounded_strings(v, path)
             cfg[g["key"]][k] = copy.deepcopy(v)
     a, d, r, m, b = [
         cfg[k] for k in ("access", "decision", "reply", "memory", "budget")
     ]
+    a["group_labels"] = {
+        str(umo): label.strip() for umo, label in a["group_labels"].items()
+        if isinstance(umo, str) and isinstance(label, str)
+    }
+    if (len(a["group_labels"]) != len(raw.get("access", {}).get("group_labels", a["group_labels"]))
+            or len(a["group_labels"]) > 1000
+            or any(not re.fullmatch(r"[^:\s]{1,100}:GroupMessage:[^:\s]{1,200}", umo)
+                   or not label or len(label) > 80 for umo, label in a["group_labels"].items())):
+        raise ConfigError("群聊显示名称须以完整 GroupMessage UMO 为键，名称1～80字符，最多1000项")
+    r["failure_replies"] = bounded_strings(r["failure_replies"], "reply.failure_replies", max_items=20, max_len=100)
+    if any(contains_dsml(t) or unsafe_secret(t) for t in r["failure_replies"]):
+        raise ConfigError("备用短句不能包含工具协议或密钥")
     embedding_limits = cfg["models"]["embedding_limits"]
     limits = {"max_texts": 256, "max_text_tokens": 250000,
               "max_batch_tokens": 1000000, "expected_dimension": 8192}
@@ -1363,6 +1391,8 @@ def validate(raw: Any) -> dict:
         ):
             raise ConfigError("rank_labels 的键必须是 0..6，标签为短字符串")
     media = cfg["media"]
+    if len(media["credential_provider"]) > 160 or unsafe_secret(media["credential_provider"]):
+        raise ConfigError("media.credential_provider 须为有效 Provider ID，不填写密钥")
     if not valid_origin(media["api_origin"]):
         raise ConfigError("media.api_origin 需要已支持的百炼地域或工作空间地址")
     for kind in MEDIA_LABELS:

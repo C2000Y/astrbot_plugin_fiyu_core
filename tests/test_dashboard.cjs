@@ -269,7 +269,7 @@ async function main() {
     await page.getByText("logs.retention_days", { exact: true }).waitFor();
     await page.locator("#saveConfig").click();
     await page
-      .getByText("以下字段的 JSON 格式错误：budget.pricing", { exact: true })
+      .getByText("以下字段格式不完整或无效：budget.pricing", { exact: true })
       .waitFor();
     assert.equal(await page.evaluate(() => window.__mock.calls.length), 0);
     await category.selectOption("");

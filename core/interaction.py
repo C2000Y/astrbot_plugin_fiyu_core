@@ -1,0 +1,97 @@
+"""User-facing status is separate from protocol, provider and task policy.
+
+Prefer one ordinary language generation using the selected persona. No tools
+are attached to a status response. Deterministic short text is a last resort.
+"""
+from __future__ import annotations
+
+from .personality import persona_prompt
+from .util import contains_dsml, dump, plain_reply_text, unsafe_secret
+
+DEFAULT_FAILURE_REPLIES = ("这次没弄明白诶。", "我也没查清楚。", "这个我先不乱猜啦。")
+STATUS_TEXT = {
+    "started": "好呀，我试试看。",
+    "budget": "这次的额度不够啦。",
+    "media_permission_denied": "这边还没开这个功能诶。",
+    "credential_missing": "这个模型的配置好像还没弄好。",
+    "credential_invalid": "平台没认出这边的密钥，得检查一下配置。",
+    "provider_endpoint_invalid": "这项功能的接口地址好像没配对。",
+    "provider_request_invalid": "这次的参数模型不太认，没生成成功。",
+    "provider_ambiguous": "有几个同名模型，得先选一下。",
+    "provider_unavailable": "模型服务暂时连不上诶。",
+    "media_input_missing": "我还没收到要处理的内容。",
+    "image_input_missing": "先发张你想改的图给我吧。",
+    "draw_details": "你想画什么？我试试看。",
+    "edit_details": "你想怎么改这张图呀？",
+    "media_job_busy": "还在处理上一个任务呢，稍等一下。",
+    "timeout": "等了好久还是没拿到结果诶。",
+    "content_rejected": "这个请求没能通过模型服务的检查。",
+    "rate_limit": "请求有点多，等一会再试吧。",
+    "quota_exhausted": "模型的额度用完啦。",
+    "unsupported_modality": "这边暂时处理不了这种媒体。",
+    "submission_unknown": "处理结果的发送状态没确认成功诶。",
+    "media_result_unknown": "任务提交过了，但还没拿到能确认的结果。",
+    "media_generation_failed": "这次没生成成功诶。",
+    "invalid_response": "返回的结果有点问题，没能用上。",
+}
+
+
+def fallback_reply(cfg, reason="unknown", *, silent=False, seed=0):
+    if silent:
+        return ""
+    if reason in STATUS_TEXT:
+        return STATUS_TEXT[reason]
+    values = [s for s in cfg.get("reply", {}).get("failure_replies", DEFAULT_FAILURE_REPLIES)
+              if s and not contains_dsml(s) and not unsafe_secret(s)]
+    values = values or list(DEFAULT_FAILURE_REPLIES)
+    return values[int(seed) % len(values)]
+
+
+def safe_status(text):
+    value = plain_reply_text(text)
+    if not value or contains_dsml(value) or unsafe_secret(value) or len(value) > 140:
+        return ""
+    # Status messages must never masquerade as platform commands.
+    if value.lstrip().startswith(("/", "!", "！")):
+        return ""
+    return value
+
+
+def safe_ack(text):
+    value = safe_status(text)
+    if any(claim in value for claim in ("画好了", "已经完成", "已生成", "已经生成", "已发送", "搞定了")):
+        return ""
+    return value
+
+
+class InteractionResponder:
+    def __init__(self, gateway, config, log):
+        self.gateway, self.config, self.log = gateway, config, log
+
+    async def render(self, meta, persona, reason, *, kind="", supplied="", seed=0):
+        cfg = self.config.snapshot()
+        if reason == "started" and (status := safe_ack(supplied)):
+            return status
+        fallback = fallback_reply(cfg, reason, seed=seed)
+        # The evidence supplied to the model is a status, not arbitrary provider text.
+        system = (persona_prompt(persona.get("system", "")) or
+                  persona_prompt(cfg["persona"]["fallback_prompt"]))
+        system += "\n" + persona_prompt(cfg["persona"]["extra_prompt"])
+        system += ("\n自然地用一句短口语回应当前状态。只表达实际发生的情况。"
+                   "不要输出内部代码、日志或工具协议，不承诺已经完成或会重复付费操作。"
+                   "开始状态只表示准备执行，不表示已有结果；失败如实说简短原因。")
+        try:
+            resp = await self.gateway.generate(
+                "reply", meta["umo"], dump({"status": reason, "capability": kind,
+                    "meaning": STATUS_TEXT.get(reason, "未能核实/整理结果")}),
+                system, scope=meta["scope"], timeout=min(12, cfg["models"]["timeout_seconds"]),
+                config=cfg, tools=[], contexts=[], tool_results=[], output_reserve=100,
+            )
+            if not getattr(resp, "tools_call_name", None):
+                value = safe_ack(resp.completion_text) if reason == "started" else safe_status(resp.completion_text)
+                if value:
+                    return value
+        except Exception as exc:
+            self.log.emit("REPLY", "status_fallback", scope=meta["scope"],
+                          reason=reason, exception=type(exc).__name__)
+        return fallback

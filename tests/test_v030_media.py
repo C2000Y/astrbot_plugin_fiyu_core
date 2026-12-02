@@ -65,6 +65,7 @@ class MediaTests(IsolatedAsyncioTestCase):
         self.cfg["decision"].update(ordinary_check_probability=0.0, merge_wait_seconds=0.02,
                                     merge_max_wait_seconds=0.1, unsolicited_gap_seconds=0)
         self.cfg["reply"].update(gap_min=0, gap_max=0)
+        self.cfg["media"]["acknowledge_long_tasks"] = False
         for kind in ("image", "stt", "tts", "omni"):
             self.cfg["media"][kind].update(enabled=True, allowed_groups=["g1"])
         self.cfg["media"]["stt"]["provider"] = "native-stt"
@@ -75,9 +76,9 @@ class MediaTests(IsolatedAsyncioTestCase):
         self.host.synthesize.return_value = str(self.path)
         self.draw = AsyncMock(return_value=MeteredResult([PNG], 1))
         self.omni = AsyncMock(return_value=MeteredResult("实际合成录音", 512))
-        self.engine.conversation_media.api = lambda: type("TestApi", (), {
+        self.engine.conversation_media.api = lambda kind, provider, meta: (provider, type("TestApi", (), {
             "draw": self.draw, "understand": self.omni,
-        })()
+        })())
 
     def save(self):
         self.engine.config.save(self.cfg, self.engine.config.revision())
@@ -88,6 +89,9 @@ class MediaTests(IsolatedAsyncioTestCase):
         for state in self.engine.states.values():
             if state.worker:
                 await asyncio.wait_for(state.worker, timeout=4)
+        jobs = [j.task for j in self.engine.media_jobs.active.values() if j.task]
+        if jobs:
+            await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), timeout=4)
 
     async def test_drawing_permission_dedup_and_cleanup(self):
         await self.deliver(event("passive", "她真会画图", location="g1"))
@@ -101,7 +105,7 @@ class MediaTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.host.attachments[0][:2], ("image", PNG))
         self.assertFalse(Path(self.host.attachments[0][2]).exists())
         self.assertEqual((await self.engine.media.overview())[0]["used"], 1)
-        self.assertEqual(self.host.calls, [])
+        self.assertTrue(all(not c.get("tools") for c in self.host.calls))
 
     async def test_drawing_count_is_checked_before_provider(self):
         await self.deliver(event("over-count", "画图 2 张：竹林"))
@@ -138,7 +142,7 @@ class MediaTests(IsolatedAsyncioTestCase):
         await self.deliver(event("different-scope", "转文字", direct=True, location="g2"))
         self.host.transcribe.assert_awaited_once()
         await self.deliver(event("no-video", "分析视频"))
-        self.assertIn("没有收到", self.host.sent[-1][1])
+        self.assertIn("没收到", self.host.sent[-1][1])
         self.omni.assert_not_called()
         await self.deliver(event("use-audio", "分析音频"))
         self.omni.assert_awaited_once()
@@ -153,7 +157,10 @@ class MediaTests(IsolatedAsyncioTestCase):
         await self.deliver(event("tts-uncertain", "用语音回复：再说一句"))
         self.assertEqual(self.host.synthesize.await_count, 2)
         self.assertEqual(len(self.host.attachments), 2)
-        self.assertEqual(self.host.sent, [])
+        # An unknown platform submission can be acknowledged, but the
+        # original audio/text is never resent automatically.
+        self.assertFalse(any(t == "第二条语音。" for _, t in self.host.sent))
+        self.assertEqual(self.engine.media_jobs.overview()[0]["status"], "unknown")
 
     async def test_free_budget_concurrency_and_crash_recovery(self):
         self.cfg["media"]["image"].update(free_only=True, free_units_per_day=1, free_until=day_key())

@@ -7,7 +7,9 @@ import jsonschema
 
 from .dota import fit_stats_payload
 from .dota_details import EFFECTS, fit_knowledge_payload
+from .dota_query import RANK_METRICS, TREND_METRICS
 from .memory import fit_recall_payload, normalize_proposals
+from .tool_contracts import DeferredAction
 from .util import clean, dump, now, unsafe_secret
 
 
@@ -58,13 +60,19 @@ RATE_SCOPE = {
 LIMIT = prop("最多返回条数", "integer", minimum=1, maximum=30)
 DATE = prop("可选日快照日期 YYYY-MM-DD，省略为最新已校验快照", maxLength=10)
 ORDER = prop("desc 从高到低；asc 从低到高", enum=["desc", "asc"])
+STAT_FILTERS = {
+    "heroes": {"type":"array", "items":HERO, "maxItems":30, "description":"可选英雄名单；空为全部有效样本"},
+    "min_picks": prop("最低绝对选取次数；仅 OpenDota 支持，趋势要求两份快照都满足", "integer", minimum=0, maximum=10**12),
+    "min_win_rate": prop("最新快照最低胜率（百分比）", "number", minimum=0, maximum=100),
+    "max_win_rate": prop("最新快照最高胜率（百分比）", "number", minimum=0, maximum=100),
+}
 PATCH = prop("具体补丁（如7.42a）；省略查询当前可用资料。历史详情要求对应完整快照。", maxLength=12)
 VIEW = prop("full=完整，effects=效果及说明，numbers=数值，upgrades=升级", enum=["full","effects","numbers","upgrades"])
 OFFSET = prop("从第几条继续（从0开始，使用上次返回的 next_offset）", "integer", minimum=0, maximum=10000)
 
 
 class ToolRouter:
-    def __init__(self, host, store, memory, dota, log, config, research=None):
+    def __init__(self, host, store, memory, dota, log, config, research=None, actions=None):
         self.host, self.store, self.memory, self._dota, self.log, self.config = (
             host,
             store,
@@ -75,6 +83,7 @@ class ToolRouter:
         )
         self.web_cache = OrderedDict()
         self.research = research
+        self.actions = actions
 
     @property
     def dota(self):
@@ -231,8 +240,11 @@ class ToolRouter:
                     ),
                     tool(
                         "query_dota_patch",
-                        "查指定补丁官方公告。from_patch 为精确补丁或 previous（官方目录核实的前一版）；需要两份完整快照，勿猜历史。",
-                        {"patch":PATCH,"hero":HERO,"item":prop("物品名/别名",maxLength=100),"from_patch":PATCH,"offset":OFFSET,"limit":LIMIT},
+                        "查指定补丁官方公告。默认全局综述同时列通用公告及受影响英雄/物品；按 view/offset 翻页或指定实体。"
+                        "from_patch 为精确补丁或 previous（官方目录核实的前一版）；需要两份完整快照，勿猜历史。",
+                        {"patch":PATCH,"hero":HERO,"item":prop("物品名/别名",maxLength=100),"from_patch":PATCH,
+                         "view":prop("overview 综述（默认）、general 通用、heroes 英雄、items 物品、all 全部",enum=["overview","general","heroes","items","all"]),
+                         "offset":OFFSET,"limit":LIMIT},
                     ),
                     tool(
                         "query_dota_pro_matches",
@@ -263,11 +275,13 @@ class ToolRouter:
                     ),
                     tool(
                         "rank_hero_stats",
-                        "按已校验的英雄自身胜率精确排序：最高/最低/前N名。默认 OpenDota 公开总体样本；明确段位才传 bracket。不是对抗数据 rank=0。",
+                        "对全部已校验英雄筛选、排序并返回Top N。默认按胜率；也可按选取次数/获胜次数/选取占比（OpenDota），或登场及禁用率（Valve周数据）。不混用来源。",
                         {
                             **RATE_SCOPE,
                             "limit": LIMIT,
                             "order": ORDER,
+                            "sort_by": prop("排序列；win_rate 胜率，picks/wins/pick_share 公开样本，pick_rate/ban_rate Valve周统计",enum=list(RANK_METRICS)),
+                            **STAT_FILTERS,
                             "observed_date": DATE,
                         },
                     ),
@@ -301,14 +315,19 @@ class ToolRouter:
                     ),
                     tool(
                         "get_dota_trends",
-                        "查胜率变化（百分点）。OpenDota：比较同口径两份日快照，用 days；Valve：明确 rank_chunk，用 week、previous_week 对比，同快照单英雄另返回8周序列，不传 days。周日期与段位映射未核实。",
+                        "统计全部或指定英雄的涨跌，精确排序；版本影响优先使用本工具。order=both 一次返回上涨及下跌Top N。"
+                        "OpenDota比较同口径两份日快照，days 或 previous_date；Valve用 rank_chunk/week/previous_week。滚动快照差不等于严格补丁因果。",
                         {
                             "hero": prop("可选英雄；空表示所有英雄", maxLength=80),
                             "days": prop("仅 OpenDota 日快照：回看天数（默认7）", "integer", minimum=1, maximum=180),
                             **RATE_SCOPE,
                             "previous_week": prop("仅 Valve：对比周索引1..8，默认 week+1", "integer", minimum=1, maximum=8),
+                            "previous_date": prop("仅 OpenDota 指定旧快照日期；与 days 二选一",maxLength=10),
                             "limit": LIMIT,
-                            "order": ORDER,
+                            "order": prop("desc 最大上涨；asc 最大下跌；both 各列Top N（有方向字段）",enum=["desc","asc","both"]),
+                            "sort_by": prop("变化列；win_rate_change 胜率涨跌；abs_win_rate_change 绝对变化；其余依数据源",enum=list(TREND_METRICS)),
+                            "min_abs_change": prop("指定字段最小绝对变化；百分比以百分点计","number",minimum=0,maximum=10**12),
+                            **STAT_FILTERS,
                             "observed_date": DATE,
                         },
                     ),
@@ -323,6 +342,8 @@ class ToolRouter:
                     ("query",),
                 )
             )
+        if self.actions:
+            specs.extend(self.actions.specs(meta, cfg))
         return specs
 
     async def _call(self, name, args, meta, cfg, event, current, batch):
@@ -461,6 +482,11 @@ class ToolRouter:
         person = await self.store.call("person", meta["scope"], meta["uid"])
         if person and person["blocked"]:
             return dump({"error": "该用户已被屏蔽"})
+        if self.actions and self.actions.handles(name):
+            outcome = self.actions.action(name, args, meta, live)
+            self.log.emit("TOOL", "action_planned" if isinstance(outcome, DeferredAction) else "action_rejected",
+                          scope=meta["scope"], tool=name)
+            return outcome if isinstance(outcome, DeferredAction) else dump(outcome)
         try:
             # No arbitrary functions, filesystem paths or network endpoints are accepted from the model.
             data = await asyncio.wait_for(
@@ -507,6 +533,7 @@ class ToolRouter:
                 "completed",
                 scope=meta["scope"],
                 tool=name,
+                status="error" if isinstance(data, dict) and data.get("error") else "ok",
                 result_chars=len(result),
             )
             return result or "无结果"

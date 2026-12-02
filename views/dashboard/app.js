@@ -7,11 +7,14 @@ const state = {
   draft: null,
   dirty: false,
   invalidJson: {},
+  mappingDrafts: {},
   editMode: "form",
   configSearch: "",
   configCategory: "",
   options: {},
   sessions: [],
+  directory: {sessions: [], users: []},
+  mediaStatus: {items: [], jobs: []},
   filters: {},
   expandedUsers: new Set(),
   moduleTabs: {},
@@ -67,6 +70,21 @@ const i18n = {
   quota_exhausted: "供应商额度不足",
   content_rejected: "供应商内容审核拒绝",
   invalid_response: "响应格式无效",
+  credential_missing: "未获取密钥",
+  credential_invalid: "密钥鉴权失败",
+  provider_endpoint_invalid: "官方接口地址不匹配",
+  provider_request_invalid: "供应商拒绝请求参数",
+  provider_ambiguous: "多个同模型 Provider",
+  media_permission_denied: "会话未授权媒体",
+  media_input_missing: "缺少媒体输入",
+  image_input_missing: "缺少原图",
+  media_job_busy: "媒体任务繁忙",
+  media_result_unknown: "供应商结果未确认",
+  media_generation_failed: "媒体生成失败",
+  submission_unknown: "媒体发送未确认",
+  queued: "排队中", preparing: "准备中", running: "执行中", succeeded: "已完成",
+  unavailable: "未就绪", reachable: "模型列表接口可用", auth_error: "鉴权失败",
+  http_error: "HTTP 错误", connection_error: "连接失败", not_applicable: "仅检查配置",
   unsupported_modality: "模型不支持该媒体类型",
   embedding: "向量检索",
   research: "自主学习",
@@ -242,6 +260,12 @@ function modeText(m) {
   $("modeDot").className =
     "dot " + (m === "active" ? "live" : m === "observe" ? "observe" : "");
 }
+function setVersion(version) {
+  if (!version) return;
+  const current = String(version).replace(/^v/, "");
+  if ($("brandVersion")) $("brandVersion").textContent = "CHAT ENGINE · " + current;
+  if ($("footerVersion")) $("footerVersion").textContent = "Fiyu Core v" + current;
+}
 function selected(val, options, onchange) {
   const s = h("select", { onchange: (e) => onchange?.(e.target.value) });
   for (const item of options) {
@@ -301,7 +325,7 @@ function table(headers, rows, extraClass = "") {
 function scopeName(id) {
   const s = state.sessions.find((x) => x.scope === id);
   return s
-    ? `${s.kind === "group" ? "群" : "私聊"} · ${s.location} · ${s.persona}`
+    ? `${s.kind === "group" ? (s.display_name || s.group_name || "群") : "私聊"} · ${s.location} · ${s.persona}`
     : id || "—";
 }
 async function refreshSessions() {
@@ -363,6 +387,7 @@ function pageChange(tab, force = false) {
     state.config = null;
     state.draft = null;
     state.invalidJson = {};
+    state.mappingDrafts = {};
   }
   const changed = tab !== state.tab;
   state.tab = tab;
@@ -418,6 +443,7 @@ async function renderOverview(token) {
   const s = await get("overview");
   if (!still(token)) return;
   modeText(s.mode);
+  setVersion(s.version);
   const t = s.totals || {},
     today = t.today || {},
     mem = t.memories || {},
@@ -641,17 +667,38 @@ function currentConfig() {
   }
   const bad = Object.keys(state.invalidJson);
   if (bad.length)
-    throw new Error("以下字段的 JSON 格式错误：" + bad.join("、"));
+    throw new Error("以下字段格式不完整或无效：" + bad.join("、"));
+  for (const group of state.config?.schema || []) {
+    for (const f of group.fields) {
+      for (const child of f.children?.length ? f.children : [f]) {
+        if (child.min === undefined) continue;
+        const nested = child !== f;
+        const section = nested ? state.draft[group.key]?.[f.key] : state.draft[group.key];
+        const value = section?.[child.key] ?? child.default;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < child.min || value > child.max ||
+            (child.type === "integer" && !Number.isInteger(value)))
+          throw new Error(fieldPath(group,child,nested?f:null) + " 范围 " + child.min + "～" + child.max);
+      }
+    }
+  }
   return clone(state.draft);
 }
 async function loadConfig() {
-  const c = await get("config");
+  const [c, directory, mediaStatus] = await Promise.all([
+    get("config"),
+    get("directory").catch(() => ({sessions: [], users: []})),
+    get("media/status").catch(() => ({items: [], jobs: []})),
+  ]);
   state.config = c;
   state.draft = clone(c.config);
   state.options = c.options || {};
+  state.directory = directory || {sessions: [], users: []};
+  state.mediaStatus = mediaStatus || {items: [], jobs: []};
   state.dirty = false;
   state.invalidJson = {};
+  state.mappingDrafts = {};
   modeText(c.config.access.mode);
+  setVersion(c.version);
 }
 async function saveConfig() {
   const token = state.epoch;
@@ -667,7 +714,10 @@ async function saveConfig() {
       state.config = { ...state.config, ...r };
       state.draft = clone(r.config);
       state.dirty = false;
+      state.invalidJson = {};
+      state.mappingDrafts = {};
       modeText(r.config.access.mode);
+      state.mediaStatus = await get("media/status").catch(() => state.mediaStatus);
       if (still(token)) {
         notice("配置已保存并生效（旧配置已备份）。", "success");
         drawConfig();
@@ -709,6 +759,8 @@ function switchMode(mode) {
   if (mode === state.editMode) return;
   safe(async () => {
     state.draft = currentConfig();
+    state.mappingDrafts = {};
+    state.invalidJson = {};
     state.editMode = mode;
     drawConfig();
   });
@@ -727,6 +779,7 @@ function chooseFile() {
           throw new Error("JSON 根必须是对象");
         state.draft = obj;
         state.invalidJson = {};
+        state.mappingDrafts = {};
         state.editMode = "json";
         markDirty();
         drawConfig();
@@ -747,10 +800,118 @@ function optBinding(group, field, value, change) {
           : "未指定 / 按设置继承",
     ],
     ...opts.map((x) => [x.id, x.label || x.id]),
+    ...(field.fallback_options || []).filter(x => !opts.some(p => p.id === x))
+      .map(x => [x, x + "（自动匹配 / 备用）"]),
   ];
   if (value && !all.some((x) => x[0] === value))
     all.push([value, value + "（当前未列出）"]);
   return selected(value, all, change);
+}
+
+// All authorization/target pickers use the same observed, identity-aware
+// directory. Old raw IDs and IDs from a not-yet-observed session remain valid.
+function directoryOptions(kind) {
+  const directory = state.directory || {};
+  const rows = directory.sessions?.length ? directory.sessions : state.sessions;
+  const labels = state.draft?.access?.group_labels || {};
+  if (kind === "users" || kind === "user_id") {
+    return (directory.users || []).map(row => ({
+      value: row.id, label: (row.name || "未命名用户") + " · " + row.id + " · " + (row.platform_id || row.platform || ""),
+      raw: row.id,
+    }));
+  }
+  return (rows || []).filter(row => kind === "session_umo" || row.kind === "group").map(row => {
+    const name = labels[row.umo] || row.display_name || row.group_name ||
+      (row.kind === "group" ? "未命名群聊" : ((directory.users || []).find(u => u.id === row.location)?.name || "私聊"));
+    return {value: row.umo || row.location, raw: kind === "groups" ? row.location : "",
+      label: name + " · " + row.location + " · " + (row.platform_id || row.platform || "")};
+  });
+}
+
+function directoryPicker(kind, value, update, multiple = false) {
+  const candidates = directoryOptions(kind);
+  let values = multiple ? [...(Array.isArray(value) ? value : [])] : (value ? [value] : []);
+  const list = h("div", {class: "selection-list"});
+  const select = h("select", {"aria-label": "选择已有群聊或用户"});
+  const search = input("", refreshOptions, "搜索名称 / ID", "search");
+  search.setAttribute("aria-label", "搜索可选群聊或用户");
+  const find = v => candidates.find(x => x.value === v) ||
+    (candidates.filter(x => x.raw && x.raw === v).length === 1 ? candidates.find(x => x.raw === v) : null);
+  function refreshOptions(q = "") {
+    const query = String(q).trim().toLowerCase();
+    select.replaceChildren(h("option", {value:""}, candidates.length ? "选择已有记录…" : "尚无记录，可手动输入"));
+    const seen = new Set();
+    for (const row of candidates) {
+      if (seen.has(row.value) || (multiple && values.includes(row.value))) continue;
+      if (query && !(row.label + " " + row.value).toLowerCase().includes(query)) continue;
+      seen.add(row.value);
+      select.append(h("option", {value:row.value}, row.label));
+    }
+    select.value = "";
+  }
+  function refreshSelected() {
+    list.replaceChildren(...values.map((v, i) => {
+      const row = find(v);
+      return h("div", {class:"selection-chip"},
+        h("div", {}, h("strong", {}, row?.label || "自定义 ID"),
+          h("small", {class:"mono"}, v)),
+        btn("移除", () => {
+          values.splice(i, 1);
+          commit();
+        }, "small"));
+    }));
+    if (!values.length) list.append(h("small", {}, multiple ? "当前未选择" : "未设置"));
+  }
+  function commit() {
+    update(multiple ? [...values] : (values[0] || ""));
+    refreshSelected();
+    refreshOptions(search.value);
+  }
+  function add(items) {
+    const next = items.map(v => String(v).trim()).filter(Boolean);
+    if (!next.length) return;
+    if (multiple) values = [...new Set([...values, ...next])];
+    else values = [next[0]];
+    commit();
+  }
+  select.addEventListener("change", e => {
+    if (e.target.value) add([e.target.value]);
+  });
+  const manual = multiple ? h("textarea", {rows:2, placeholder:"每行一个 ID / UMO", "aria-label":"手动输入 ID"})
+    : input("", null, kind.includes("umo") ? "完整会话 UMO" : "自定义 ID");
+  const custom = h("details", {class:"custom-selection"}, h("summary", {}, "手动输入 / 粘贴"),
+    h("div", {class:"custom-selection-row"}, manual, btn(multiple ? "添加" : "使用", () => {
+      add(String(manual.value || "").split("\n"));
+      manual.value = "";
+    }, "small")));
+  refreshSelected();
+  refreshOptions();
+  return h("div", {class:"directory-picker"}, list, h("div", {class:"directory-inputs"}, search, select), custom);
+}
+
+function groupMappingEditor(value, update, mode, path) {
+  const outer = h("div", {class:"group-mappings"});
+  const rows = state.mappingDrafts[path] || Object.entries(value || {}).map(([key, v]) =>
+    mode === "labels" ? {name:v, umo:key} : {name:key, umo:v});
+  function commit() {
+    state.mappingDrafts[path] = rows;
+    const entries = rows.filter(r => r.name.trim() && r.umo).map(r =>
+      mode === "labels" ? [r.umo, r.name.trim()] : [r.name.trim(), r.umo]);
+    const duplicate = new Set(entries.map(x => x[0])).size !== entries.length;
+    if (duplicate || entries.length !== rows.length) state.invalidJson[path] = "映射未填写完整或重复";
+    else delete state.invalidJson[path];
+    update(Object.fromEntries(entries));
+  }
+  function draw() {
+    outer.replaceChildren(...rows.map((row, idx) => h("div", {class:"binding group-mapping"},
+      h("label", {}, mode === "labels" ? "群聊备注" : "转达别名",
+        input(row.name, v => { row.name = v; commit(); }, "例如 刀塔群")),
+      directoryPicker("group_umo", row.umo, v => { row.umo = v; commit(); }),
+      btn("移除", () => { rows.splice(idx, 1); commit(); draw(); }, "small danger"))),
+      btn("＋ 添加群映射", () => { rows.push({name:"",umo:""}); commit(); draw(); }, "small"));
+  }
+  draw();
+  return outer;
 }
 function kbEditor(values, change) {
   const outer = h("div");
@@ -796,18 +957,7 @@ function kbEditor(values, change) {
             ),
             lab(
               "允许查询的群 OpenID / UMO（每行一个）",
-              textarea(
-                (x.allowed_groups || []).join("\n"),
-                (v) =>
-                  update(
-                    "allowed_groups",
-                    v
-                      .split("\n")
-                      .map((x) => x.trim())
-                      .filter(Boolean),
-                  ),
-                2,
-              ),
+              directoryPicker("groups", x.allowed_groups || [], v => update("allowed_groups", v), true),
             ),
           ),
           h(
@@ -860,52 +1010,23 @@ function kbEditor(values, change) {
   rebuild();
   return outer;
 }
-function mediaFields(kind, value, update) {
-  const names = {provider: "Provider", enabled: "启用", allowed_groups: "授权群",
-    allow_private: "允许已接管私聊", max_units: "单次上限", daily_units: "每日上限",
-    scope_daily_units: "每个会话每日上限", timeout_seconds: "超时秒数", price_per_unit: "每单位估算价（元）",
-    free_only: "仅限本地免费额度", free_units_per_day: "每日免费限额", free_until: "免费有效期（YYYY-MM-DD）",
-    size: "绘图尺寸", fallback_text: "合成失败时回退文字", text_with_audio: "同时提交文字"};
-  const draft = clone(value);
-  const set = (key, val) => { draft[key] = val; update(clone(draft)); };
-  return h("div", {class: "media-fields"}, Object.entries(draft).map(([key, v]) => {
-    let control;
-    if (typeof v === "boolean") control = check(names[key], v, val => set(key, val));
-    else if (key === "allowed_groups") control = textarea(v.join("\n"), text => set(key,
-      text.split("\n").map(x => x.trim()).filter(Boolean)), 2);
-    else if (key === "provider" && ["stt", "tts"].includes(kind)) {
-      const options = (state.config.options?.[kind + "_provider"] || []).map(x => [x.id, x.label]);
-      if (kind === "stt") options.push(["fun-asr-flash-2026-06-15", "百炼 Fun-ASR Flash 短语音"]);
-      if (v && !options.some(entry => entry[0] === v)) options.push([v, v]);
-      control = selected(v, [["", "未选择"], ...options], val => set(key, val));
-    } else if (key === "provider" && kind === "image")
-      control = selected(v, ["wan2.7-image", "wan2.7-image-pro"], val => set(key, val));
-    else if (key === "provider" && kind === "omni")
-      control = selected(v, ["qwen3.8-omni-flash", "qwen3.5-omni-plus"], val => set(key, val));
-    else if (key === "size") control = selected(v, ["1024*1024", "1280*720", "720*1280", "2048*2048"],
-      val => set(key, val));
-    else if (typeof v === "number") control = h("input", {type: "number", min: 0,
-      step: key === "price_per_unit" ? "any" : 1, value: v,
-      oninput: e => { if (e.target.value !== "") set(key, Number(e.target.value)); }});
-    else control = input(v, val => set(key, val));
-    return line(typeof v === "boolean" ? "" : (names[key] || key), control);
-  }));
+function fieldPath(group, f, parent) {
+  return group.key + "." + (parent ? parent.key + "." : "") + f.key;
 }
-
-function fieldControl(group, f) {
-  const section = (state.draft[group.key] ||= {});
+function fieldControl(group, f, parent = null) {
+  const top = (state.draft[group.key] ||= {});
+  const section = parent ? (top[parent.key] ||= clone(parent.default)) : top;
   const val = section[f.key] ?? clone(f.default);
   const update = (v) => {
     section[f.key] = v;
     markDirty();
   };
-  if (group.key === "media" && f.type === "object") return mediaFields(f.key, val, update);
   if (f.widget === "kb_bindings") return kbEditor(clone(val), update);
-  if (
-    f.widget === "chat_provider" ||
-    f.widget === "embedding_provider" ||
-    f.widget === "persona"
-  )
+  if (["groups","users","group_umo","session_umo","user_id"].includes(f.widget))
+    return directoryPicker(f.widget, val, update, f.type === "array");
+  if (f.widget === "group_labels" || f.widget === "relay_groups")
+    return groupMappingEditor(val, update, f.widget === "group_labels" ? "labels" : "relay", fieldPath(group,f,parent));
+  if (f.widget?.endsWith("_provider") || f.widget === "persona")
     return optBinding(group, f, val, update);
   if (f.choices)
     return selected(
@@ -943,7 +1064,7 @@ function fieldControl(group, f) {
       3,
     );
   if (f.widget === "json" || f.type === "object" || f.type === "array") {
-    const path = group.key + "." + f.key;
+    const path = fieldPath(group, f, parent);
     const e = textarea(
       state.invalidJson[path] ?? JSON.stringify(val, null, 2),
       (v) => {
@@ -977,26 +1098,94 @@ function fieldControl(group, f) {
       "",
       "number",
     );
-    e.min = f.min;
-    e.max = f.max;
+    if (f.min !== undefined) e.min = f.min;
+    if (f.max !== undefined) e.max = f.max;
     e.step = f.type === "integer" ? 1 : "any";
+    e.required = true;
     return e;
   }
   return input(val, update);
 }
-function configSection(group, q) {
-  const fields = group.fields.filter(f => !q || [
-    group.label, group.key, f.label, f.key, `${group.key}.${f.key}`, f.description,
-  ].join(" ").toLowerCase().includes(q));
-  if (!fields.length) return null;
-  const nodes = fields.map(f => h(
-    "div",
-    { class: "field" + (f.widget === "kb_bindings" ? " wide" : "") },
+let helpCounter = 0;
+function helpTip(description) {
+  if (!description) return null;
+  const id = "field-help-" + (++helpCounter);
+  const bubble = h("span", {id, class:"help-bubble", role:"tooltip"}, description);
+  const wrapper = h("span", {class:"field-help"});
+  function place() {
+    // AstrBot can embed this view at a much narrower height/width. Keep the
+    // explanation inside the visible frame even for labels near its edges.
+    if (!trigger.getBoundingClientRect || !bubble.style) return;
+    const viewport = document.documentElement;
+    const rect = trigger.getBoundingClientRect();
+    const width = Math.min(320, viewport.clientWidth - 24);
+    Object.assign(bubble.style, {position:"fixed", width:width+"px", left:"0", top:"0"});
+    const height = bubble.getBoundingClientRect().height;
+    const below = rect.bottom + 7;
+    const top = below + height <= viewport.clientHeight - 8 ? below : Math.max(8,rect.top-height-7);
+    bubble.style.left = Math.max(8,Math.min(rect.left,viewport.clientWidth-width-8)) + "px";
+    bubble.style.top = top + "px";
+  }
+  function dismiss() {
+    wrapper.className = "field-help dismissed";
+    trigger.setAttribute("aria-expanded","false");
+  }
+  const trigger = h("button", {type:"button", class:"help-trigger", title:"查看说明",
+    "aria-label":"查看配置说明", "aria-describedby":id, "aria-expanded":"false",
+    onmouseenter: () => { if (wrapper.className !== "field-help open") wrapper.className = "field-help"; place(); },
+    onfocus: () => { if (wrapper.className !== "field-help open") wrapper.className = "field-help"; place(); },
+    onclick: () => {
+      const open = wrapper.className === "field-help open";
+      if (open) dismiss();
+      else { wrapper.className = "field-help open"; trigger.setAttribute("aria-expanded","true"); place(); }
+    },
+    onkeydown: event => {
+      if (event.key === "Escape") dismiss();
+    },
+    onblur: dismiss,
+  }, "?");
+  wrapper.append(trigger, bubble);
+  return wrapper;
+}
+function fieldRow(group, f, parent = null) {
+  const path = fieldPath(group, f, parent);
+  const wide = ["kb_bindings","group_labels","relay_groups"].includes(f.widget);
+  return h("div", {class:"field" + (wide ? " wide" : ""), "data-field": path},
     h("div", {},
-      h("div", { class: "label" }, f.label),
-      h("div", { class: "key" }, `${group.key}.${f.key}`),
-      h("div", { class: "help" }, f.description)),
-    h("div", { class: "control" }, fieldControl(group, f))));
+      h("div", {class:"field-title"}, h("span", {class:"label"}, f.label), helpTip(f.description)),
+      h("div", {class:"key"}, path),
+      f.min !== undefined ? h("div", {class:"field-range"}, "范围 " + f.min + " ～ " + f.max) : null),
+    h("div", {class:"control"}, fieldControl(group, f, parent)));
+}
+function mediaCredentialStatus(kind) {
+  const item = (state.mediaStatus?.items || []).find(x => x.kind === kind);
+  const result = h("span", {class:"help"}, item?.message || (item?.origin ? item.origin : ""));
+  return h("div", {class:"media-provider-status"}, badge(item?.status || "unknown"),
+    item?.provider ? h("span", {class:"help"}, "已保存：" + item.provider) : null,
+    item?.source ? h("span", {class:"help"}, item.source === "astrbot" ? "复用 AstrBot Provider" : "环境变量备用") : null,
+    result, btn("检测连接", () => safe(async () => {
+      if (state.dirty) throw new Error("请先保存配置，再检测已保存的 Provider。");
+      const response = await post("media/test", {kind});
+      result.textContent = label(response.probe || response.status) +
+        (response.http_status ? " · HTTP " + response.http_status : "") +
+        (response.message ? " · " + response.message : "");
+    }), "small"), helpTip("仅检查配置及固定模型列表接口的连接/鉴权，不生成图片、不消耗绘图额度；不代表模型生成实测成功。"));
+}
+function configSection(group, q) {
+  const matches = (f, parent=null) => !q || [
+    group.label, group.key, f.label, f.key, fieldPath(group,f,parent), f.description,
+  ].join(" ").toLowerCase().includes(q);
+  const nodes = [];
+  for (const f of group.fields) {
+    if (f.children?.length) {
+      const children = f.children.filter(child => matches(f) || matches(child, f));
+      if (children.length) nodes.push(h("div", {class:"config-subsection"},
+        h("div", {class:"config-subheading"}, h("h4", {}, f.label), helpTip(f.description)),
+        group.key === "media" ? mediaCredentialStatus(f.key) : null,
+        children.map(child => fieldRow(group,child,f))));
+    } else if (matches(f)) nodes.push(fieldRow(group,f));
+  }
+  if (!nodes.length) return null;
   return h("section", { class: "config-section", id: "config-section-" + group.key },
            h("h3", {}, group.label), nodes);
 }
@@ -1131,6 +1320,7 @@ function drawConfig() {
             if (!confirm("加载默认配置到草稿？保存前不会生效。")) return;
             state.draft = (await get("config/defaults")).config;
             state.invalidJson = {};
+            state.mappingDrafts = {};
             markDirty();
             drawConfig();
           }),
@@ -1161,6 +1351,7 @@ function drawConfig() {
           state.draft = clone(r.config);
           state.dirty = false;
           state.invalidJson = {};
+          state.mappingDrafts = {};
           modeText(r.config.access.mode);
           drawConfig();
           notice("已恢复，并备份被替换的配置。", "success");
@@ -2043,7 +2234,10 @@ function editStyle(r) {
 async function renderUsage(token) {
   const f = filterFor("usage");
   f.days ||= 15;
-  const res = await get("usage", { days: f.days });
+  const [res, mediaStatus] = await Promise.all([
+    get("usage", {days: f.days}),
+    get("media/status").catch(() => ({jobs: [], items: []})),
+  ]);
   if (!still(token)) return;
   const rows = res.items || [];
   const total = rows.reduce(
@@ -2108,6 +2302,12 @@ async function renderUsage(token) {
         res.media.map(row => [row.day, label(row.kind), row.provider,
           `${fmt(row.used)} ${label(row.unit)} · ${fmt(row.estimated_units)} 估算 · ${fmt(row.pending_units)} 预留`,
           `${row.success} / ${row.failed} / ${row.unknown} / ${row.cancelled}`, row.cost_cny_estimate ?? "未配置"])),
+    )] : []),
+    ...((mediaStatus.jobs || []).length ? [panel("媒体任务状态",
+      h("div", {class:"toolbar"}, h("small", {}, "执行与发送状态分开记录；失败/未知后不会自动重试。"),
+        btn("刷新任务", () => pageChange("usage"), "small")),
+      table(["任务","能力","Provider","状态","开始时间","原因"], mediaStatus.jobs.map(job =>
+        [job.job, label(job.kind), job.provider, badge(job.status), dt(job.started), label(job.reason)]))
     )] : []),
     panel(
       "每日用量明细",

@@ -464,9 +464,16 @@ def fit_knowledge_payload(data, maximum):
         return data
     out = dict(data, truncated=True)
     omitted = []
+    patch_overview = data.get("view") in ("overview", "all") and "general_total" in data
+    if patch_overview and isinstance(out.get("general"), list):
+        out["general"] = list(out["general"])
+        while len(out["general"]) > 1 and len(dump(out)) + 140 > maximum:
+            out["general"].pop()
+        if len(out["general"]) != len(data["general"]):
+            omitted.append("general")
     # Remove optional complete sections before splitting any result rows.
     for key in ("summary", "attributes", "talents", "general", "slot_note"):
-        if key in out and (key != "talents" or "abilities" in out) and len(dump(out)) > maximum:
+        if key in out and not (key == "general" and patch_overview) and (key != "talents" or "abilities" in out) and len(dump(out)) > maximum:
             del out[key]
             omitted.append(key)
     for key in ("entries", "matches", "changes", "abilities", "talents", "items", "heroes", "candidates"):
@@ -479,6 +486,10 @@ def fit_knowledge_payload(data, maximum):
                 omitted.append(key)
                 if "offset" in out and key in ("matches","changes","abilities","talents"):
                     out["next_offset"] = out["offset"] + len(out[key])
+    if patch_overview and "general" in out and len(dump(out)) + 160 > maximum:
+        del out["general"]
+        if "general" not in omitted:
+            omitted.append("general")
     for key in ("ability", "effects"):
         if isinstance(out.get(key), dict) and len(dump(out)) + 160 > maximum:
             record = dict(out[key])

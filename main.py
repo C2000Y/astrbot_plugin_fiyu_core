@@ -109,6 +109,9 @@ class FiyuCore(Star):
             "config/save": (self.api_save_config, "POST"),
             "config/restore": (self.api_restore_config, "POST"),
             "sessions": (self.api_sessions, "GET"),
+            "directory": (self.api_directory, "GET"),
+            "media/status": (self.api_media_status, "GET"),
+            "media/test": (self.api_media_test, "POST"),
             "users": (self.api_users, "GET"),
             "users/save": (self.api_save_user, "POST"),
             "users/identities": (self.api_identities, "GET"),
@@ -172,6 +175,8 @@ class FiyuCore(Star):
         except Exception:
             result["options"] = {}
         result["presets"] = PRESETS
+        from . import __version__
+        result["version"] = __version__
         return json_response(result)
 
     async def api_defaults(self):
@@ -210,7 +215,43 @@ class FiyuCore(Star):
     async def api_sessions(self):
         if not self.ready():
             return fail("插件未就绪", 503)
-        return json_response({"items": await self.engine.store.call("sessions")})
+        cfg = self.engine.config.snapshot()
+        rows = await self.engine.store.call("sessions")
+        for row in rows:
+            row["display_name"] = cfg["access"]["group_labels"].get(row["umo"]) or row.get("group_name", "")
+        return json_response({"items": rows})
+
+    async def api_directory(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        directory = await self.engine.store.call("selection_directory")
+        cfg = self.engine.config.snapshot()
+        labels = cfg["access"]["group_labels"]
+        aliases = {umo: alias for alias, umo in cfg["relay"]["group_aliases"].items()}
+        for row in directory["sessions"]:
+            row["display_name"] = labels.get(row["umo"]) or row.get("group_name") or aliases.get(row["umo"], "")
+        return json_response(directory)
+
+    async def api_media_status(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        cfg = self.engine.config.snapshot()
+        credentials = self.engine.conversation_media.credentials
+        return json_response({"items": [credentials.describe(kind, cfg) for kind in ("image", "stt", "tts", "omni")],
+                              "jobs": self.engine.media_jobs.overview()})
+
+    async def api_media_test(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        obj = await self.body()
+        kind = obj.get("kind")
+        if kind not in ("image", "stt", "tts", "omni"):
+            return fail("未知媒体能力")
+        cfg = self.engine.config.snapshot()
+        result = await self.engine.conversation_media.credentials.probe(kind, cfg)
+        self.engine.log.emit("MEDIA", "connection_probe", task=kind, status=result.get("probe","unknown"),
+                             http_status=result.get("http_status"))
+        return json_response(result)
 
     async def api_users(self):
         if not self.ready():
