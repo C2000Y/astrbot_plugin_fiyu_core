@@ -26,6 +26,10 @@ def image_text(batch):
     return " ".join(IMAGE_MARKER.sub("", p.row["text"]).strip() for p in batch).strip()
 
 
+def image_irrelevant(text):
+    return bool(re.search(r"(?:图(?:片)?(?:内容)?(?:与[^，。]{0,8})?无关|不(?:用|必|要)(?:再)?(?:看|读|分析|识别)图|忽略(?:这张|上面|前面)?图)", text))
+
+
 def needs_description(batch):
     text = image_text(batch)
     return len(text) <= 12 or (len(text) <= 36 and bool(IMAGE_RE.search(text)))
@@ -40,6 +44,8 @@ def related_images(images, batch, window):
     ids = {p.row["seq"] for p in batch}
     participants = {p.row["uid"] for p in batch}
     text = image_text(batch)
+    if image_irrelevant(text):
+        return []
     refers_to_image = bool(IMAGE_RE.search(text) or wants_ocr(batch))
     fresh = [pic for pic in images if pic.timestamp >= cutoff and pic.message <= batch[-1].row["seq"]]
     relevant = [pic for pic in fresh if pic.message in ids or (refers_to_image and pic.sender in participants)]

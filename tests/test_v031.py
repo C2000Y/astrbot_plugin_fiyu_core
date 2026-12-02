@@ -410,7 +410,7 @@ class DirectoryUpgradeTests(TestCase):
                 db.execute("PRAGMA user_version=4")
             upgraded=Store(path)
             with upgraded.connection() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 7)
                 self.assertEqual(tuple(db.execute("SELECT * FROM messages ORDER BY seq").fetchall()),old)
             upgraded.session({**first,"group_name":"测试一群"})
             upgraded.session({**second,"group_name":"测试二群"})

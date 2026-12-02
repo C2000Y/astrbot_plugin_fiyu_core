@@ -61,6 +61,7 @@ class MediaTests(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.engine.stop)
         self.engine.running = True
         self.cfg = self.engine.config.snapshot()
+        self.cfg["decision"]["attention_merge_seconds"] = 0
         self.cfg["access"].update(mode="active", allowed_groups=["g1", "g2"])
         self.cfg["decision"].update(ordinary_check_probability=0.0, merge_wait_seconds=0.02,
                                     merge_max_wait_seconds=0.1, unsolicited_gap_seconds=0)

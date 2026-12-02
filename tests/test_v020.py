@@ -262,6 +262,7 @@ class DevelopmentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM habit_observations").fetchone()[0],0)
 
     async def test_habit_learning_reuses_existing_batch_and_consent(self):
+        self.update("memory",pause_experimental_learning=False)
         t=now()
         a=self.ingest(self.group,"alice","晚上玩Dota","a",ts=t-4*86400)
         self.authorize_habit(self.group,"alice",t-5*86400)
@@ -383,7 +384,8 @@ class DevelopmentTests(unittest.IsolatedAsyncioTestCase):
         await self.e.on_event(event("stop","别说了",uid="alice"))
         await self.idle()
         self.assertEqual(len(self.host.sent),1)
-        self.assertEqual(len(self.host.calls),1)
+        # Other speakers cannot interrupt; the whole-group window may still judge their new message.
+        self.assertEqual(len([c for c in self.host.calls if c["provider"]=="chat"]),1)
         rows=self.e.store.context(self.group["scope"],20)
         self.assertEqual(len([r for r in rows if r["bot"]]),1)
 

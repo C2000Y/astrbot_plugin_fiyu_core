@@ -181,7 +181,7 @@ const configSubblocks = {
     { id: "persona_core", title: "宿主人格与长期规则", desc: "绑定或跟随 AstrBot 人格，维护名字别名与管理员长期规则",
       fields: ["persona_id", "fallback_prompt", "extra_prompt", "names"] },
     { id: "persona_context", title: "短期上下文与留存", desc: "控制回复读取的近期消息窗口与原文保留策略",
-      fields: ["context_messages", "context_chars", "raw_retention_days", "raw_max_per_scope"] },
+      fields: ["context_messages", "context_chars", "raw_retention_days", "raw_max_per_scope", "history_enabled", "history_cache_mb"] },
   ],
   social: [
     { id: "social_style", title: "人格与场景表达", desc: "设置场景化文风规范、关注话题及正反表达示例",
@@ -203,7 +203,7 @@ const configSubblocks = {
       fields: ["dynamic_enabled", "dynamic_short_seconds", "dynamic_window_seconds", "dynamic_busy_rate",
                "dynamic_busy_speakers", "dynamic_min_probability", "dynamic_max_probability", "dynamic_recovery_seconds"] },
     { id: "decision_limits", title: "插话密度与限频保护", desc: "限制普通插话间隔、窗口密度、续聊优先及硬限频",
-      fields: ["continuation_seconds", "unsolicited_window_seconds", "max_unsolicited_replies",
+      fields: ["continuation_seconds", "attention_merge_seconds", "unsolicited_window_seconds", "max_unsolicited_replies",
                "unsolicited_gap_seconds", "max_replies_per_minute", "stale_seconds"] },
   ],
   reply: [
@@ -227,7 +227,7 @@ const configSubblocks = {
   memory: [
     { id: "memory_extract", title: "记忆提取与捕获", desc: "控制批量语义提取节奏、置信度下限及私聊长期记忆开关",
       fields: ["enabled", "batch_messages", "batch_chars", "flush_minutes", "explicit_immediate",
-               "minimum_confidence", "capture_private"] },
+               "minimum_confidence", "capture_private", "pause_experimental_learning"] },
     { id: "memory_lifecycle", title: "清晰度与归档周期", desc: "管理核心事实、重要经历、普通琐事与临时约定的留存周期",
       fields: ["core_blur_after_days", "important_threshold", "experience_clear_days", "experience_fuzzy_days",
                "experience_archive_days", "ordinary_days", "ordinary_archive_days", "default_task_days"] },
@@ -262,6 +262,8 @@ const configSubblocks = {
       fields: ["kb_enabled", "kb_bindings", "kb_top_k"] },
   ],
   dota: [
+    { id: "dota_quota", title: "OpenDota 配额与高分抽样", desc: "所有 OpenDota 请求共用配额；后台每小时目标10场，遇429或缺字段保留缓存并暂停。",
+      fields: ["api_minute_limit", "api_hour_limit", "api_day_limit", "background_hour_percent", "foreground_reserve_percent", "query_request_limit", "sample_enabled", "sample_hourly_matches", "sample_min_rank", "sample_days"] },
     { id: "dota_sync", title: "Dota 2 统计与同步", desc: "配置每日胜率/周统计/对阵自动同步、旧快照复用与网络超时",
       fields: ["enabled", "auto_sync", "sync_hour", "existing_snapshots_dir", "existing_catalog_md",
                "default_rank", "rank_labels", "snapshot_retention_days", "detail_ttl_hours", "network_timeout"] },
@@ -804,6 +806,17 @@ async function renderOverview(token) {
       entry.observed_at ? " · " + entry.observed_at.replace("T", " ") : "",
       entry.stale ? "（缓存已过期）" : "",
       entry.reason ? " · " + entry.reason : "")),
+    s.opendota_quota?.windows ? table(["OpenDota 窗口", "已请求 / 本地上限", "后台", "即时", "服务端剩余"],
+      Object.entries(s.opendota_quota.windows).map(([key,value])=>[
+        ({minute:"滚动一分钟",hour:"滚动一小时",day:"滚动24小时"})[key],`${fmt(value.used)} / ${fmt(value.limit)}`,
+        fmt(value.background),fmt(value.foreground),
+        s.opendota_quota.server?.["remaining_"+key]?.[1]>Date.now()/1000?s.opendota_quota.server["remaining_"+key][0]:"未获取"])) : null,
+    s.opendota_quota?.server?.paused_until > Date.now()/1000
+      ? h("p",{class:"help"},"接口冷却至 "+dt(s.opendota_quota.server.paused_until)) : null,
+    s.dota_public ? h("p",{class:"help"},`高分抽样 ${fmt(s.dota_public.count)} 场 · 含分路 ${fmt(s.dota_public.parsed_lane_matches)} 场 · 含购买记录 ${fmt(s.dota_public.purchase_matches)} 场`,
+      h("div",{},"最近采样："+(s.dota_public.checked_at||"尚未采样")),
+      s.dota_public.last_note?h("div",{},s.dota_public.last_note):null,
+      s.dota_public.last_error?h("div",{},"采样暂停："+s.dota_public.last_error):null) : null,
     h(
       "p",
       {},
@@ -820,6 +833,7 @@ async function renderOverview(token) {
       dotaEnabled ? actionBtn("同步 Dota 统计", "dota_sync") : null,
       dotaEnabled ? actionBtn("同步 Dota 版本资料", "dota_knowledge") : null,
       dotaEnabled ? actionBtn("检测 OpenDota 样本来源", "dota_sample_probe") : null,
+      dotaEnabled ? actionBtn("采集本小时高分样本", "dota_public_collect") : null,
       actionBtn("检查余额", "balance_check"),
     ),
     h(
@@ -856,6 +870,16 @@ async function renderOverview(token) {
       table(["会话", "活动档位", "有效采样率", "近期发言人数"],
         s.decision_activity.map(x => [scopeName(x.scope), label(x.activity), `${(100 * x.probability).toFixed(1)}%`, fmt(x.speakers)])),
     )] : []),
+    panel("今日读空气消耗",table(["判断来源","调用","输入","缓存输入","输出","回复","失败","估算调用"],
+      Object.entries(s.decision_usage||{}).map(([mode,v])=>[
+        ({attention:"全群续聊关注",sampled:"普通采样",named:"名字触发"})[mode]||mode,
+        fmt(v.calls),fmt(v.input_other),fmt(v.input_cached),fmt(v.output),fmt(v.replies),fmt(v.failed),fmt(v.estimated_calls)])),
+      h("p",{class:"help"},"按供应商用量记录；未返回用量时标记估算。关注窗口内合并新消息后才判断，自动回复不延长窗口。")),
+    ...(s.chat_history ? [panel("聊天档案与记忆进度",
+      h("p",{},`保留 ${fmt(s.chat_history.days)} 天 · 附件 ${fmt(s.chat_history.assets)} 个 · 图片 ${(Number(s.chat_history.bytes||0)/1048576).toFixed(1)} / ${fmt(s.chat_history.cap_mb)} MB`),
+      h("p",{class:"help"},"聊天档案可按需回查；容量与每会话条数上限可能提前清理。语音/视频仅保留实际理解结果，未触发则为占位符。"),
+      table(["会话","类型","待提取条数","最早待提取"],(s.chat_history.memory_pending||[]).map(x=>[
+        scopeName(x.scope),x.kind==="private"?"私聊":"群聊",fmt(x.pending),dt(x.oldest)])))] : []),
 
     panel(
       "数据维护",
@@ -2073,7 +2097,8 @@ function identityCard(r, selectedScope) {
     h("div",{class:"identity-member-heading"},h("strong",{},membershipName(m)),
       badge(m.blocked?"该会话已屏蔽":"该会话允许",m.blocked?"bad":"good")),
     h("div",{class:"help"},"平台昵称："+(m.name||"—")+" · 称呼："+(m.display_name||r.display_name||m.name||"—")),
-    h("div",{class:"help"},(m.platform||"")+" · "+m.uid+" · "+m.ref+" · 互动 "+fmt(m.interactions)+" 次 · "+(m.habit_opt_in?"习惯已授权":"习惯未授权")),
+    h("div",{class:"help"},(m.platform||"")+" · 互动 "+fmt(m.interactions)+" 次"),
+    h("details",{class:"help"},h("summary",{},"账号标识"),h("div",{class:"mono"},m.uid+" · "+m.ref)),
     (m.custom_aliases||[]).length?h("div",{class:"help"},"专属别名："+m.custom_aliases.join("、")):null,
     m.note?h("div",{class:"identity-member-note"},m.note):null,
     h("div",{class:"actions"},
@@ -2120,9 +2145,8 @@ function identityCard(r, selectedScope) {
     h("div",{class:"identity-summary"},
       h("div",{class:"identity-person"},
         h("strong",{},r.display_name||(r.name!==r.identity_id?r.name:"未提供昵称")),
-        h("div",{class:"help mono"},"ID："+r.uid),
         bound.length?badge((bound.length+1)+" 个已关联账号","good"):null,
-        h("div",{class:"help"},r.platform_id||r.platform||""),
+        h("div",{class:"help"},r.platform||""),
         aliases.length?h("div",{class:"help",title:aliases.join("、")},"别名："+aliases.slice(0,6).join("、")+(aliases.length>6?"…":"")):null),
       h("div",{class:"identity-scope-count"},
         badge(fmt(r.membership_count??total)+" 个会话"),
@@ -2130,7 +2154,7 @@ function identityCard(r, selectedScope) {
         badge(count===0?"无会话屏蔽":count===total?"全部会话屏蔽":"部分会话屏蔽",count===0?"good":count===total?"bad":"warn")),
       h("div",{class:"identity-relations"},(r.relationships||[]).map(rel=>h("div",{class:"identity-relation"},
         h("div",{},h("strong",{},rel.persona||"默认人格")," · ",badge(rel.familiarity||"初识")),
-        h("div",{class:"help"},"好感度 "+fmt(rel.affinity)+" · 累计 "+fmt(rel.interactions)+" 次 · 近7天 "+fmt(rel.recent_interactions)+" 次")))),
+        h("div",{class:"help"},"累计 "+fmt(rel.interactions)+" 次 · 近7天 "+fmt(rel.recent_interactions)+" 次")))),
       h("div",{class:"actions identity-actions"},
         btn("编辑档案",()=>editGlobalUser(r),"primary small"),toggle,
         btn("关联记忆",()=>{const f=filterFor("memory");Object.assign(f,{scope:"",q:r.identity_id,kind:"",state:"",offset:0});pageChange("memory");},"small"))),
@@ -2448,7 +2472,7 @@ async function renderMemory(token) {
       h("strong", {}, r.title),
       h("div", { class: "help" }, r.subject === "group" ? "该会话公共事实/事件" : r.subject_name || r.subject),
       ...(r.participants || []).map((p) => h("div", { class: "help identity-detail" },
-        `${p.display_name || p.common_display_name || (p.ref===r.subject?r.subject_name:p.name) || p.ref} · ${p.uid}`)),
+        `${p.display_name || p.common_display_name || (p.ref===r.subject?r.subject_name:p.name) || "未提供昵称"}`)),
       h("div", { class: "help" }, scopeName(r.scope)),
     ),
     h(
@@ -2459,7 +2483,7 @@ async function renderMemory(token) {
       badge(r.clarity),
       r.pinned ? badge("置顶", "good") : null,
     ),
-    r.visible_text,
+    r.display_text || r.visible_text,
     `${r.importance} / ${Number(r.confidence).toFixed(2)}`,
     dt(r.updated),
     h(

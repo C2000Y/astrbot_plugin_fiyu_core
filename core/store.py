@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import shutil
 import tempfile
@@ -19,7 +20,7 @@ from .personality import legacy_title, legacy_reference, replace_legacy, familia
 KINDS = ("core", "profile", "experience", "ordinary", "temporary", "habit")
 STATES = ("active", "archived", "expired")
 CLARITY_ORDER = {"vivid": 0, "clear": 1, "fuzzy": 2, "trace": 3}
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 DDL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -59,6 +60,15 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS msg_scope_seq ON messages(scope,seq);
 CREATE INDEX IF NOT EXISTS msg_pending_mem ON messages(memory_done,scope,seq);
 CREATE INDEX IF NOT EXISTS msg_pending_style ON messages(style_done,scope,seq);
+CREATE TABLE IF NOT EXISTS chat_assets (
+ scope TEXT NOT NULL, asset_id TEXT NOT NULL, message INTEGER NOT NULL,
+ uid TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, ts REAL NOT NULL,
+ path TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+ status TEXT NOT NULL DEFAULT 'placeholder', caption TEXT NOT NULL DEFAULT '',
+ observation_type TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(scope,asset_id), FOREIGN KEY(message) REFERENCES messages(seq) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS asset_scope_message ON chat_assets(scope,message);
 CREATE TABLE IF NOT EXISTS memories (
  id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, subject TEXT NOT NULL,
  kind TEXT NOT NULL, topic_key TEXT NOT NULL, title TEXT NOT NULL,
@@ -294,15 +304,15 @@ class Store:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION):
                 raise ValueError(f"不支持的 Fiyu 数据库版本：{version}")
             db.execute("PRAGMA journal_mode=WAL")
-            if version in (1, 2, 3, 4, 5):
+            if version in (1, 2, 3, 4, 5, 6):
                 # Snapshot committed pages, including WAL. Failure stops the upgrade.
                 backup_dir = path.parent / "upgrade_backups"
                 backup_dir.mkdir(exist_ok=True)
-                prefix = {1:"v0.1.0-",2:"v0.1.2-",3:"v0.2.0-",4:"v0.3.4-",5:"v0.3.5-"}[version]
-                tag = "v0.3.6" if version == 5 else ("v0.3.5" if version == 4 else "v0.2.1")
+                prefix = {1:"v0.1.0-",2:"v0.1.2-",3:"v0.2.0-",4:"v0.3.4-",5:"v0.3.5-",6:"v0.3.6-"}[version]
+                tag = "v0.3.7" if version == 6 else ("v0.3.6" if version == 5 else ("v0.3.5" if version == 4 else "v0.2.1"))
                 folder = Path(tempfile.mkdtemp(prefix=prefix, dir=backup_dir))
                 with closing(sqlite3.connect(folder / f"fiyu-before-{tag}.sqlite3")) as backup:
                     db.backup(backup)
@@ -967,7 +977,7 @@ class Store:
                     "change": pending["change_note"],
                     "source_ids": [s["id"] for s in sources],
                 })
-            first = dec["first_impression"] or pending.get("first_impression", "")
+            first = pending.get("first_impression", "")
         self.save_identity_profile(
             gid, persona, pending["summary"], sources, expected,
             card=pending.get("card") or {}, first_impression=first,
@@ -1662,8 +1672,27 @@ class Store:
             self._attach_memory_people(db, result, admin=True)
         for r in result:
             r["visible_text"] = visible_text(r)
+            names={p["ref"]:compact_person(p)["name"] for p in r.get("participants",[])}
+            # Presentation only: retain original evidence text for editing and export.
+            r["display_text"] = re.sub(r"(?<![A-Za-z0-9])U[0-9a-f]{8,32}(?![A-Za-z0-9])",
+                lambda m:names.get(m[0],"某位群友"),r["visible_text"],flags=re.I)
             r["source_ids"] = json.loads(r["source_ids"])
             r["evidence"] = json.loads(r["evidence"])
+        return result
+
+    def record_decision_usage(self,scope,mode,*,input_other=0,input_cached=0,output=0,estimated=False,failed=False):
+        with self.connection() as db:
+            for key,value in {"calls":1,"input_other":input_other,"input_cached":input_cached,
+                              "output":output,"estimated_calls":int(estimated),"failed":int(failed)}.items():
+                if value:
+                    self._count_event(db,scope,"decision_"+mode+"_"+key,int(value))
+
+    def decision_usage(self):
+        with self.connection() as db:
+            result={}
+            for r in db.execute("SELECT kind,SUM(n) n FROM daily_events WHERE day=? AND kind LIKE 'decision_%' GROUP BY kind",(day_key(),)):
+                mode,key=r["kind"].removeprefix("decision_").split("_",1)
+                result.setdefault(mode,{})[key]=r["n"]
         return result
 
     def _attach_memory_people(self, db, rows, *, admin=False):

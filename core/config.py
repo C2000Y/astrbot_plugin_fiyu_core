@@ -177,11 +177,13 @@ SCHEMA = [
             field(
                 "raw_max_per_scope",
                 "每会话短期消息上限",
-                2000,
+                20000,
                 "超限清除最老的消息；注意学习积压。",
                 low=200,
                 high=30000,
             ),
+            field("history_enabled", "启用聊天档案与回查", True, "保存已接管会话的文字与附件索引；回查遵守原会话权限。"),
+            field("history_cache_mb", "聊天图片缓存上限（MB）", 512, "超出容量提前清理旧图，仍显示占位符。", low=16, high=4096),
         ],
     },
     {
@@ -382,12 +384,13 @@ SCHEMA = [
             ),
             field(
                 "continuation_seconds",
-                "续聊窗口（秒）",
+                "全群续聊关注窗口（秒）",
                 105,
-                "最近与肥鱼交谈的用户提高进入判断优先级。",
+                "固定窗口内合并新消息交给读空气模型判断整个群聊；被动回复不续期。0关闭。仍遵守插话限频。",
                 low=0,
                 high=600,
             ),
+            field("attention_merge_seconds", "续聊消息合并等待（秒）", 2.5, "关注窗口内等待补充文字，最长合并6秒；无新消息不调用模型。", low=0, high=6),
             field(
                 "unsolicited_window_seconds",
                 "普通插话统计窗口（秒）",
@@ -584,8 +587,9 @@ SCHEMA = [
                 30,
                 "低活跃群也有机会形成记忆。",
                 low=5,
-                high=720,
+                high=1440,
             ),
+            field("pause_experimental_learning", "暂停自主/表达学习与习惯归纳", True, "暂停实验性自动研究、群表达学习和习惯归纳；普通群聊及私聊记忆继续运行。"),
             field(
                 "explicit_immediate",
                 "明确记住请求优先",
@@ -857,6 +861,16 @@ SCHEMA = [
         "key": "dota",
         "label": "Dota 2 数据工具",
         "fields": [
+            field("api_minute_limit", "OpenDota 每分钟请求上限", 40, "本地保守上限，结合服务端剩余额度取严格限制。", low=1, high=300),
+            field("api_hour_limit", "OpenDota 每小时请求上限", 60, "后台与即时查询合计；按实际账户额度调整，不是服务端配额声明。", low=1, high=10000),
+            field("api_day_limit", "OpenDota 每24小时请求上限", 2000, "滚动24小时记账，重启不重置；服务端日剩余额度另外约束。", low=1, high=100000),
+            field("background_hour_percent", "后台每小时额度占比上限（%）", 30, "后台抽样和自动同步共用此上限。", low=0, high=100),
+            field("foreground_reserve_percent", "即时查询预留比例（%）", 50, "后台最多使用未预留部分；不会重复扣减请求计数。", low=0, high=100),
+            field("query_request_limit", "每次工具查询外部请求上限", 5, "只统计实际发出的 OpenDota 请求，缓存命中不扣次数。", low=1, high=20),
+            field("sample_enabled", "采集高分局样本", True, "每小时渐进收集，额度不足时暂停。无模型费用。"),
+            field("sample_hourly_matches", "每小时目标明细数", 10, "目标而非保证，失败与重复不强行补抓。", low=0, high=30),
+            field("sample_min_rank", "样本最低平均段位编号", 70, "OpenDota 原始段位编号；列表按平均段位筛选。", low=10, high=80),
+            field("sample_days", "比赛样本保留天数", 30, "本地统计标明版本和样本量。", low=1, high=90),
             field(
                 "enabled",
                 "启用 Dota 2",

@@ -141,7 +141,9 @@ def session_assets(state, target, cfg, people, described_ids=()):
     """Build a bounded, scope-isolated index of recent real session assets for the chat model."""
     blocked = {p["uid"] for p in people if p["blocked"]} | set(cfg["access"]["blocked_users"])
     ref_by_uid = {p["uid"]: p["ref"] for p in people}
-    img_window = max(cfg["reply"]["image_lookback_seconds"], cfg["media"]["reference_seconds"])
+    intent = target.info.get("media_intent")
+    img_window = (cfg["media"]["reference_seconds"] if intent and intent.kind == "image"
+                  else cfg["reply"]["image_lookback_seconds"])
     now_ts = now()
     latest_seq = target.row["seq"]
     described = set(described_ids)

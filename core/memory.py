@@ -75,7 +75,7 @@ def model_memory_rows(rows, cfg, blocked):
         people = row["participants"]
         if any(p["blocked"] or p["uid"] in blocked for p in people):
             continue
-        if row["kind"] == "habit" and not cfg["habits"]["enabled"]:
+        if row["kind"] == "habit" and (not cfg["habits"]["enabled"] or cfg["memory"]["pause_experimental_learning"]):
             continue
         r = dict(row)
         fields = ("title", "full_text", "gist", "trace")
@@ -216,6 +216,7 @@ MEMORY_SYSTEM = """你负责为聊天角色提取长期记忆，不是聊天回�
 core=姓名、生日、明确要求长久记住的稳定事实；profile=本人陈述的长期爱好、称呼、职业等；experience=确实发生的重要互动；ordinary=少量近期普通经历；temporary=将来约定或短期状态。
 群聊涉及个人的稳定事实必须由本人发言支持，用输入中的 speaker 代号作为 subject；共同群内事件可用 group。不得把其他人转述当成本人事实。speaker 是稳定身份，昵称随时可能变化。participants 列出与这条记忆确实相关的人物代号，只能来自所选证据的 speaker、mentioned、quoted 或 named_candidates.ref。named_candidates 是本会话唯一昵称匹配到的可能人物，必须结合证据语义判断，不确定时不关联；不要把无关的聊天者列入。主体个人自动关联，不必重复列出。
 区分事件本身与人物偏好；不要因一句今天吃火锅就确定喜欢火锅。反复证据可以归纳但注明不确定。不要推断敏感属性。机器人发言不能作为证明人物事实的唯一来源。
+优先按实际话题和交流事件组织共同记忆，而非按每个人分别拆碎：邀请、回应、讨论结论用一条 experience 或 temporary，subject=group，关联真实参与者并引用各方实际证据。仅同时发言不等于共同参与；各说各话则分别提取有价值个人事实。不为每句闲聊强行生成条目。保留谁邀请、谁同意、谁拒绝及事件时间，不把拒绝者算为参加者。
 full 是有证据的完整记忆，gist 语义压缩（重要的主旨不丢失，日期可概括到月），trace 是更简短的事件印象。三者禁止新增细节。core/profile 的 key 稳定，例如 birthday、favorite_hero，修正使用同一 key；不同经历使用不同事件 key。明确新事实或本人纠正旧事实才设 confirmed_update=true。临时事项提供 ISO 时间 valid_until，未知为 null。importance 0-100 表示事件意义，不是时效。confidence 0-1。每条 source_ids 必须引用本批实际消息编号。只输出合法 JSON，不输出解释：
 {"memories":[{"subject":"U... 或 group","participants":["U..."],"kind":"core|profile|experience|ordinary|temporary","key":"稳定主题键","title":"简短标题","full":"完整事实","gist":"语义要旨","trace":"最短印象","importance":80,"confidence":0.95,"source_ids":[123],"confirmed_update":false,"valid_until":null}],"affinity":[{"subject":"U...","delta":1,"source_ids":[123]}]}
 好感度仅根据确实发生的友好或明显不友好互动，每人每批最多 ±2，其余不变；绝不根据敏感特征打分。没有值得记住的信息时返回空数组。最多12条记忆。"""
@@ -626,7 +627,7 @@ class MemoryService:
                         str(settings["max_new_per_batch"]) + " 条。严格模式只保留群独有含义、反复玩梗和独特表达。")
                     if module == "memory":
                         system += "\n不要把机器人/API/插件的临时可用性、媒体测试、调用失败、配置调试或系统故障提取为长期人物记忆。只保存真正有关人的、可持续的事实或共同经历。若候选仅是临时运维状态，标为 record_type=operational（会被拒绝）；没有稳定事实就返回空。"
-                    if module == "memory" and meta["kind"] == "group" and cfg["habits"]["enabled"]:
+                    if module == "memory" and meta["kind"] == "group" and cfg["habits"]["enabled"] and not cfg["memory"]["pause_experimental_learning"]:
                         eligible = {p["ref"]: p["habit_since"] for p in people if p.get("habit_opt_in")
                                     and not p["blocked"] and p["uid"] not in blocked}
                         eligible_ids = sorted({r["ref"] for r in safe if not r["bot"] and r["ref"] in eligible
@@ -654,7 +655,7 @@ class MemoryService:
                         if not cfg["learning"]["affinity_enabled"]:
                             changes = []
                         live = self.config.snapshot()
-                        observations = normalize_habits(data, safe, people, live) if meta["kind"] == "group" else []
+                        observations = normalize_habits(data, safe, people, live) if meta["kind"] == "group" and not live["memory"]["pause_experimental_learning"] else []
                         if (live["access"]["mode"] != "active" or not live["memory"]["enabled"] or not allowed(meta, live)
                             or meta["kind"]=="private" and (not live["memory"]["capture_private"]
                                 or not private_whitelisted(meta,live))):

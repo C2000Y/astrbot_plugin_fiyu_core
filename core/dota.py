@@ -16,6 +16,8 @@ from .dota_details import (PATCH, ATTRIBUTES, NUM_FIELDS, ability_type, filter_m
 from .dota_knowledge import (KnowledgeStore, api_rows, latest_patch, patch_key,
                              patch_history, validate_detail, validate_roster)
 from .dota_matches import DotaMatches, PATCHES
+from .dota_public import PublicSamples, PUBLIC_MATCHES
+from .opendota_quota import OpenDotaQuota
 from .research_sources import HTTPFailure, PRO_LIST
 from .util import (
     atomic_json,
@@ -641,6 +643,8 @@ class DotaService:
         self.sync_state = self._load_sync_state()
         self.knowledge = KnowledgeStore(self, root / "knowledge", log)
         self.matches = DotaMatches(root, lambda url, cfg: self._fetch(url, cfg), log)
+        self.quota = OpenDotaQuota(root)
+        self.public_samples = PublicSamples(root, lambda url,cfg:self._fetch(url,cfg), log)
 
     def _load_sync_state(self):
         try:
@@ -848,6 +852,11 @@ class DotaService:
         return {"state": self._sync_overview(states), "sources": states}
 
     async def _fetch(self, url, cfg):
+        if url.startswith("https://api.opendota.com/api/"):
+            return await self.quota.fetch(url, cfg, lambda:self._request(url,cfg))
+        return await self._request(url,cfg)
+
+    async def _request(self, url, cfg):
         # Only fixed Valve/OpenDota endpoints, never a model-supplied URL or credential.
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=cfg["network_timeout"])
@@ -857,6 +866,8 @@ class DotaService:
                 allow_redirects=False,
                 headers={"User-Agent": "FiyuCore/0.1 (Dota data reader)"},
             ) as response:
+                if url.startswith("https://api.opendota.com/api/"):
+                    await asyncio.to_thread(self.quota.observe, response.status, dict(getattr(response,"headers",{})))
                 if response.status != 200:
                     raise HTTPFailure(response.status)
                 data = bytearray()
@@ -865,7 +876,7 @@ class DotaService:
                     if len(data) > 32 * 1024 * 1024:
                         raise InvalidStatsFormat("接口数据过大")
                 result = json.loads(data)
-                list_endpoint = url in (PUBLIC_STATS_URL, PRO_LIST, PATCHES) or bool(re.fullmatch(
+                list_endpoint = url in (PUBLIC_STATS_URL, PRO_LIST, PATCHES, PUBLIC_MATCHES) or bool(re.fullmatch(
                     r"https://api\.opendota\.com/api/heroes/[1-9]\d{0,3}/matches", url
                 ))
                 if not isinstance(result, list if list_endpoint else dict):
@@ -1342,6 +1353,22 @@ class DotaService:
         return await self.matches.item_builds(cfg, {
             "id": row["id"], "name": row["display"], "english": row["english"],
         }, **options)
+
+    async def public_lane_stats(self, cfg, *, hero="", **options):
+        current = await self.latest(cfg, source="public") or await self.latest(cfg)
+        if current:
+            index = current.index
+        else:
+            catalog = await self.catalog(cfg)
+            if not catalog or not catalog.get("heroes"):
+                return {"error":"没有已校验的英雄名单"}
+            index = AliasIndex(catalog["heroes"], self.aliases["heroes"])
+        if hero:
+            row, error = index.resolve(hero)
+            if error:
+                return error
+            options["hero_id"] = row["id"]
+        return self.public_samples.query(cfg,index,**options)
 
     async def catalog(self, cfg):
         async with self.catalog_lock:

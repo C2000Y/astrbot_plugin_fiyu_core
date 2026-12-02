@@ -109,6 +109,10 @@ def parse_card_response(raw_text, sources, existing=None):
         cited = list(sources)
     if not cited:
         raise ValueError("认知卡缺少有效来源记忆引用")
+    # Any carried-forward content still depends on every original citation.
+    if existing:
+        old_ids = {s["id"] for s in existing.get("source_ids", [])}
+        cited = list({s["id"]: s for s in [*cited, *sources] if s["id"] in old_ids or s in cited}.values())
     summary = _clean_text(data.get("summary"), 1200)
     facts = _clean_list(data.get("facts"), 180, 12)
     interests = _clean_list(data.get("interests"), 80, 10)
@@ -175,6 +179,11 @@ class CognitionService:
         ]
         if not sources:
             raise ValueError("没有可用的有效个人记忆，暂不生成认知卡")
+        live_refs = {(s["id"], s["revision"]) for s in sources}
+        # Rebuild rather than showing stale prose/first impressions to the model.
+        if existing and (not existing.get("source_ids") or any(
+                (s["id"], s["revision"]) not in live_refs for s in existing["source_ids"])):
+            existing = None
         payload = {
             "time": stamp(),
             "persona": persona,

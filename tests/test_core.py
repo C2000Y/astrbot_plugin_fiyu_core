@@ -1066,6 +1066,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         )
         cfg["decision"].update(
             merge_wait_seconds=0.08,
+            attention_merge_seconds=0,
             merge_max_wait_seconds=0.16,
             ordinary_check_probability=1.0,
             unsolicited_gap_seconds=0,

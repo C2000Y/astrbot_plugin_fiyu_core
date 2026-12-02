@@ -9,6 +9,9 @@ from .dota import fit_stats_payload
 from .dota_details import EFFECTS, fit_knowledge_payload
 from .dota_query import RANK_METRICS, TREND_METRICS
 from .memory import fit_recall_payload, normalize_proposals
+from .chat_history import ChatHistory
+from .vision import image_irrelevant
+from .opendota_quota import request_scope
 from .tool_contracts import DeferredAction
 from .util import clean, dump, now, unsafe_secret
 
@@ -85,6 +88,7 @@ class ToolRouter:
         self.research = research
         self.actions = actions
         self.image_inspector = image_inspector
+        self.history = ChatHistory(store)
 
     @property
     def dota(self):
@@ -110,6 +114,16 @@ class ToolRouter:
         if not trusted_features(meta,cfg):
             return []
         specs = []
+        if cfg["persona"]["history_enabled"]:
+            specs.append(tool("search_chat_history", "按需要回查当前会话保留的原始聊天，默认7天。可查共同交流、私聊本会话和图片编号；不跨群或跨平台泄露原文。先搜索，需原文时用 message_id 展开；before 翻页。",
+                {"query":prop("关键词，空为最近消息",maxLength=240),
+                 "who":prop("稳定 speaker 代号、昵称或 current；空为全会话",maxLength=80),
+                 "from_time":prop("ISO 起始日期时间",maxLength=32),"to_time":prop("ISO 截止日期时间",maxLength=32),
+                 "before":prop("只返回该消息编号之前的记录","integer",minimum=1),
+                 "message_id":prop("展开指定消息原文与附件","integer",minimum=1),
+                 "asset_id":prop("展开指定附件的历史转写或观察，如aud-12-1；不触发模型理解",pattern="^(img|aud|vid)-[1-9][0-9]*-[1-9][0-9]*$",maxLength=48),
+                 "text_offset":prop("按next_text_offset续读正文或指定附件观察，从0开始","integer",minimum=0,maximum=40000),
+                 "limit":prop("每页条数","integer",minimum=1,maximum=20)}))
         if cfg["memory"]["enabled"]:
             specs.append(
                 tool(
@@ -197,6 +211,13 @@ class ToolRouter:
                 )
             )
         if cfg["dota"]["enabled"]:
+            specs.append(tool("query_dota_lane_sample", "查询本地定时收集的高分公开对局：按分路统计英雄胜率/选取占比，或指定英雄的物品关联胜率。中单问答先查lane=2。样本不足必须说明；分路不等于1至5号位，装备结果不是完整路线。此工具只读缓存。",
+                {"hero":prop("可选英雄名称或别名",maxLength=80),
+                 "lane":prop("0全部分路、1优势路、2中路、3劣势路、4野区；英雄默认中路，装备默认全部","integer",minimum=0,maximum=4),
+                 "items":prop("查该英雄的物品关联胜率；需要提供hero","boolean"),
+                 "min_games":prop("最少有效对局数，默认5","integer",minimum=1,maximum=10000),
+                 "patch_id":prop("具体OpenDota补丁编号，省略为样本内最新补丁","integer",minimum=0,maximum=10000),
+                 "limit":LIMIT}))
             specs.extend(
                 [
                     tool(
@@ -347,16 +368,16 @@ class ToolRouter:
                 )
             )
         available_images = meta.get("available_image_assets") or ()
-        if (self.image_inspector and available_images and cfg["reply"]["image_enabled"]
-                and cfg["models"]["vision_provider"]):
+        if (self.image_inspector and (available_images or cfg["persona"]["history_enabled"]) and cfg["reply"]["image_enabled"]
+                and cfg["models"]["vision_provider"] and not image_irrelevant(meta.get("media_user_text", ""))):
             specs.append(
                 tool(
                     "inspect_image",
-                    "按 recent_assets 中的真实图片编号回看本会话近期图片。优先复用已有有效描述，不重复付费识图；需要细节或读图文字时再请求视觉/OCR。禁止传入任意 URL 或文件路径。",
+                    "按 recent_assets 或 search_chat_history 返回的真实图片编号回看当前会话图片。历史图片受保留时间、容量和权限限制，缺失不得猜测；仅在当前问题需要图片时调用。禁止传入 URL 或文件路径。",
                     {
                         "asset_ids": {
                             "type": "array",
-                            "items": {"type": "string", "enum": list(available_images)[:16]},
+                            "items": {"type": "string", "pattern": "^img-[1-9][0-9]*-[1-9][0-9]*$", "maxLength":48},
                             "minItems": 1,
                             "maxItems": min(4, max(1, cfg["reply"]["images_per_reply"])),
                             "uniqueItems": True,
@@ -374,6 +395,15 @@ class ToolRouter:
         return specs
 
     async def _call(self, name, args, meta, cfg, event, current, batch):
+        if name == "query_dota_lane_sample":
+            if args.get("items") and not args.get("hero"):
+                return {"error":"查询装备关联胜率需要指定英雄"}
+            return await self.dota.public_lane_stats(cfg["dota"], **args)
+        if name == "search_chat_history":
+            options = dict(args)
+            if options.get("who") == "current":
+                options["who"] = current
+            return await asyncio.to_thread(self.history.search, meta["scope"], cfg, **options)
         if name=="recall_research" and self.research:
             return await self.research.recall(meta,cfg,args.get("query",""),args.get("recent",False),explicit=True)
         if name == "recall_memory":
@@ -524,8 +554,11 @@ class ToolRouter:
             return outcome if isinstance(outcome, DeferredAction) else dump(outcome)
         try:
             # No arbitrary functions, filesystem paths or network endpoints are accepted from the model.
+            async def invoke():
+                with request_scope(live["dota"]["query_request_limit"]):
+                    return await self._call(name, args, meta, live, event, current, batch)
             data = await asyncio.wait_for(
-                self._call(name, args, meta, live, event, current, batch),
+                invoke(),
                 timeout=6 * live["dota"]["network_timeout"] + 8
                 if name in ("query_dota_patch", "query_dota_pro_matches", "query_dota_item_builds")
                 else 2 * live["dota"]["network_timeout"] + 8
@@ -533,7 +566,13 @@ class ToolRouter:
                 else 32,
             )
             maximum = cfg["reply"]["tool_result_chars"]
-            if name == "recall_memory" and isinstance(data, dict):
+            if name == "search_chat_history" and isinstance(data, dict):
+                # Keep complete JSON and the cursor for any rows omitted by the result budget.
+                while len(dump(data)) > maximum and data.get("messages"):
+                    removed = data["messages"].pop(0)
+                    data["next_before"] = data["messages"][0]["message"] if data["messages"] else removed["message"]+1
+                result = dump(data)
+            elif name == "recall_memory" and isinstance(data, dict):
                 # Identity refs have already been validated. A generic digit/redaction regex
                 # must never mutate a short ref or cut through a participant's JSON object.
                 result = dump(fit_recall_payload(data, maximum))
@@ -542,7 +581,7 @@ class ToolRouter:
                 if len(result)>maximum:
                     result=dump({"notes":[],"note":"见闻结果预算不足，请提高工具结果字符预算。"})
             elif name in ("get_hero_stats", "rank_hero_stats", "compare_hero_stats", "get_dota_matchups",
-                          "get_dota_trends", "query_dota_pro_matches", "query_dota_item_builds") and isinstance(data, dict):
+                          "get_dota_trends", "query_dota_pro_matches", "query_dota_item_builds", "query_dota_lane_sample") and isinstance(data, dict):
                 result = dump(fit_stats_payload(data, maximum))
             elif name in ("query_dota_hero","query_dota_item","search_dota_mechanics","query_dota_patch") and isinstance(data,dict):
                 # Scrub strings separately; preserve actual numeric objects and complete JSON.

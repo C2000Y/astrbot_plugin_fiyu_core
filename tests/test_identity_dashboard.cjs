@@ -283,7 +283,7 @@ async function main() {
   await context.dialog.submit();
   assert.deepEqual(calls.at(-1)[1].custom_aliases, ["蓝蓝", "小鲸"]);
   await ui.renderMemory(0);
-  assert.ok(ids.get("page").textContent.includes("小蓝 · test-a"));
+  assert.ok(ids.get("page").textContent.includes("小蓝"));
   await ui.editMemory(memory);
   const box = field("其他关联人物（可多选）");
   const bob = box.children.find(n => n.textContent.includes("test-b"));

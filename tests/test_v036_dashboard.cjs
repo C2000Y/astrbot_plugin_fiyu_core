@@ -69,6 +69,10 @@ const bridge = {
         dota: { state: "同步成功", date: "2026-11-27", sources: {} },
         dota_knowledge: { state: "已发布", patch: "7.42" },
         dota_samples: [],
+        decision_usage:{attention:{calls:2,input_other:30,input_cached:20,output:8,replies:1}},
+        chat_history:{days:7,assets:2,bytes:1024,cap_mb:512,memory_pending:[{scope:"sc1",kind:"private",pending:3,oldest:1795500000}]},
+        opendota_quota:{windows:{hour:{used:11,limit:60,background:11,foreground:0}},server:{remaining_hour:[49,Date.now()/1000+60]}},
+        dota_public:{count:10,parsed_lane_matches:2,purchase_matches:1,checked_at:"测试时间",last_error:""},
       };
     }
     if (p === "sessions") return { items: [] };
@@ -190,6 +194,11 @@ async function main() {
   // Refresh error preserves previous valid overview data and displays stale banner
   await ui.pageChange("overview");
   assert.ok(ids.get("page").textContent.includes("今日收到消息"));
+  assert.ok(ids.get("page").textContent.includes("今日读空气消耗"));
+  assert.ok(ids.get("page").textContent.includes("全群续聊关注"));
+  assert.ok(ids.get("page").textContent.includes("聊天档案与记忆进度"));
+  assert.ok(ids.get("page").textContent.includes("11 / 60"));
+  assert.ok(ids.get("page").textContent.includes("高分抽样 10 场"));
   failOverview = true;
   await ui.pageChange("overview");
   assert.ok(ids.get("page").textContent.includes("今日收到消息"));

@@ -19,6 +19,7 @@ from .media_input import prepare
 from .media_policy import configured_allowance, media_target, speech_characters
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
 from .util import clean, contains_dsml, day_key, now, plain_reply_text, unsafe_secret
+from .chat_history import ChatHistory
 
 DRAW_REQUEST = re.compile(r"^(?:请|帮我)?\s*(画图|画一张|生成图片|文生图|编辑图片|改图)(?:\s*[:：]\s*|[ \t]+)(.+)$", re.S)
 TRANSCRIBE_REQUEST = re.compile(r"^(?:请|帮我)?\s*(?:转文字|语音转文字|转写(?:这条)?语音|转录)(?:\s|[:：。！!？?]|$)")
@@ -229,7 +230,14 @@ class ConversationMedia:
                 return answer
 
         try:
-            return await interruptible(execute(), interrupt)
+            answer = await interruptible(execute(), interrupt)
+            if answer and cfg["persona"]["history_enabled"]:
+                history = ChatHistory(self.store)
+                await asyncio.to_thread(history.index, meta["scope"], item, item.kind)
+                await asyncio.to_thread(history.update, meta["scope"], item.asset_id,
+                                        caption=answer, status="understood",
+                                        observation_type="transcript" if kind=="stt" else "model_observation")
+            return answer
         except BudgetExceeded:
             self.log.emit("MEDIA", "input_budget", scope=meta["scope"], task=kind, backend=backend)
             raise

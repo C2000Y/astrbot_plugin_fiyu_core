@@ -31,6 +31,9 @@ class VisionStrategyTests(unittest.IsolatedAsyncioTestCase):
         self.engine = Engine(path, self.host, logging.getLogger("fiyu-vision-test"))
         self.addAsyncCleanup(self.engine.stop)
         self.cfg = self.engine.config.snapshot()
+        # This fixture isolates vision I/O. Retained image I/O is covered in test_v037.
+        self.cfg["persona"]["history_enabled"] = False
+        self.cfg["decision"]["attention_merge_seconds"] = 0
         self.cfg["access"].update(mode="active", allowed_groups=["g1", "g2"])
         self.cfg["models"].update(chat_provider="chat", decision_provider="judge", vision_provider="vision")
         self.cfg["decision"].update(ordinary_check_probability=1, merge_wait_seconds=0.18,

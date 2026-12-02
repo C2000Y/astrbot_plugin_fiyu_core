@@ -64,6 +64,8 @@ class ResearchService:
         # IP, headers, authentication, SQL, query string, or user data.
         if url not in (STEAM_NEWS,PRO_LIST,*STEAM_RSS.values()) and not re.fullmatch(re.escape(PRO_MATCH)+r"[1-9]\d{0,14}",url):
             raise ValueError("不支持的公开接口")
+        if url.startswith("https://api.opendota.com/api/"):
+            return await self.dota._fetch(url,cfg["dota"])
         rss=url in STEAM_RSS.values()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=cfg["research"]["network_timeout"])) as session:
             async with session.get(url,params=params,allow_redirects=False,headers={"User-Agent":f"FiyuCore/{__version__} (public game research)"}) as r:

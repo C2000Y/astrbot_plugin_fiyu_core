@@ -6,14 +6,14 @@ import re
 from .util import entity_key
 
 GROUPS = {
-    "memory": {"recall_memory"},
+    "memory": {"recall_memory", "search_chat_history"},
     "remember": {"remember_memory"},
     "knowledge": {"search_knowledge"},
     "research": {"recall_research"},
     "vision_read": {"inspect_image"},
     "dota_info": {"query_dota_hero", "query_dota_item", "search_dota_mechanics", "query_dota_patch"},
     "dota_stats": {"get_hero_stats", "rank_hero_stats", "compare_hero_stats", "get_dota_matchups", "get_dota_trends",
-                   "query_dota_pro_matches", "query_dota_item_builds"},
+                   "query_dota_pro_matches", "query_dota_item_builds", "query_dota_lane_sample"},
     "web": {"search_web"},
 }
 GROUP_LABELS = {
@@ -31,14 +31,14 @@ STATS = re.compile(r"胜率|登场率|出场率|选取率|禁用率|ban率|克�
 DOTA_PATCH = re.compile(r"(?<![A-Za-z0-9_.])\d{1,2}\.\d{2}(?:[a-z](?![A-Za-z0-9_.])|(?=\s*(?:补丁|版本|改动|更新|影响)))|(?:刀塔|dota|英雄).{0,20}(?:补丁|版本|更新)", re.I)
 PATCH_IMPACT = re.compile(r"影响|受益|加强|削弱|增强|谁.{0,6}(?:变强|变弱)|涨跌|强度变化")
 MATCHUP = re.compile(r"同队|队友|对抗|搭档|配合|搭配|对位|对比|比较|组合",re.I)
-DOTA = re.compile(r"刀塔|dota\s*2?|英雄|技能|装备|神杖|魔晶|大招|先天|天赋|补刀|bp\b|野区|肉山|段位|公开比赛|施法|驱散|无视减益免疫|中立物品", re.I)
-DOTA_SAMPLES = re.compile(r"出装|购买(?:时间|顺序)|职业(?:赛|比赛|联赛)|阵容|\bbp\b", re.I)
+DOTA = re.compile(r"刀塔|dota\s*2?|英雄|技能|装备|神杖|魔晶|大招|先天|天赋|补刀|bp\b|野区|肉山|段位|公开比赛|施法|驱散|无视减益免疫|中立物品|中路|中单", re.I)
+DOTA_SAMPLES = re.compile(r"出装|购买(?:时间|顺序)|职业(?:赛|比赛|联赛)|阵容|\bbp\b|中路|中单|分路", re.I)
 TECH = re.compile(r"\b(?:sap|abap|sql|python|api|json|java|astrbot|http|idoc|wms|edi)\b|报错|接口|代码|文档|配置|脚本|字段|日志", re.I)
 REQUEST = re.compile(r"怎么样|能不能|可不可以|有没有|如何|怎么|为何|有何|为什么|什么|多少|谁|哪些|哪个|哪位|是否|查|搜|看一下|看看|看下|解释|告诉|确认|核实|帮我|真的假的|对不对|[？?]", re.I)
 LOOKUP = re.compile(r"查(?:一下|下|找|询|证)?|搜(?:一下|下|索)?|核实|确认一下|数据|资料|百科|统计|具体数值|是多少|多少钱|最新消息|帮我看看|解释",re.I)
 SOCIAL_QUESTION = re.compile(r"(?:吃[了过]?饭[了没嘛吗]?|吃了没|吃[的了]?啥|吃什么|饿[了不吗没]|在[干忙]嘛|干嘛呢|你在吗|睡[了没吗]|困[了不吗]|下班了[没吗]|你呢|怎么啦|咋啦|你喜欢|要不要一起|来不来|打不打|开黑吗|哈哈.*[？?])",re.I)
 DEICTIC = re.compile(r"这个|那个|这种|上面|刚才|前面|之前|他说|她说|他们说|它|其|帮我看看|帮我查|查一下|查下|看下|看看|真的假的|再查|再看看|那呢|那[他她]呢|[呢嘛]$", re.I)
-MEMORY = re.compile(r"记得|记忆|回忆|生日|约定|说过|上次|以前|我们.*认识|我的昵称|我.*叫|什么时候下班|几点到家", re.I)
+MEMORY = re.compile(r"记得|记忆|回忆|生日|约定|说过|上次|以前|我们.*认识|我的昵称|我.*叫|什么时候下班|几点到家|聊天记录|历史消息|(?:上午|下午|昨天|刚才).{0,12}(?:图|说)", re.I)
 CURRENT = re.compile(r"今天|最新|最近|现在|目前|新闻|发布日期|价格|天气|实时|查证|核实|真假|真的假的|数据来源", re.I)
 RESEARCH = re.compile(r"见闻|读过|学了什么|看过.*(?:比赛|文章)|自己.*(?:查|研究|学习)|职业比赛|hltv|cs2", re.I)
 def focus_text(text, rows, target, batch_ids=()):

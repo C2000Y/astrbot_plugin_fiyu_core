@@ -21,6 +21,8 @@ class OCRTests(unittest.IsolatedAsyncioTestCase):
         self.engine = Engine(path, self.host, logging.getLogger("fiyu-ocr-test"))
         self.addAsyncCleanup(self.engine.stop)
         self.cfg = self.engine.config.snapshot()
+        self.cfg["persona"]["history_enabled"] = False
+        self.cfg["decision"]["attention_merge_seconds"] = 0
         self.cfg["access"].update(mode="active", allowed_groups=["g1", "g2"])
         self.cfg["models"].update(chat_provider="chat", decision_provider="judge",
                                   vision_provider="vision", ocr_provider="ocr")
