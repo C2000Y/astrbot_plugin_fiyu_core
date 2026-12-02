@@ -55,6 +55,8 @@ const i18n = {
   images: "张", seconds: "秒", characters: "字符", tokens: "Token",
 
   vision_observe: "主动视觉理解",
+  sticker_collect: "表情包评估",
+  attention_cooldown: "续聊结束冷却",
   economy: "经济",
   balanced: "平衡",
   full: "完整",
@@ -134,6 +136,8 @@ const names = {
   memory: ["记忆管理", "分层记忆、语义要旨、原始证据和历史版本"],
   learning: ["语言学习", "表达方式与黑话审核，独立于核心人格"],
   research: ["自主学习", "公开游戏见闻、主观看法、证据与每日预算"],
+  external: ["外部数据", "Dota 数据源、采样与接口额度；独立于自主学习"],
+  stickers: ["表情包库", "人格收藏、来源授权、评分及发送历史"],
   relay: ["跨会话转达", "明确授权的私聊转达任务及提交状态"],
   usage: ["Token 用量", "分模型、模块、输入/缓存/输出用量"],
   logs: ["运行日志", "查看每一步决策、工具和异常，默认保留 15 天"],
@@ -142,10 +146,10 @@ const names = {
 // Only the navigation hierarchy is changed.
 const modules = {
   overview: ["overview"],
-  config: ["config"],
+  config: ["config", "relay"],
   people: ["users", "groups", "memory"],
-  learning: ["learning", "research"],
-  relay: ["relay"],
+  learning: ["learning", "research", "external"],
+  stickers: ["stickers"],
   operations: ["usage", "logs"],
 };
 const moduleForTab = (tab) =>
@@ -157,6 +161,7 @@ const configFamilies = [
   { key: "conversation", label: "对话与回复", sections: ["decision", "reply", "interrupt", "sessions"] },
   { key: "memory", label: "记忆与学习", sections: ["memory", "habits", "learning", "research"] },
   { key: "knowledge", label: "知识与工具", sections: ["tools", "dota"] },
+  { key: "stickers", label: "表情包", sections: ["stickers"] },
   { key: "system", label: "模型、预算与日志", sections: ["models", "budget", "logs", "media"] },
 ];
 
@@ -203,7 +208,7 @@ const configSubblocks = {
       fields: ["dynamic_enabled", "dynamic_short_seconds", "dynamic_window_seconds", "dynamic_busy_rate",
                "dynamic_busy_speakers", "dynamic_min_probability", "dynamic_max_probability", "dynamic_recovery_seconds"] },
     { id: "decision_limits", title: "插话密度与限频保护", desc: "限制普通插话间隔、窗口密度、续聊优先及硬限频",
-      fields: ["continuation_seconds", "attention_merge_seconds", "unsolicited_window_seconds", "max_unsolicited_replies",
+      fields: ["continuation_seconds", "attention_merge_seconds", "attention_cooldown_seconds", "unsolicited_window_seconds", "max_unsolicited_replies",
                "unsolicited_gap_seconds", "max_replies_per_minute", "stale_seconds"] },
   ],
   reply: [
@@ -263,7 +268,7 @@ const configSubblocks = {
   ],
   dota: [
     { id: "dota_quota", title: "OpenDota 配额与高分抽样", desc: "所有 OpenDota 请求共用配额；后台每小时目标10场，遇429或缺字段保留缓存并暂停。",
-      fields: ["api_minute_limit", "api_hour_limit", "api_day_limit", "background_hour_percent", "foreground_reserve_percent", "query_request_limit", "sample_enabled", "sample_hourly_matches", "sample_min_rank", "sample_days"] },
+      fields: ["api_minute_limit", "api_hour_limit", "api_day_limit", "background_hour_percent", "foreground_reserve_percent", "query_request_limit", "sample_enabled", "sample_hourly_matches", "sample_min_rank", "sample_days", "sample_delay_minutes", "sample_retry_minutes", "sample_max_attempts", "sample_wait_hours", "sample_backfill_percent"] },
     { id: "dota_sync", title: "Dota 2 统计与同步", desc: "配置每日胜率/周统计/对阵自动同步、旧快照复用与网络超时",
       fields: ["enabled", "auto_sync", "sync_hour", "existing_snapshots_dir", "existing_catalog_md",
                "default_rank", "rank_labels", "snapshot_retention_days", "detail_ttl_hours", "network_timeout"] },
@@ -296,6 +301,10 @@ const configSubblocks = {
     { id: "logs_main", title: "独立日志与轮转", desc: "控制独立运行日志等级、保留天数与单日分片体积上限",
       fields: ["level", "retention_days", "max_file_mb"] },
   ],
+  stickers: [
+    {id:"sticker_collect",title:"自动收藏与评分",desc:"实际群聊图片按人格后台评分，默认关闭。",fields:["collect_enabled","allowed_groups","personas","provider","likes","dislikes","minimum_score","max_count","max_mb","max_image_kb","daily_evaluations"]},
+    {id:"sticker_send",title:"保守发送与频率",desc:"仅在合适的正常回复后附图，与收藏独立授权。",fields:["send_enabled","explicit_enabled","send_groups","send_gap_minutes","daily_sends","explicit_daily_sends"]},
+  ],
 };
 
 function configGroups(schema) {
@@ -310,21 +319,30 @@ function configGroups(schema) {
   return groups;
 }
 
-async function goToConfig(section) {
+async function goToConfig(section,subblock="") {
+  if(state.tab==="config"&&state.editMode==="json"){
+    try{state.draft=currentConfig();}catch(e){notice(e.message,"error");return;}
+  }
   state.configCategory = configFamilies.find(group => group.sections.includes(section))?.key ?? "other";
   state.configSearch = "";
   state.editMode = "form";
+  state.activeSubblock = subblock;
+  if (state.tab === "config" && state.config && state.draft) {
+    drawConfig();
+    $(subblock ? "config-subblock-"+subblock : "config-section-"+section)?.scrollIntoView?.({block:"start"});
+    return;
+  }
   await pageChange("config");
-  if (state.tab === "config") $("config-section-" + section)?.scrollIntoView?.({block: "start"});
+  if (state.tab === "config") $(subblock ? "config-subblock-"+subblock : "config-section-"+section)?.scrollIntoView?.({block: "start"});
 }
 
 function openModule(key) {
   if (!modules[key]) return;
-  return pageChange(state.moduleTabs[key] || modules[key][0]);
+  return pageChange(key==="config"?"config":(state.moduleTabs[key] || modules[key][0]));
 }
 function drawSectionTabs(module, tab) {
   const root = $("sectionTabs");
-  const tabs = modules[module];
+  const tabs = module==="config"?["config"]:modules[module];
   root.hidden = tabs.length < 2;
   root.replaceChildren(...(tabs.length < 2 ? [] : tabs.map((id) =>
     h("button", {
@@ -606,6 +624,8 @@ function pageChange(tab, force = false) {
       else if (tab === "memory") await renderMemory(token);
       else if (tab === "learning") await renderLearning(token);
       else if (tab === "research") await renderResearch(token);
+      else if (tab === "external") await renderExternal(token);
+      else if (tab === "stickers") await renderStickers(token);
       else if (tab === "relay") await renderRelay(token);
       else if (tab === "usage") await renderUsage(token);
       else if (tab === "logs") await renderLogs(token);
@@ -650,6 +670,7 @@ async function runAction(name, scope, triggerBtn = null) {
     await post("action", { name, scope: scope || undefined });
     notice("任务已开始，正在执行中…", "success");
     if (state.tab === "overview" && still(token)) await renderOverview(token);
+    if (state.tab === "external" && still(token)) await renderExternal(token);
   } catch (e) {
     notice(e?.message || String(e), "error");
   } finally {
@@ -673,7 +694,7 @@ function budgetBars(budgets) {
   });
 }
 async function renderOverview(token) {
-  const [s] = await Promise.all([get("overview"), refreshSessions().catch(() => [])]);
+  const [s] = await Promise.all([get("overview",{external:0}), refreshSessions().catch(() => [])]);
   if (!still(token)) return;
   modeText(s.mode);
   setVersion(s.version);
@@ -737,7 +758,99 @@ async function renderOverview(token) {
     btn("配置预算", () => goToConfig("budget"), "small"),
     btn("查看完整用量", () => pageChange("usage"), "small"),
   );
-  const dotaEnabled = s.dota?.state !== "已关闭";
+  const actions = s.actions || {};
+  const actionRunning = (key) => actions[key]?.state === "running" || !!state.asyncBusy[key];
+  const actionBtn = (text, key, scope) => {
+    const b = btn(actionRunning(key) ? text + "（进行中…）" : text, () => runAction(key, scope, b));
+    b.disabled = actionRunning(key);
+    return b;
+  };
+  const external=panel("服务状态",
+    h("p",{},"DeepSeek：",statusPill(s.balance?.state||"未检查"),
+      s.balance?.amount!==undefined?" "+s.balance.amount+" "+s.balance.currency:"",
+      s.balance?.reason?" · "+s.balance.reason:""),
+    h("div",{class:"toolbar"},actionBtn("检查余额","balance_check"),btn("查看外部数据",()=>pageChange("external"),"small")),
+    h("p",{class:"help"},"Dota 与后续网站数据统一归入学习中心的外部数据页。")
+  );
+  const actionRows = Object.entries(actions).filter(([key])=>!key.startsWith("dota_")).map(([key, val]) => [
+    label(key),
+    statusPill(
+      val.state === "running" ? "进行中" : val.state === "done" ? "已完成" : val.state === "error" ? "失败" : val.state,
+      val.state === "error" ? "failed" : val.state === "running" ? "running" : val.state === "done" ? "success" : "waiting",
+    ),
+    h(
+      "div",
+      { class: "action-result" },
+      JSON.stringify(val.result || val.exception || val.started || {}, null, 2),
+    ),
+    val.finished || "—",
+  ]);
+  page.replaceChildren(
+    ...(welcome ? [welcome] : []),
+    ...(s.config_error ? [h("div", { class: "warning" }, s.config_error)] : []),
+    cards,
+    h("div", { class: "grid-two" }, budget, external),
+    todayUsagePanel(s),
+    ...(s.embedding ? [panel("语义向量索引",
+      h("p", {}, `${label(s.embedding.state)} · ${s.embedding.provider || "未选择 Provider"} · 已索引 ${fmt(s.embedding.indexed)} · 待处理 ${fmt(s.embedding.pending)}`),
+      s.embedding.max_texts ? h("p", {class: "help"}, `每次最多 ${s.embedding.max_texts} 条 · 维度 ${s.embedding.dimension || "待验证"}`) : null,
+      table(["会话", "已索引", "待处理", "故障", "下次重试"],
+        (s.embedding.scopes || []).map(x => [scopeName(x.scope), fmt(x.indexed), fmt(x.pending), label(x.error_kind), x.retry_at || "—"])),
+    )] : []),
+    ...((s.decision_activity || []).length ? [panel("群聊活跃度",
+      table(["会话", "活动档位", "有效采样率", "近期发言人数"],
+        s.decision_activity.map(x => [scopeName(x.scope), label(x.activity), `${(100 * x.probability).toFixed(1)}%`, fmt(x.speakers)])),
+    )] : []),
+    panel("今日读空气消耗",table(["判断来源","调用","输入","缓存输入","输出","回复","失败","估算调用"],
+      Object.entries(s.decision_usage||{}).map(([mode,v])=>[
+        ({attention:"全群续聊关注",sampled:"普通采样",named:"名字触发"})[mode]||mode,
+        fmt(v.calls),fmt(v.input_other),fmt(v.input_cached),fmt(v.output),fmt(v.replies),fmt(v.failed),fmt(v.estimated_calls)])),
+      h("p",{class:"help"},"按供应商用量记录；未返回用量时标记估算。关注窗口内合并新消息后才判断，自动回复不延长窗口。")),
+    ...((s.attention_usage||[]).some(x=>x.remaining_seconds||x.cooldown_remaining_seconds)?[panel("续聊与冷却状态",
+      table(["会话","关注剩余","冷却剩余"],(s.attention_usage||[]).filter(x=>x.remaining_seconds||x.cooldown_remaining_seconds).map(x=>[scopeName(x.scope),fmt(x.remaining_seconds)+" 秒",fmt(x.cooldown_remaining_seconds)+" 秒"])))]:[]),
+    ...(s.chat_history ? [panel("聊天档案与记忆进度",
+      h("p",{},`保留 ${fmt(s.chat_history.days)} 天 · 附件 ${fmt(s.chat_history.assets)} 个 · 图片 ${(Number(s.chat_history.bytes||0)/1048576).toFixed(1)} / ${fmt(s.chat_history.cap_mb)} MB`),
+      h("p",{class:"help"},"聊天档案可按需回查；容量与每会话条数上限可能提前清理。语音/视频仅保留实际理解结果，未触发则为占位符。"),
+      table(["会话","类型","待提取条数","最早待提取"],(s.chat_history.memory_pending||[]).map(x=>[
+        scopeName(x.scope),x.kind==="private"?"私聊":"群聊",fmt(x.pending),dt(x.oldest)])))] : []),
+
+    panel(
+      "数据维护",
+      h(
+        "p",
+        { class: "muted" },
+        `已记录 ${fmt(t.sessions)} 个会话、${fmt(t.people)} 位独立用户（${fmt(t.memberships ?? t.people)} 条会话身份）。待记忆整理 ${fmt(t.pending_memory)} 条，待语言学习 ${fmt(t.pending_style)} 条。`,
+      ),
+      h(
+        "div",
+        { class: "toolbar" },
+        actionBtn("立即清理/维护", "maintenance"),
+        actionBtn("整理一批记忆", "memory_flush"),
+        actionBtn("学习一批表达", "style_flush"),
+        actionBtn("整理人物认知卡", "profile_organize"),
+      ),
+      table(["任务", "状态", "结果", "完成时间"], actionRows),
+    ),
+  );
+}
+
+
+function todayUsagePanel(s) {
+  const rows=s.model_usage_today||[];
+  return panel("今日模型用量 · "+(s.today||""),
+    h("p",{class:"help"},"账本按实际 Provider 分行；启用但未调用显示0，历史路由仍计入当天。人物认知等共用记忆模块账本，不重复加总；北京时间。模型标签为当前可取得的 Provider 信息，历史模型未另行记录。"),
+    table(["功能","Provider / 模型","状态","调用 / 失败","未缓存输入","缓存输入","输出","估算调用","估算费用 CNY"], rows.map(r=>[
+      label(r.module),r.provider_label||r.provider||"未配置",r.route_state,`${fmt(r.calls)} / ${fmt(r.failures)}`,fmt(r.input_other),fmt(r.input_cached),fmt(r.output),fmt(r.estimated),r.cost_cny_estimate??"未配置"])),
+    (s.media_usage_today||[]).length?h("div",{},h("h3",{},"媒体任务独立用量"),
+      table(["能力","Provider / 模型","状态","用量 / 单位","成功 / 失败 / 未知","估算用量","估算费用 CNY"],s.media_usage_today.map(r=>[
+        label(r.kind),r.provider_label||r.provider||"未配置",r.route_state,fmt(r.used)+" "+label(r.unit),
+        `${fmt(r.success)} / ${fmt(r.failed)} / ${fmt(r.unknown)}`,fmt(r.estimated_units),r.cost_cny_estimate??"未配置"]))) : null,
+    btn("查看历史每日用量",()=>pageChange("usage"),"small"));
+}
+async function renderExternal(token){
+  const s=await get("external_data");
+  if(!still(token))return;
+  const dotaEnabled=s.dota?.state!=="已关闭";
   const actions = s.actions || {};
   const actionRunning = (key) => actions[key]?.state === "running" || !!state.asyncBusy[key];
   const actionBtn = (text, key, scope) => {
@@ -748,7 +861,7 @@ async function renderOverview(token) {
   const external = h(
     "div",
     { class: "panel" },
-    h("h2", {}, "外部数据"),
+    h("h2", {}, "Dota 2 · Valve / OpenDota"),
     h(
       "p",
       {},
@@ -813,94 +926,39 @@ async function renderOverview(token) {
         s.opendota_quota.server?.["remaining_"+key]?.[1]>Date.now()/1000?s.opendota_quota.server["remaining_"+key][0]:"未获取"])) : null,
     s.opendota_quota?.server?.paused_until > Date.now()/1000
       ? h("p",{class:"help"},"接口冷却至 "+dt(s.opendota_quota.server.paused_until)) : null,
-    s.dota_public ? h("p",{class:"help"},`高分抽样 ${fmt(s.dota_public.count)} 场 · 含分路 ${fmt(s.dota_public.parsed_lane_matches)} 场 · 含购买记录 ${fmt(s.dota_public.purchase_matches)} 场`,
-      h("div",{},"最近采样："+(s.dota_public.checked_at||"尚未采样")),
-      s.dota_public.last_note?h("div",{},s.dota_public.last_note):null,
-      s.dota_public.last_error?h("div",{},"采样暂停："+s.dota_public.last_error):null) : null,
-    h(
-      "p",
-      {},
-      "DeepSeek：",
-      statusPill(s.balance?.state || "未检查"),
-      s.balance?.amount !== undefined
-        ? " " + s.balance.amount + " " + s.balance.currency
-        : "",
-      s.balance?.reason ? " · " + s.balance.reason : "",
-    ),
-    h(
-      "div",
-      { class: "toolbar" },
-      dotaEnabled ? actionBtn("同步 Dota 统计", "dota_sync") : null,
-      dotaEnabled ? actionBtn("同步 Dota 版本资料", "dota_knowledge") : null,
-      dotaEnabled ? actionBtn("检测 OpenDota 样本来源", "dota_sample_probe") : null,
-      dotaEnabled ? actionBtn("采集本小时高分样本", "dota_public_collect") : null,
-      actionBtn("检查余额", "balance_check"),
-    ),
-    h(
-      "p",
-      { class: "help" },
-      "统计来源与英雄/装备版本资料独立校验；中断自动续传，旧版快照保留。条件查询等待完整目录发布。同数据同步、余额检查均不消耗对话模型 Token。",
-    ),
+    s.dota_public?.checked_at?h("div",{class:"external-sample"},
+      h("h3",{},"高分排位 · 本地抽样"),
+      h("div",{class:"cards compact-cards"},
+        card("合格排位",fmt(s.dota_public.count),"最新补丁 "+(s.dota_public.patch_id??"尚无")),
+        card("完整解析",fmt(s.dota_public.valid_count),"分路与购买均10人齐全"),
+        card("待采 / 回补",fmt(s.dota_public.pending_count),"超期 "+fmt(s.dota_public.expired_count)),
+        card("列表排除",fmt(s.dota_public.excluded_count),"非目标模式 "+fmt(s.dota_public.mode_excluded_count))),
+      table(["候选累计","本地已获明细","完整分路（场）","完整购买（场）","分路玩家覆盖","购买玩家覆盖"], [[
+        fmt(s.dota_public.candidate_count),fmt(s.dota_public.fetched_count),
+        fmt(s.dota_public.parsed_lane_matches),fmt(s.dota_public.purchase_matches),
+        fmt(s.dota_public.lane_players)+" / "+fmt(s.dota_public.total_players),
+        fmt(s.dota_public.purchase_players)+" / "+fmt(s.dota_public.total_players)]]),
+      h("p",{class:"help"},"最近采样 "+s.dota_public.checked_at+" · 本轮实际请求 "+fmt(s.dota_public.last_requests)),
+      s.dota_public.last_note?h("p",{class:"help"},s.dota_public.last_note):null,
+      s.dota_public.last_error?h("p",{class:"warning"},"采样暂停："+s.dota_public.last_error):null):null,
+    h("div",{class:"toolbar"},
+      dotaEnabled?actionBtn("同步 Dota 统计","dota_sync"):null,
+      dotaEnabled?actionBtn("同步 Dota 版本资料","dota_knowledge"):null,
+      dotaEnabled?actionBtn("检测 OpenDota 样本来源","dota_sample_probe"):null,
+      dotaEnabled?actionBtn("采集本小时高分样本","dota_public_collect"):null,
+      btn("Dota 采样与额度设置",()=>goToConfig("dota","dota_quota"),"small")),
+    h("p",{class:"help"},"统计、版本资料和公开样本独立校验；常规排位样本按最新已验证补丁统计，Turbo/非排位及未经核验的旧记录排除。列表和回补共用持久接口额度。")
   );
-  const actionRows = Object.entries(actions).map(([key, val]) => [
-    label(key),
-    statusPill(
-      val.state === "running" ? "进行中" : val.state === "done" ? "已完成" : val.state === "error" ? "失败" : val.state,
-      val.state === "error" ? "failed" : val.state === "running" ? "running" : val.state === "done" ? "success" : "waiting",
-    ),
-    h(
-      "div",
-      { class: "action-result" },
-      JSON.stringify(val.result || val.exception || val.started || {}, null, 2),
-    ),
-    val.finished || "—",
-  ]);
   page.replaceChildren(
-    ...(welcome ? [welcome] : []),
-    ...(s.config_error ? [h("div", { class: "warning" }, s.config_error)] : []),
-    cards,
-    h("div", { class: "grid-two" }, budget, external),
-    ...(s.embedding ? [panel("语义向量索引",
-      h("p", {}, `${label(s.embedding.state)} · ${s.embedding.provider || "未选择 Provider"} · 已索引 ${fmt(s.embedding.indexed)} · 待处理 ${fmt(s.embedding.pending)}`),
-      s.embedding.max_texts ? h("p", {class: "help"}, `每次最多 ${s.embedding.max_texts} 条 · 维度 ${s.embedding.dimension || "待验证"}`) : null,
-      table(["会话", "已索引", "待处理", "故障", "下次重试"],
-        (s.embedding.scopes || []).map(x => [scopeName(x.scope), fmt(x.indexed), fmt(x.pending), label(x.error_kind), x.retry_at || "—"])),
-    )] : []),
-    ...((s.decision_activity || []).length ? [panel("群聊活跃度",
-      table(["会话", "活动档位", "有效采样率", "近期发言人数"],
-        s.decision_activity.map(x => [scopeName(x.scope), label(x.activity), `${(100 * x.probability).toFixed(1)}%`, fmt(x.speakers)])),
-    )] : []),
-    panel("今日读空气消耗",table(["判断来源","调用","输入","缓存输入","输出","回复","失败","估算调用"],
-      Object.entries(s.decision_usage||{}).map(([mode,v])=>[
-        ({attention:"全群续聊关注",sampled:"普通采样",named:"名字触发"})[mode]||mode,
-        fmt(v.calls),fmt(v.input_other),fmt(v.input_cached),fmt(v.output),fmt(v.replies),fmt(v.failed),fmt(v.estimated_calls)])),
-      h("p",{class:"help"},"按供应商用量记录；未返回用量时标记估算。关注窗口内合并新消息后才判断，自动回复不延长窗口。")),
-    ...(s.chat_history ? [panel("聊天档案与记忆进度",
-      h("p",{},`保留 ${fmt(s.chat_history.days)} 天 · 附件 ${fmt(s.chat_history.assets)} 个 · 图片 ${(Number(s.chat_history.bytes||0)/1048576).toFixed(1)} / ${fmt(s.chat_history.cap_mb)} MB`),
-      h("p",{class:"help"},"聊天档案可按需回查；容量与每会话条数上限可能提前清理。语音/视频仅保留实际理解结果，未触发则为占位符。"),
-      table(["会话","类型","待提取条数","最早待提取"],(s.chat_history.memory_pending||[]).map(x=>[
-        scopeName(x.scope),x.kind==="private"?"私聊":"群聊",fmt(x.pending),dt(x.oldest)])))] : []),
-
-    panel(
-      "数据维护",
-      h(
-        "p",
-        { class: "muted" },
-        `已记录 ${fmt(t.sessions)} 个会话、${fmt(t.people)} 位独立用户（${fmt(t.memberships ?? t.people)} 条会话身份）。待记忆整理 ${fmt(t.pending_memory)} 条，待语言学习 ${fmt(t.pending_style)} 条。`,
-      ),
-      h(
-        "div",
-        { class: "toolbar" },
-        actionBtn("立即清理/维护", "maintenance"),
-        actionBtn("整理一批记忆", "memory_flush"),
-        actionBtn("学习一批表达", "style_flush"),
-        actionBtn("整理人物认知卡", "profile_organize"),
-      ),
-      table(["任务", "状态", "结果", "完成时间"], actionRows),
-    ),
-  );
+    external,
+    panel("外部数据任务",table(["任务","状态","结果","完成时间"],
+      Object.entries(actions).filter(([key])=>key.startsWith("dota_")).map(([key,val])=>[
+        label(key),statusPill(val.state),h("div",{class:"action-result"},JSON.stringify(val.result||val.exception||val.started||{},null,2)),val.finished||"—"]))),
+    panel("预留数据来源",h("div",{class:"grid-two"},
+      card("Reddit","未接入","后续讨论内容阅读范围与更新规则"),
+      card("哔哩哔哩","未接入","后续讨论 API、视频内容理解及授权")),
+      h("p",{class:"help"},"本页只管理已接入的独立外部数据。不恢复已暂停的自主学习，不自动访问上述网站。")));
 }
-
 function markDirty() {
   state.dirty = true;
   const e = $("dirtyStatus");
@@ -1624,7 +1682,8 @@ function configSection(group, q, refresh, navItems) {
   }
   if (!nodes.length) return null;
   return h("section", { class: "config-section", id: "config-section-" + group.key },
-           h("h3", {}, group.label), nodes);
+           h("h3", {}, group.label), group.key==="relay"?btn("查看最近转达记录",()=>pageChange("relay"),"small"):null,
+           nodes);
 }
 
 function drawFields(container, subnav = null) {
@@ -1640,6 +1699,12 @@ function drawFields(container, subnav = null) {
   if (!container.children.length)
     container.append(h("p", { class: "empty" }, "没有匹配的配置字段"));
   if (subnav) {
+    if (!state.configCategory) {
+      state.activeSubblock="";
+      subnav.replaceChildren();
+      subnav.hidden=true;
+      return;
+    }
     if (!navItems.some(item => item.id === state.activeSubblock)) {
       state.activeSubblock = navItems[0]?.id || "";
     }
@@ -1657,54 +1722,164 @@ function drawFields(container, subnav = null) {
   }
 }
 async function editScenario(initialScope = "") {
+  const draft=clone(currentConfig());
+  let data=await get("config/presets");
   await refreshSessions();
-  const presets = state.config.presets || {};
-  const presetNames = {quiet: "安静熟人群", normal: "普通聊天群", busy: "高流量群", questions: "问答为主"};
-  const scopeChoices = [["", "全局配置"], ...(state.sessions || []).map(item => [
-    item.scope, sessionLabel(item),
-  ])];
-  const preview = h("div");
-  const scope = selected(initialScope, scopeChoices, refresh);
-  const preset = selected("", [["", "选择预设"], ...Object.keys(presets).map(key => [key, presetNames[key] || key])], refresh);
-  const names = {ordinary_check_probability: "普通采样率", dynamic_enabled: "动态采样",
-    max_unsolicited_replies: "主动回复次数", unsolicited_gap_seconds: "主动回复间隔"};
-  function selectedOverride() {
-    return state.draft.sessions?.overrides?.[scope.value] || {};
+  const scopeChoices=[["","全局配置"],...(state.sessions||[]).map(s=>[s.scope,sessionLabel(s)])];
+  const scope=selected(initialScope,scopeChoices,()=>{drawModules();refresh();});
+  const preset=selected("",[["","选择预设"]],()=>{loadName();refresh();});
+  const title=input("",()=>{},"如：周末闲聊");
+  const note=textarea("",()=>{},2);
+  const preview=h("div"), moduleArea=h("div",{class:"preset-modules"}), feedback=h("p",{class:"help"});
+  const labels=Object.fromEntries((state.config.schema||[]).map(g=>[g.key,g.label]));
+  const fields=Object.fromEntries((state.config.schema||[]).flatMap(g=>g.fields.map(f=>[g.key+"."+f.key,f.label])));
+  let selectedModules=[];
+  function all(){return [...(data.items||[]),...(data.templates||[])];}
+  function chosen(){return all().find(x=>x.id===preset.value);}
+  function refreshPicker(value=""){
+    preset.replaceChildren(...[["","选择预设"],...all().map(p=>[p.id,p.name+(p.kind==="template"?"（模板）":p.kind==="session"?"（会话）":"")])].map(([id,text])=>h("option",{value:id},text)));
+    preset.value=value;loadName();refresh();
   }
-  function refresh() {
-    const current = selectedOverride();
-    const changes = presets[preset.value]?.decision || {};
-    const rows = Object.entries(changes).map(([key, value]) => [
-      names[key] || key, JSON.stringify(current.decision?.[key] ?? state.draft.decision[key]),
-      JSON.stringify(value), key in (current.decision || {}) ? "会话覆盖" : "全局继承",
-    ]);
-    preview.replaceChildren(table(["字段", "当前生效", "拟应用", "当前来源"], rows));
-    if (scope.value && Object.keys(current).length) {
-      preview.append(btn("移除该会话覆盖", () => {
-        delete state.draft.sessions.overrides[scope.value];
-        markDirty();
-        refresh();
-      }, "small"));
+  function loadName(){
+    const p=chosen();title.value=p?.name||"";note.value=p?.note||"";
+  }
+  function allowed(){return scope.value?data.session_modules:data.modules;}
+  function drawModules(){
+    selectedModules=Object.keys(allowed()||{});
+    moduleArea.replaceChildren(...selectedModules.slice().map(key=>check(labels[key]||key,true,on=>{
+      if(on&&!selectedModules.includes(key))selectedModules.push(key);
+      if(!on)selectedModules=selectedModules.filter(k=>k!==key);
+    })));
+  }
+  function changes(){
+    const p=chosen(), v=p?.values||{}, out={};
+    for(const [section,values] of Object.entries(v)){
+      for(const [key,value] of Object.entries(values)){
+        if(!(allowed()?.[section]||[]).includes(key))continue;
+        (out[section]||={})[key]=value;
+      }
     }
+    return out;
   }
-  refresh();
-  showDialog("场景预设与会话覆盖", [line("应用范围", scope), line("预设", preset),
-    h("p", {class: "help"}, "预览仅列行为字段。应用写入草稿，保存配置后生效。"),
-    preview], async () => {
-    const change = presets[preset.value];
-    if (!change) throw new Error("请选择预设");
-    if (scope.value) {
-      const overrides = (state.draft.sessions ||= {overrides: {}}).overrides;
-      const existing = overrides[scope.value] || {};
-      overrides[scope.value] = {...existing, decision: {...existing.decision, ...change.decision}};
-    } else Object.assign(state.draft.decision, change.decision);
-    markDirty();
-    drawConfig();
-  }, "应用到草稿");
+  function effective(section,key){
+    const over=draft.sessions?.overrides?.[scope.value]?.[section]?.[key];
+    let value=over??draft[section]?.[key];
+    if(scope.value&&section==="reply"&&key==="vision_strategy"){
+      const levels=["economy","balanced","full"];
+      value=levels[Math.min(levels.indexOf(draft.reply.vision_strategy),levels.indexOf(value))];
+    }
+    return value;
+  }
+  function refresh(){
+    const p=chosen();
+    const rows=[];let unchanged=0;
+    for(const [section,values] of Object.entries(changes())){
+      for(const [key,value] of Object.entries(values)){
+        let proposed=value;
+        if(scope.value&&section==="reply"&&key==="vision_strategy"){
+          const levels=["economy","balanced","full"];
+          proposed=levels[Math.min(levels.indexOf(draft.reply.vision_strategy),levels.indexOf(value))];
+        }
+        const before=effective(section,key);
+        if(JSON.stringify(before)===JSON.stringify(proposed)){unchanged++;continue;}
+        rows.push([fields[section+"."+key]||section+"."+key,JSON.stringify(before),JSON.stringify(proposed)]);
+      }
+    }
+    preview.replaceChildren(...[
+      h("p",{class:"help"},p?("差异 "+rows.length+" 项 · 相同 "+unchanged+" 项"+(scope.value?" · 仅允许会话覆盖的字段":"")):"选择预设后查看差异"),
+      p?.skipped?.length?h("p",{class:"warning"},"跳过不再支持或不适合复用的字段："+p.skipped.join("、")):null,
+      rows.length?table(["字段","当前草稿生效值","拟应用值"],rows):null].filter(Boolean));
+    const cur=draft.sessions?.overrides?.[scope.value];
+    if(scope.value&&cur)preview.append(btn("移除该会话覆盖",()=>{
+      if(!confirm("移除该会话全部覆盖，继承全局配置？保存配置后生效。"))return;
+      delete draft.sessions.overrides[scope.value];
+      state.draft=clone(draft);markDirty();drawConfig();refresh();
+    },"small"));
+  }
+  async function mutate(action){
+    const p=chosen();
+    if(["update","rename","delete"].includes(action)&&(!p||p.kind==="template"))throw new Error("请先选择自建预设");
+    if(action==="update"&&!confirm("用当前草稿及所选模块覆盖该预设？不会修改已生效配置。"))return;
+    if(action==="delete"&&!confirm("删除预设？不会删除或改动当前运行配置。"))return;
+    if(!["delete"].includes(action)&&!title.value.trim())throw new Error("请输入预设名称");
+    feedback.textContent="正在保存…";
+    try{
+      data=await post("config/presets/action",{action,id:p?.id||"",revision:data.revision,
+        name:title.value,note:note.value,scope:scope.value,modules:selectedModules,draft});
+      const value=action==="delete"?"":data.items.find(x=>x.name===title.value.trim())?.id||p?.id||"";
+      refreshPicker(value);feedback.textContent="预设已独立保存；运行配置未改变。";
+    }catch(e){feedback.textContent=e?.message||String(e);}
+  }
+  drawModules();refreshPicker();
+  showDialog("场景预设与会话覆盖",[
+    line("保存 / 应用范围",scope),line("选择预设",preset),
+    h("p",{class:"help"},state.dirty?"使用当前未保存草稿；保存预设不会应用运行配置。":"使用当前配置草稿；保存预设不会应用运行配置。"),
+    preview,line("名称",title),line("备注",note),line("保存模块",moduleArea,"全局只复制可复用行为字段；会话保存合并继承后的有效字段。不复制白名单、凭据、身份绑定、权限、预算及留存数据。"),
+    h("div",{class:"toolbar"},btn("将当前配置另存为预设",()=>safe(()=>mutate("save")),"primary"),
+      btn("用当前草稿更新选中预设",()=>safe(()=>mutate("update")),"small"),
+      btn("复制选中预设",()=>safe(()=>mutate("copy")),"small"),
+      btn("重命名 / 修改备注",()=>safe(()=>mutate("rename")),"small"),
+      btn("删除选中预设",()=>safe(()=>mutate("delete")),"small danger")),
+    feedback,data.error?h("p",{class:"warning"},data.error):null,
+  ],async()=>{
+    if(!chosen())throw new Error("请选择预设");
+    const values=changes();
+    if(!Object.keys(values).length)throw new Error("没有适用于当前范围的字段");
+    if(scope.value){
+      const overrides=((draft.sessions||={}).overrides||={});
+      const existing=(overrides[scope.value]||={});
+      for(const [section,fields] of Object.entries(values))Object.assign(existing[section]||={},fields);
+    }else{
+      for(const [section,fields] of Object.entries(values))Object.assign(draft[section]||={},fields);
+    }
+    state.draft=clone(draft);state.invalidJson={};state.mappingDrafts={};markDirty();drawConfig();
+    notice("已应用到配置草稿，点击保存配置后生效。","success");
+  },"应用到草稿");
 }
 
+function processingFlow(){
+  const c=state.draft,d=c.decision||{},a=c.access||{},r=c.reply||{},p=c.persona||{},m=c.memory||{},
+    s=c.stickers||{},media=c.media||{};
+  const yes=x=>x?"启用":"关闭";
+  const node=(title,detail,section,block="",status="条件触发")=>h("button",{
+    type:"button",class:"flow-node",onclick:()=>goToConfig(section,block)},h("strong",{},title),
+    h("span",{class:"flow-status"},status),h("small",{},detail));
+  const row=(...nodes)=>h("div",{class:"flow-row"},nodes);
+  return panel("消息处理流程 · 当前配置草稿",
+    h("p",{class:"help"}, "静态配置视图。点击节点定位实际设置；不代表实时运行状态。"+(state.dirty?"含未保存修改。":"当前已保存。")),
+    h("div",{class:"flow-layout"},
+      h("div",{class:"flow-main"},
+        row(node("01 新消息接入","AstrBot 平台 / 指令 / 群或私聊","access","access_mode",label(a.mode||"off"))),
+        row(node("02 权限和过滤","平台白名单、用户屏蔽、会话授权；未授权停止接管","access","access_groups","必经")),
+        row(node("03 消息存储 / 附件索引","文字与附件索引 · 保留 "+p.raw_retention_days+" 天；实际图片异步落盘","persona","persona_context",yes(p.history_enabled))),
+        row(node("04 合并 / 触发检查","普通合并 "+d.merge_wait_seconds+" 秒 · 关注期 "+d.attention_merge_seconds+" 秒；先检查限频","decision","decision_trigger","必经")),
+        h("div",{class:"flow-split"},
+          h("div",{class:"flow-branch"},h("span",{class:"flow-branch-title"},"明确请求"),
+            node("@ / 引用 / 点名 / 私聊","直接触发或智能点名；明确请求跳过普通冷却，硬限频仍有效","decision","decision_trigger","明确")),
+          h("div",{class:"flow-branch"},h("span",{class:"flow-branch-title"},"普通群聊"),
+            node("固定关注窗口 / 独立冷却","关注 "+d.continuation_seconds+" 秒；结束冷却 "+d.attention_cooldown_seconds+" 秒","decision","decision_limits",yes(d.enabled)),
+            node("普通概率抽样 / 读空气判断","基础 "+Math.round((d.ordinary_check_probability||0)*100)+"% · 动态 "+yes(d.dynamic_enabled)+"；关注期直接判断整群","decision","decision_dynamic","有新消息才判断"),
+            h("div",{class:"flow-exit"},"未抽中 / 冷却 / 不适合接话 → 静默（保留记录）"))),
+        row(node("05 人格 / 上下文 / 记忆与可选视觉","上下文 "+p.context_messages+" 条；记忆 "+yes(m.enabled)+"；识图 "+label(r.vision_strategy)+"。明确媒体指令或已满足的参考图任务可直接进入独立媒体任务。","persona","persona_core","选中回复")),
+        row(node("06 主聊天模型","按会话或指定 Provider · 有权限才加载工具","models","models_routing","按需")),
+        h("div",{class:"flow-split"},
+          h("div",{class:"flow-branch"},node("普通文本 / 按需工具","工具最多 "+r.max_tool_calls+" 次；工具结果返回主模型","reply","reply_tools","可选循环")),
+          h("div",{class:"flow-branch"},node("媒体任务 / 先应答","绘图、TTS、音视频等独立任务；缺素材先追问，长任务 "+yes(media.acknowledge_long_tasks),"media","","异步可选"))),
+        row(node("07 内容整理 / 多段输出","每段 "+r.split_chars+" 字 · 最多 "+r.max_parts+" 段；可打断","reply","reply_delivery",yes(r.split_enabled))),
+        row(node("08 正常文字提交 / 附图选择","表情包自动 "+yes(s.send_enabled)+"；完整文字提交、语境适合且素材授权才附一张","stickers","sticker_send","按需")),
+        row(node("09 发送记录 / 计数更新","提交适配器后记录；普通续聊不延长原窗口，明确回复可新开窗口","decision","decision_limits","结束"))),
+      h("aside",{class:"flow-background"},h("h3",{},"独立后台分支"),
+        h("p",{class:"help"},"与当前回复并行；不为这些工作主动插话。"),
+        node("原图归档 / 缓存清理","保留 "+p.raw_retention_days+" 天 · "+p.history_cache_mb+" MB","persona","persona_context",yes(p.history_enabled)),
+        node("表情包收藏 / 评分","每日评估 "+s.daily_evaluations+" 次，独立磁盘容量","stickers","sticker_collect",yes(s.collect_enabled)),
+        node("长期记忆批处理","条数 "+m.batch_messages+" 或 "+m.flush_minutes+" 分钟","memory","memory_extract",yes(m.enabled)),
+        node("人物认知卡 / 实验性学习","自动认知 "+yes(m.profile_auto_enabled)+"；表达、习惯、自主研究 "+(m.pause_experimental_learning?"暂停":"按配置"),"memory","memory_profile","有界整理"),
+        node("外部数据 / Dota","高分局每小时最多 "+c.dota?.sample_hourly_matches+" 次明细；配额闸门独立","dota","dota_quota",yes(c.dota?.enabled)),
+        node("预算、持久账本与维护","主聊天 / 辅助 / 媒体分别计量","budget","","持续边界"))));
+}
 function drawConfig() {
   const form = state.editMode === "form";
+  const json = state.editMode === "json";
   const groupContainer = h("div");
   const subnav = h("div", { class: "config-subnav", "aria-label": "当前模块子区块导航" });
   const picker = selected(state.configCategory,
@@ -1735,13 +1910,14 @@ function drawConfig() {
     h(
       "div",
       { class: "toolbar" },
-      btn("可视化", () => switchMode("form"), form ? "active" : "secondary"),
+      btn("可视化配置", () => switchMode("form"), form ? "active" : "secondary"),
       btn(
         "JSON 编辑",
         () => switchMode("json"),
-        !form ? "active" : "secondary",
+        json ? "active" : "secondary",
       ),
-      state.config.presets ? btn("场景预设与会话覆盖", () => safe(editScenario), "secondary") : null,
+      btn("处理流程",()=>switchMode("flow"),state.editMode==="flow"?"active":"secondary"),
+      btn("场景预设与会话覆盖", () => safe(editScenario), "secondary"),
       form
         ? h("div", { class: "category-picker" }, picker)
         : null,
@@ -1765,7 +1941,7 @@ function drawConfig() {
     // UI-02: Visual mode shows sub-block quick navigation; JSON operations appear ONLY in JSON edit mode.
     form
       ? subnav
-      : h(
+      : json ? h(
           "div",
           { class: "toolbar" },
           btn("复制完整 JSON", copyJson, "small"),
@@ -1784,7 +1960,7 @@ function drawConfig() {
               }),
             "small",
           ),
-        ),
+        ) : null,
   );
   const backups = state.config.backups || [];
   const restoreSelect = selected("", [
@@ -1820,6 +1996,8 @@ function drawConfig() {
   if (form) {
     drawFields(groupContainer, subnav);
     page.replaceChildren(controls, groupContainer, backupPanel);
+  } else if (!json) {
+    page.replaceChildren(controls,processingFlow(),backupPanel);
   } else {
     const editor = textarea(
       JSON.stringify(state.draft, null, 2),
@@ -2075,7 +2253,7 @@ async function renderUsers(token) {
       h(
         "p",
         { class: "help" },
-        "同平台身份自动关联；跨平台账号仅由管理员确认绑定。通用称呼与同人格关系共用，聊天记录和会话权限仍隔离。展开可管理跨平台、认知概述与私聊额度。",
+        "同平台身份自动关联；跨平台账号仅由管理员确认绑定。通用称呼与同人格关系共用，聊天记录和会话权限仍隔离。展开管理账号与会话，认知卡按人格单独查看。",
       ),
       filterToolbar("users"),
       h("div",{class:"identity-list"},rows.length?rows:h("div",{class:"empty"},"没有匹配的用户档案")),
@@ -2118,20 +2296,7 @@ function identityCard(r, selectedScope) {
       h("div",{},h("strong",{},"私聊今日 Token"),h("div",{class:"help"},
         fmt(r.private_budget.used)+" / "+fmt(r.private_budget.limit)+(r.private_budget.enabled?"":" · 暂未限制")+
         (r.private_budget.override!==null?" · 专属":" · 默认"))),
-      btn("调整额度",()=>editPrivateLimit(r),"small")):null,
-    ...(r.relationships||[]).map(rel=>{
-      const profile=(r.profiles||[]).find(p=>p.persona===rel.persona);
-      const histCount=(profile?.history||[]).length;
-      return h("div",{class:"identity-member-heading"},
-        h("div",{},h("strong",{},rel.persona+" · 认知概述 / OC 认知卡"),
-          profile?.summary?h("div",{class:"help"},profile.summary.slice(0,160)+(profile.summary.length>160?"…":""),
-            profile.stale?statusPill("来源已变化","waiting"):statusPill("已生效","success"),
-            profile.pending?statusPill("有待审核预览","waiting"):null,
-            histCount?h("span",{class:"help"}," · 认知变化 "+histCount+" 条"):null)
-          :profile?.pending?h("div",{class:"help"},statusPill("有待审核预览","waiting")," ",String(profile.pending.summary||"").slice(0,120))
-          :h("small",{class:"help"},statusPill("尚未生成","waiting"))),
-        btn("查看/编辑概述",()=>editIdentityProfile(r,rel.persona),"small"));
-    })));
+      btn("调整额度",()=>editPrivateLimit(r),"small")):null));
   body.hidden=!expanded;
   const toggle=btn(expanded?"收起会话":"展开会话",()=>{
     body.hidden=!body.hidden;
@@ -2157,7 +2322,7 @@ function identityCard(r, selectedScope) {
         h("div",{class:"help"},"累计 "+fmt(rel.interactions)+" 次 · 近7天 "+fmt(rel.recent_interactions)+" 次")))),
       h("div",{class:"actions identity-actions"},
         btn("编辑档案",()=>editGlobalUser(r),"primary small"),toggle,
-        btn("关联记忆",()=>{const f=filterFor("memory");Object.assign(f,{scope:"",q:r.identity_id,kind:"",state:"",offset:0});pageChange("memory");},"small"))),
+        btn("认知卡",()=>openIdentityProfile(r),"small"))),
     body);
 }
 
@@ -2217,12 +2382,22 @@ function editPrivateLimit(r) {
     if(still(token))await renderUsers(token);
   });
 }
+function identityPersonas(r){
+  return [...new Set([...(r.relationships||[]),...(r.profiles||[]),...(r.memberships||[])].map(x=>x.persona).filter(Boolean))];
+}
+function openIdentityProfile(r){
+  const personas=identityPersonas(r);
+  if(personas.length)editIdentityProfile(r,personas[0]);
+  else showDialog("认知卡 · "+(r.display_name||r.name),[h("p",{class:"empty"},"尚未观察到该用户对应的人格。")],null);
+}
 function editIdentityProfile(r,persona) {
   const token=state.epoch, existing=(r.profiles||[]).find(p=>p.persona===persona);
   let summary=existing?.summary||"", sources=clone(existing?.source_ids||[]);
   let firstImpression=existing?.first_impression||"";
   let card=clone(existing?.card||{facts:[],interests:[],interaction_style:"",impression:""});
   let changeNote="";
+  let generating=false;
+  const initial=JSON.stringify({summary,sources,firstImpression,card,changeNote});
   const field=textarea(summary,v=>summary=v,5);
   const firstField=textarea(firstImpression,v=>firstImpression=v,2);
   const factsField=textarea((card.facts||[]).join("\n"),v=>card.facts=v.split("\n").map(x=>x.trim()).filter(Boolean),3);
@@ -2239,6 +2414,7 @@ function editIdentityProfile(r,persona) {
   const request=btn("按现有记忆生成",()=>safe(async()=>{
     if(!confirm("使用辅助模型生成一份可审核 OC 认知卡预览？本次会消耗辅助 Token，不自动保存。"))return;
     request.disabled=true;
+    generating=true;
     genStatus.replaceChildren(statusPill("整理中…","running"));
     try{
       const result=await post("users/identity/profile",{action:"generate",identity_id:r.identity_id,persona,confirm:true});
@@ -2257,7 +2433,7 @@ function editIdentityProfile(r,persona) {
     }catch(err){
       genStatus.replaceChildren(statusPill("整理失败","failed"));
       throw err;
-    }finally{request.disabled=false;}
+    }finally{request.disabled=false;generating=false;}
   }),"small");
   const pending=existing?.pending;
   const pendingBox=pending?h("div",{class:"oc-pending-box"},
@@ -2279,7 +2455,18 @@ function editIdentityProfile(r,persona) {
       h("strong",{},dt(item.at))," · ",item.change,
       item.source_ids?.length?h("small",{class:"help"},"（证据 "+item.source_ids.map(x=>"#"+x).join("、")+"）"):null))):
     h("small",{class:"help"},"暂无认知变化记录。");
-  showDialog("认知概述 · "+(r.display_name||r.name)+" / "+persona,[
+  const tabs=h("div",{class:"oc-tabs",role:"group","aria-label":"认知卡人格标签"},identityPersonas(r).map(p=>
+    h("button",{type:"button",class:"button "+(p===persona?"active":"secondary"),"aria-pressed":p===persona,onclick:()=>{
+      if(p===persona)return;
+      if(generating){notice("正在生成，请等待完成后切换。");return;}
+      if(initial!==JSON.stringify({summary,sources,firstImpression,card,changeNote})&&!confirm("当前人格有未保存的认知卡编辑，确认舍弃并切换？"))return;
+      editIdentityProfile(r,p);
+    }},p)));
+  showDialog("认知卡 · "+(r.display_name||r.name),[
+    tabs,
+    h("div",{class:"toolbar"},h("strong",{},persona),
+      statusPill(existing?.summary?(existing.stale?"来源已变化":"已保存"):"尚未生成",existing?.summary&&!existing.stale?"success":"waiting"),
+      existing?.pending?statusPill("有待审核预览","waiting"):null),
     pendingBox,
     line("初印象（建立后保留）",firstField,"首次根据有效证据建立后保留，不随普通更新自动覆盖。"),
     line("概述",field,"只有已保存、全部来源仍有效且在当前会话可见的摘要才提供给聊天模型；不根据跨群资料推断。"),
@@ -3008,6 +3195,64 @@ function editStyle(r) {
   );
 }
 
+function usageColor(key){
+  let hash=2166136261;
+  for(const ch of String(key)){hash=Math.imul(hash^ch.charCodeAt(0),16777619)>>>0;}
+  return "hsl("+(hash%360)+",62%,"+(49+((hash>>>10)%12))+"%)";
+}
+function usageCategory(row,group){return group==="module"?row.module:row.provider;}
+function dailyUsageChart(res,f,base,rows){
+  const group=f.chartGroup||"provider",metric=f.chartMetric||"tokens",key=f.chartKey||"";
+  const keys=[...new Set(base.map(r=>usageCategory(r,group)))].sort();
+  const names=Object.fromEntries(base.map(r=>[usageCategory(r,group),group==="module"?label(r.module):(r.provider_label||r.provider)]));
+  const measure=r=>metric==="calls"?Number(r.calls||0):metric==="cost"?Number(r.cost_cny_estimate||0):Number(r.input_other||0)+Number(r.input_cached||0)+Number(r.output||0);
+  const today=res.today||base[0]?.day||new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  const days=Array.from({length:f.days},(_,i)=>new Date(Date.parse(today+"T00:00:00Z")-(f.days-1-i)*86400000).toISOString().slice(0,10));
+  const byDay=Object.fromEntries(days.map(d=>[d,{parts:{},unknown:0,estimated:0}]));
+  for(const r of rows){
+    const day=byDay[r.day];if(!day)continue;
+    const k=usageCategory(r,group);
+    day.parts[k]=(day.parts[k]||0)+measure(r);
+    day.unknown+=metric==="cost"&&r.cost_cny_estimate==null?1:0;
+    day.estimated+=Number(r.estimated||0);
+  }
+  const total=d=>Object.values(d.parts).reduce((a,b)=>a+b,0);
+  const maximum=Math.max(0,...days.map(d=>total(byDay[d])));
+  const unit=metric==="tokens"?"Token":metric==="calls"?"次":"CNY（估算）";
+  const value=v=>metric==="cost"?Number(v).toFixed(6):fmt(v);
+  const displayedKeys=keys.filter(k=>!key||k===key);
+  function details(date){
+    const d=byDay[date];
+    showDialog(date+" · "+unit,[
+      h("p",{},"合计 "+value(total(d))+" "+unit+(d.unknown?"（部分价格未知）":"")),
+      table(["分类",unit],displayedKeys.map(k=>[names[k]||k,value(d.parts[k]||0)])),
+      d.unknown?h("p",{class:"warning"},"存在 "+d.unknown+" 条无价格账本记录，未计入费用。"):null,
+      h("p",{class:"help"},"估算调用 "+fmt(d.estimated)+" 次。没有账本记录的日期显示0。")],null);
+  }
+  const bars=days.map((date,i)=>{
+    const d=byDay[date],v=total(d);
+    return h("button",{type:"button",class:"usage-day"+(d.unknown?" uncertain":""),
+      title:date+" · "+value(v)+" "+unit+(d.unknown?" · 部分价格未知":""),onclick:()=>details(date)},
+      h("div",{class:"usage-stack"},displayedKeys.map(k=>d.parts[k]>0?h("i",{style:"height:"+(maximum?d.parts[k]/maximum*100:0)+"%;background:"+usageColor(k),
+        title:(names[k]||k)+" · "+value(d.parts[k])}):null)),
+      h("span",{class:"usage-date"},f.days<=30||i%Math.ceil(f.days/13)===0||i===days.length-1?date.slice(5):""));
+  });
+  return panel("每日用量趋势",
+    h("div",{class:"toolbar"},
+      selected(group,[["provider","按模型 / Provider"],["module","按功能"]],v=>{f.chartGroup=v;f.chartKey="";pageChange("usage");}),
+      selected(key,[["","全部分类"],...keys.map(k=>[k,names[k]||k])],v=>{f.chartKey=v;pageChange("usage");}),
+      selected(metric,[["tokens","Token 总量"],["calls","调用次数"],["cost","估算费用"]],v=>{f.chartMetric=v;pageChange("usage");})),
+    h("p",{class:"help"},days[0]+" 至 "+today+" · 北京时间 · "+unit+" · 点击某日查看分类明细。"+
+      (metric==="cost"?"仅累计已配置单价；未知费用不按0计入。":"无账本记录的日期为0，供应商缺失用量时包含估算。")),
+    h("div",{class:"usage-legend"},displayedKeys.map(k=>h("span",{},h("i",{style:"background:"+usageColor(k)}),names[k]||k)),
+      !displayedKeys.length?h("span",{},"此范围尚无模型使用记录"):null),
+    h("div",{class:"usage-chart"},
+      h("div",{class:"usage-axis"},[1,.75,.5,.25,0].map(v=>h("span",{},value(maximum*v)))),
+      h("div",{class:"usage-chart-scroll"},
+        h("div",{class:"usage-chart-canvas",style:"min-width:"+Math.max(480,f.days*37)+"px"},bars))),
+    h("p",{class:"help"},"当前筛选合计 "+value(rows.reduce((v,r)=>v+measure(r),0))+" "+unit+
+      (metric==="cost"&&rows.some(r=>r.cost_cny_estimate==null)?" · 部分费用未知":"")+"；原生媒体单位和外部接口不计入本图。"));
+}
 async function renderUsage(token) {
   const f = filterFor("usage");
   f.days ||= 15;
@@ -3016,7 +3261,10 @@ async function renderUsage(token) {
     get("media/status").catch(() => ({jobs: [], items: []})),
   ]);
   if (!still(token)) return;
-  const rows = (res.items || []).filter(r=>!f.pool || r.budget_pool===f.pool);
+  const base=(res.items||[]).filter(r=>!f.pool||r.budget_pool===f.pool);
+  const group=f.chartGroup||"provider";
+  if(f.chartKey&&!base.some(r=>usageCategory(r,group)===f.chartKey))f.chartKey="";
+  const rows=base.filter(r=>!f.chartKey||usageCategory(r,group)===f.chartKey);
   const total = rows.reduce(
     (s, r) => s + r.input_other + r.input_cached + r.output,
     0,
@@ -3058,7 +3306,7 @@ async function renderUsage(token) {
       card("估算调用", fmt(estimated), "未收到供应商 Token 用量"),
     ),
     panel(
-      "模块分布",
+      "用量范围",
       h(
         "div",
         { class: "toolbar" },
@@ -3081,6 +3329,7 @@ async function renderUsage(token) {
       ),
       ...bars,
     ),
+    dailyUsageChart(res,f,base,rows),
     ...((res.media || []).length ? [panel("媒体用量",
       table(["日期", "能力", "Provider", "用量（含估算）", "成功 / 失败 / 未知 / 取消", "估算费用 CNY"],
         res.media.map(row => [row.day, label(row.kind), row.provider,
@@ -3115,7 +3364,7 @@ async function renderUsage(token) {
           r.day,
           label(r.budget_pool),
           label(r.module),
-          r.provider,
+          r.provider_label||r.provider,
           `${r.calls} / ${r.failures}`,
           fmt(r.input_other),
           fmt(r.input_cached),
@@ -3171,6 +3420,7 @@ async function renderLogs(token) {
         "INTERRUPT",
         "RESEARCH",
         "RELAY",
+        "STICKER",
       ],
     ],
     (v) => (f.module = v),
@@ -3308,6 +3558,102 @@ async function renderResearch(token){
       notes.length?notes:h("p",{class:"empty"},"还没有自主学习笔记。"),pager(f,notes.length,()=>pageChange("research"))),
     panel("近期学习任务",table(["时间","人格","来源","主题","状态","原因","Token"],runs)));
 }
+async function renderStickers(token){
+  const f=filterFor("stickers");f.limit=18;f.sort||="score";
+  const [res]=await Promise.all([get("stickers",{q:f.q||"",scope:f.scope||"",persona:f.persona||"",sort:f.sort,offset:f.offset,limit:f.limit}),
+    refreshSessions().catch(()=>[])]);
+  if(!still(token))return;
+  const s=res.status||{},items=res.items||[];
+  const groups=(state.sessions||[]).filter(x=>x.kind==="group");
+  const persons=[...new Set(groups.map(x=>x.persona).filter(Boolean))].sort();
+  const refreshPage=()=>pageChange("stickers");
+  async function action(x,kind,extra={}){
+    const response=await post("stickers/action",{action:kind,id:x.id,...extra});
+    notice(response.state==="capacity"?"容量不足，未替换旧收藏":"操作完成","success");
+    if(still(token))await refreshPage();
+    return response;
+  }
+  function details(x){
+    safe(async()=>{
+      const r=await get("stickers/preview",{id:x.id});
+      showDialog(x.label,[
+        h("img",{class:"sticker-full",src:r.image,alt:x.label}),
+        h("div",{class:"toolbar"},badge("评分 "+x.score),badge(x.locked?"已锁定":"未锁定"),
+          statusPill(x.authorized&&x.available?"可用":"当前来源未授权或文件不可用")),
+        h("p",{},"标签："+(x.tags||[]).join("、")),
+        h("p",{class:"help"},"来源："+scopeName(x.scope)+" · "+x.persona),
+        h("p",{},"评分理由："+x.reason),
+        h("small",{class:"help"},"评分版本："+x.version+" · "+dt(x.scored)+" · 收录 "+dt(x.created))],null);
+    });
+  }
+  function remove(x){
+    let blocked=true;
+    showDialog("删除收藏 · "+x.label,[h("p",{class:"help"},"删除只移除表情包库收藏，不动聊天档案。其他会话的独立收藏仍保留。"),
+      check("禁止此会话再次自动收录同一内容",true,v=>blocked=v)],async()=>{await action(x,"delete",{blocked});},"确认删除");
+  }
+  function add(){
+    const choose=selected(f.scope||"",[["","选择已观察的许可群聊 / 人格"],...groups.map(g=>[g.scope,sessionLabel(g)])]);
+    const file=h("input",{type:"file",accept:"image/png,image/jpeg,image/gif,image/webp"});
+    const name=input("",()=>{},"给表情包起个名字");
+    const score=h("input",{type:"number",value:80,min:0,max:100,step:1});
+    const tags=input("",()=>{},"笑、接梗、可爱…");
+    showDialog("手动添加表情包",[
+      line("来源群及人格",choose,"必须在运行配置中授权收藏群；其后只能在同一作用域使用。"),
+      line("原图",file,"PNG/JPEG/GIF/WebP；单图上限 "+fmt(s.max_image_kb)+"KB。"),
+      line("名称",name),line("收藏分数",score),line("标签",tags),
+      h("p",{class:"help"},"手动添加由管理员确认内容适宜。满额时仍须严格高于可替换的未锁定项。")
+    ],async()=>{
+      const image=file.files?.[0];
+      if(!choose.value||!image||!name.value.trim())throw new Error("请选择来源（群与人格）、图片并填写名称");
+      if(image.size>(s.max_image_kb||4096)*1024)throw new Error("图片超出单图限制");
+      const encoded=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(",",2)[1]);reader.onerror=reject;reader.readAsDataURL(image);});
+      const response=await post("stickers/action",{action:"add",scope:choose.value,image:encoded,label:name.value,
+        score:Number(score.value),tags:tags.value.split(/[、,，\n]/).map(x=>x.trim()).filter(Boolean)});
+      if(!["accepted","replaced","duplicate"].includes(response.state))throw new Error("未收录："+label(response.state));
+      notice(response.state==="duplicate"?"内容已存在":"图片已收录","success");
+      await refreshPage();
+    },"添加收藏");
+  }
+  const gallery=items.map(x=>{
+    const rescore=btn("重新评分",()=>safe(async()=>{
+      if(!confirm("使用辅助模型重新评估本张图片？本次会计入每日评估额度。"))return;
+      rescore.disabled=true;
+      try{await action(x,"rescore");}finally{rescore.disabled=false;}
+    }),"small");
+    return h("article",{class:"sticker-card"},
+      h("button",{type:"button",class:"sticker-thumb",title:"点击查看原图",onclick:()=>details(x),disabled:!x.available},
+        x.thumbnail?h("img",{src:x.thumbnail,alt:x.label,loading:"lazy"}):h("span",{},"无缩略图")),
+      h("div",{class:"sticker-card-info"},h("div",{class:"sticker-name"},h("strong",{},x.label),badge(String(x.score),"good")),
+        h("div",{class:"help"},(x.tags||[]).join(" · ")||"无标签"),
+        h("div",{class:"help"},scopeName(x.scope)+" · "+x.persona),
+        h("div",{class:"help"},dt(x.created)+" · "+(Number(x.size||0)/1024).toFixed(1)+" KB"),
+        h("div",{class:"toolbar"},x.locked?badge("锁定","warn"):null,statusPill(x.available&&x.authorized&&x.suitable?"可用":"不可用/待确认")),
+        h("p",{class:"sticker-reason",title:x.reason},x.reason||"无评分说明"),
+        h("div",{class:"actions"},btn(x.locked?"解锁":"锁定",()=>safe(()=>action(x,x.locked?"unlock":"lock")),"small"),rescore,
+          btn("删除",()=>remove(x),"small danger"))));
+  });
+  const scopeControl=selected(f.scope||"",[["","全部来源群"],...groups.map(g=>[g.scope,sessionLabel(g)])],v=>{f.scope=v;f.offset=0;refreshPage();});
+  page.replaceChildren(
+    h("div",{class:"cards compact-cards"},
+      card("收藏条目",fmt(s.count)+" / "+fmt(s.limit),"锁定 "+fmt(s.locked)),
+      card("原图空间",(Number(s.bytes||0)/1048576).toFixed(1)+" MB","上限 "+(Number(s.cap_bytes||0)/1048576).toFixed(0)+" MB"),
+      card("今日模型评估",fmt(s.evaluated_today)+" / "+fmt(s.daily_evaluations),"候选队列 "+fmt(s.queue)),
+      card("自动发送",s.send_enabled?"已启用":"关闭",s.explicit_enabled?"允许明确索要（仍须授权）":"明确索要关闭")),
+    ...(s.over_cap?[h("div",{class:"warning"},"当前收藏超过配置容量；锁定项不会自动删除，无法安全替换时暂停新增。")]:[]),
+    panel("表情包收藏",
+      h("p",{class:"help"},"收藏与发送独立。仅同会话、同人格、来源仍获授权的图片可用。真实 GIF/自定义 QQ 表情的发送效果取决于适配器。"),
+      h("div",{class:"toolbar"},btn(s.collect_enabled?"配置收藏（已启用）":"配置收藏（关闭）",()=>goToConfig("stickers","sticker_collect"),"small"),
+        btn("配置发送",()=>goToConfig("stickers","sticker_send"),"small"),btn("手动添加",add,"primary small")),
+      h("div",{class:"toolbar"},scopeControl,selected(f.persona||"",[["","全部人格"],...persons.map(p=>[p,p])],v=>{f.persona=v;f.offset=0;refreshPage();}),
+        selected(f.sort,[["score","按分数"],["time","按收录时间"]],v=>{f.sort=v;f.offset=0;refreshPage();}),
+        h("div",{class:"grow"},input(f.q||"",v=>f.q=v,"名称、标签、评分理由…")),
+        btn("查询",()=>{f.offset=0;refreshPage();})),
+      gallery.length?h("div",{class:"sticker-grid"},gallery):h("p",{class:"empty"},"还没有符合条件的收藏。"),
+      pager(f,items.length,refreshPage,res.total)),
+    panel("最近表情包提交记录",h("p",{class:"help"},"自动发送与明确索要分别计额；仅已提交表示适配器接受调用，不代表客户端送达。未知状态不会自动重发。"),
+      table(["时间","会话","表情包","方式","状态"],(res.sends||[]).map(x=>[dt(x.ts),scopeName(x.scope),x.label,x.automatic?"自动附加":"明确索要",statusPill(x.state)]))));
+}
+
 async function renderRelay(token){
   await refreshSessions();
   const r=await get("relay");

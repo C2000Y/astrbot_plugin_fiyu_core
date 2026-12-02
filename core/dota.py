@@ -876,7 +876,7 @@ class DotaService:
                     if len(data) > 32 * 1024 * 1024:
                         raise InvalidStatsFormat("接口数据过大")
                 result = json.loads(data)
-                list_endpoint = url in (PUBLIC_STATS_URL, PRO_LIST, PATCHES, PUBLIC_MATCHES) or bool(re.fullmatch(
+                list_endpoint = url.split("?",1)[0] in (PUBLIC_STATS_URL, PRO_LIST, PATCHES, PUBLIC_MATCHES) or bool(re.fullmatch(
                     r"https://api\.opendota\.com/api/heroes/[1-9]\d{0,3}/matches", url
                 ))
                 if not isinstance(result, list if list_endpoint else dict):

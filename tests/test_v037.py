@@ -322,13 +322,15 @@ class PublicSampleTests(IsolatedAsyncioTestCase):
         with TemporaryDirectory() as temporary:
             cfg=defaults()["dota"]
             cfg["sample_hourly_matches"]=2
-            listing=[{"match_id":i,"avg_rank_tier":75,"start_time":int(now())-100} for i in range(100,105)]
+            listing=[{"match_id":i,"avg_rank_tier":75,"start_time":int(now())-6000,
+                      "game_mode":22,"lobby_type":7,"duration":1800} for i in range(100,105)]
             def match(mid):
-                return {"match_id":mid,"start_time":int(now())-100,"radiant_win":True,"patch":60,
+                return {"match_id":mid,"start_time":int(now())-6000,"radiant_win":True,"patch":60,
+                    "game_mode":22,"lobby_type":7,"duration":1800,
                     "players":[{"hero_id":i+1,"player_slot":i if i<5 else i+123,"lane_role":2,
                                 "purchase_log":[{"time":1000,"key":"blink"}]} for i in range(10)]}
             async def fetch(url,settings):
-                return listing if url==PUBLIC_MATCHES else match(int(url.rsplit("/",1)[1]))
+                return listing if url.startswith(PUBLIC_MATCHES+"?") else match(int(url.rsplit("/",1)[1]))
             request=AsyncMock(side_effect=fetch)
             samples=PublicSamples(Path(temporary),request,Mock())
             self.assertEqual((await samples.collect(cfg))["added"],2)
@@ -345,14 +347,17 @@ class PublicSampleTests(IsolatedAsyncioTestCase):
             samples=PublicSamples(Path(temporary),None,Mock())
             def row(mid,patch,lane):
                 return {"match_id":mid,"start_time":now(),"patch_id":patch,"avg_rank_tier":75,
-                    "radiant_win":True,"lineup":[{"hero_id":1,"side":"radiant","lane_role":lane,
-                    "purchases":[{"item_key":"blink","time_seconds":1000}]}]}
+                    "ranked_verified":True,"game_mode":22,"lobby_type":7,
+                    "radiant_win":True,"lineup":[{"hero_id":i+1,"side":"radiant" if i<5 else "dire",
+                    "lane_role":lane if i==0 else 1,
+                    "purchases":[{"item_key":"blink","time_seconds":1000}]} for i in range(10)]}
             samples.data["matches"]=[row(1,60,2),row(2,None,2),row(3,59,2),row(4,60,None)]
             idx=AliasIndex([{"id":1,"name":"npc_dota_hero_antimage","name_loc":"敌法师"}],{})
             result=samples.query(defaults()["dota"],idx,min_games=1)
             self.assertEqual(result["patch_id"],60)
             self.assertEqual(result["rows"][0]["games"],1)
-            self.assertEqual(result["missing_lane"],1)
+            self.assertEqual(result["missing_lane_players"],1)
+            self.assertEqual(result["missing_lane_matches"],1)
             equipment=samples.query(defaults()["dota"],idx,items=True,hero_id=1,min_games=1)
             self.assertEqual(equipment["rows"][0]["games"],2)
             self.assertIn("不是完整出装",equipment["limitations"])

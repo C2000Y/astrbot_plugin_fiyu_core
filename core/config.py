@@ -391,6 +391,7 @@ SCHEMA = [
                 high=600,
             ),
             field("attention_merge_seconds", "续聊消息合并等待（秒）", 2.5, "关注窗口内等待补充文字，最长合并6秒；无新消息不调用模型。", low=0, high=6),
+            field("attention_cooldown_seconds", "续聊窗口结束后冷却（秒）", 20, "固定关注窗口自然结束后的独立冷却；期间只跳过普通读空气判断，明确请求及聊天归档照常。0关闭。", low=0, high=600),
             field(
                 "unsolicited_window_seconds",
                 "普通插话统计窗口（秒）",
@@ -868,9 +869,14 @@ SCHEMA = [
             field("foreground_reserve_percent", "即时查询预留比例（%）", 50, "后台最多使用未预留部分；不会重复扣减请求计数。", low=0, high=100),
             field("query_request_limit", "每次工具查询外部请求上限", 5, "只统计实际发出的 OpenDota 请求，缓存命中不扣次数。", low=1, high=20),
             field("sample_enabled", "采集高分局样本", True, "每小时渐进收集，额度不足时暂停。无模型费用。"),
-            field("sample_hourly_matches", "每小时目标明细数", 10, "目标而非保证，失败与重复不强行补抓。", low=0, high=30),
+            field("sample_hourly_matches", "每小时目标明细数", 10, "新局和回补共用明细请求上限；列表另外计一次，失败仍占实际配额。", low=0, high=30),
             field("sample_min_rank", "样本最低平均段位编号", 70, "OpenDota 原始段位编号；列表按平均段位筛选。", low=10, high=80),
             field("sample_days", "比赛样本保留天数", 30, "本地统计标明版本和样本量。", low=1, high=90),
+            field("sample_delay_minutes", "比赛结束后等待解析（分钟）", 45, "尽量采集已结束一段时间的排位，减少缺字段的首次请求。", low=0, high=360),
+            field("sample_retry_minutes", "缺字段回查间隔（分钟）", 60, "仅按原比赛编号有界回查，不提交解析任务；小时采集周期仍生效。", low=15, high=1440),
+            field("sample_max_attempts", "单场最大明细尝试数", 4, "包含首次与失败请求；限额不足而未发出请求不消耗次数。", low=1, high=10),
+            field("sample_wait_hours", "缺字段最长回补期（小时）", 48, "超期不再自动重查，已经验证且字段可用的统计仍保留。", low=1, high=168),
+            field("sample_backfill_percent", "每小时回补明细占比（%）", 30, "先留给到期回补，剩余用于新候选；新候选不足可继续回补。", low=0, high=100),
             field(
                 "enabled",
                 "启用 Dota 2",
@@ -1103,6 +1109,7 @@ SCHEMA = [
                     "ocr": 0,
                     "embedding": 0,
                     "research": 0,
+                    "sticker_collect": 0,
                 },
                 "0=不限制。预算按模块统计，模型重试/多轮工具均计入插件发起的请求。",
                 widget="json",
@@ -1192,6 +1199,28 @@ SCHEMA = [
             *[field(kind, title, media_defaults(kind),
                     "默认关闭。独立授权、预算、Provider 和超时。", children=media_fields(kind))
               for kind, title in MEDIA_LABELS.items()],
+        ],
+    },
+    {
+        "key": "stickers", "label": "表情包库",
+        "fields": [
+            field("collect_enabled","自动收藏",False,"仅许可群中的新图片；后台独立评估，不触发回复。"),
+            field("allowed_groups","许可收藏群",[],"空列表不授权；使用群号或完整会话 UMO。撤销授权后原收藏也不可用于发送。",widget="groups"),
+            field("personas","许可人格 ID",[],"空列表表示许可群中已接管的各人格；条目仍按实际人格和会话隔离。",widget="lines"),
+            field("provider","表情包评估 Provider","","留空复用视觉 Provider；单次判断是否适合收藏、分数和标签。",widget="chat_provider"),
+            field("likes","喜欢的主题与风格","","辅助当前人格的收藏评分。"),
+            field("dislikes","不喜欢的主题与风格","","不因高分而自动发送。"),
+            field("minimum_score","最低自动收藏分数",70,"0～100；已满时必须严格高于所有被替换的未锁定项。",low=0,high=100),
+            field("max_count","收藏条目总上限",200,"全库计数；不同会话授权独立，图片原始字节去重。",low=1,high=1000),
+            field("max_mb","收藏原图总容量（MB）",128,"独立于聊天档案；锁定项超过下调后的容量时暂停新增。",low=1,high=1024),
+            field("max_image_kb","每张原图最大容量（KB）",4096,"大图跳过；保留原始静态/动图，适配器实际发送效果需验证。",low=64,high=8192),
+            field("daily_evaluations","每日最多模型评估次数",20,"自动、手动重评共用；同时遵守辅助池、模块和并发限制。0=暂停评估。",low=0,high=500),
+            field("send_enabled","自动发送表情包",False,"仅正常文字回复完整提交后，轻松聊天时最多附一张；不另行插话。"),
+            field("explicit_enabled","响应明确表情包索要",True,"独立于自动发送；仍需许可发送群、明确请求、上下文合适及实际素材。"),
+            field("send_groups","许可发送群",[],"空列表不授权。仅使用同会话、同人格且来源仍获授权的收藏。",widget="groups"),
+            field("send_gap_minutes","自动发送群内冷却（分钟）",10,"同一实际群内共享；重启保留。",low=1,high=1440),
+            field("daily_sends","每日每群自动发送上限",3,"0=暂停自动发送；同图24小时内不自动重复。",low=0,high=30),
+            field("explicit_daily_sends","每日每群明确索要上限",5,"独立额度，同群至少间隔1分钟；0=不发送。",low=0,high=50),
         ],
     },
     {
@@ -1513,6 +1542,14 @@ def validate(raw: Any) -> dict:
         except ValueError as exc:
             raise ConfigError(f"media.{kind} {exc}") from None
     overrides = cfg["sessions"]["overrides"]
+    stickers=cfg["stickers"]
+    for key in ("allowed_groups","send_groups","personas"):
+        stickers[key]=bounded_strings(stickers[key],"stickers."+key,200,240)
+    if len(stickers["provider"])>160 or unsafe_secret(stickers["provider"]):
+        raise ConfigError("表情包评估 Provider 只填写已有 Provider ID")
+    for key in ("likes","dislikes"):
+        if len(stickers[key])>2000 or unsafe_secret(stickers[key]):
+            raise ConfigError("表情包喜好说明最多2000字符且不能含凭据")
     by_section = {g["key"]: {f["key"]: f for f in g["fields"]} for g in SCHEMA}
     if len(overrides) > 250:
         raise ConfigError("会话覆盖最多 250 项")

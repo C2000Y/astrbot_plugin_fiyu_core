@@ -136,7 +136,7 @@ async function main() {
         apiGet: async (p, q) => {
           if (p === "config") return copy(s);
           if (p === "config/defaults") return { config: copy(config) };
-          if (p === "overview")
+          if (p === "overview" || p === "external_data")
             return {
               mode: s.config.access.mode,
               totals: {
@@ -249,10 +249,16 @@ async function main() {
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     const groupOf={overview:"overview",config:"config",users:"people",groups:"people",memory:"people",
-      learning:"learning",research:"learning",relay:"relay",usage:"operations",logs:"operations"};
+      learning:"learning",research:"learning",external:"learning",relay:"config",stickers:"stickers",usage:"operations",logs:"operations"};
     const openTab=async name=>{
       const group=page.locator('[data-module="'+groupOf[name]+'"]');
-      if(await group.getAttribute("aria-current")!=="page")await group.click();
+      if(await group.getAttribute("aria-current")!=="page"||name==="config"||name==="relay")await group.click();
+      if(name==="relay"){
+        await page.locator(".category-picker select").selectOption("access");
+        await page.getByPlaceholder("搜索名称、字段、描述…").fill("");
+        await page.getByRole("button",{name:"查看最近转达记录",exact:true}).click();
+        return;
+      }
       const leaf=page.locator('#sectionTabs [data-tab="'+name+'"]');
       if(await leaf.count())await leaf.click();
     };
@@ -268,7 +274,7 @@ async function main() {
     await help.locator("..").locator("[role=tooltip]").waitFor({state:"visible"});
     await search.hover();
     const category = page.locator(".category-picker select");
-    assert.equal(await category.locator("option").count(),7);
+    assert.equal(await category.locator("option").count(),8);
     await search.fill("记忆");
     await page.getByText("models.memory_provider",{exact:true}).waitFor();
     await category.selectOption("memory");

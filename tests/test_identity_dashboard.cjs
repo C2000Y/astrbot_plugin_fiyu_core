@@ -89,9 +89,12 @@ const profiles=()=>["test-a","test-b"].map(uid=>{
 }).concat(extraProfiles);
 const memory = {id: 1, scope, subject: "Uaaa", subject_name: "小蓝", kind: "core", title: "生日", topic_key: "birthday", full_text: "生日7月22日", visible_text: "生日7月22日", gist: "生日7月", trace: "生日", importance: 95, confidence: 0.96, updated: 1780000000, state: "active", clarity: "vivid", pinned: 0, participant_refs: ["Uaaa"], participants: [people[0]], evidence: []};
 const calls = [];
+let presetItems=[];
+let stickerFixture={id:"S0123456789abcdef",scope,persona:"fish",label:"蓝鲸笑哭",tags:["笑"],reason:"接梗",score:91,
+  locked:false,suitable:true,authorized:true,available:true,thumbnail:"data:image/png;base64,AA==",created:1780000000,scored:1780000000,size:50,version:"1"};
 const bridge = {
   async apiGet(p, q) {
-    if (p === "overview") return {
+    if (p === "overview" || p === "external_data") return {
       version: "0.3.5", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
       dota: {state: "部分同步成功", sources: {
         public: {state: "同步成功", date: "2026-11-23", weighted_win_rate_pct: 50.00001},
@@ -106,6 +109,14 @@ const bridge = {
           latest_published:"7.42",versions:1},item:{published:false,done:160,total:525,metadata_only:3,
           latest_published:"7.41f",versions:1}},
     };
+    if(p==="config/presets")return {revision:"presets-r1",items:copy(presetItems),templates:[
+      {id:"questions",name:"问答为主",kind:"template",values:{decision:{ordinary_check_probability:0,dynamic_enabled:false}}}],
+      modules:{decision:["ordinary_check_probability","dynamic_enabled","attention_cooldown_seconds"],reply:["vision_strategy"]},
+      session_modules:{decision:["ordinary_check_probability","dynamic_enabled","attention_cooldown_seconds"],reply:["vision_strategy"]}};
+    if(p==="stickers")return {items:stickerFixture?[copy(stickerFixture)]:[],total:stickerFixture?1:0,
+      status:{count:stickerFixture?1:0,limit:200,bytes:50,cap_bytes:134217728,locked:stickerFixture?.locked?1:0,
+        daily_evaluations:20,evaluated_today:1,max_image_kb:4096},sends:[]};
+    if(p==="stickers/preview")return {image:"data:image/png;base64,AA=="};
     if (p === "sessions") return {items: copy(sessions)};
     if (p === "groups") {
       const rows=groupRows().filter(s=>!q?.q||(s.umo+" "+s.group_display_name).includes(q.q));
@@ -153,6 +164,16 @@ const bridge = {
   },
   async apiPost(p, value) {
     calls.push([p, copy(value)]);
+    if(p==="config/presets/action"){
+      if(value.action==="save")presetItems.push({id:"custom-preset",name:value.name,note:value.note,kind:"global",
+        values:{decision:{attention_cooldown_seconds:value.draft.decision.attention_cooldown_seconds}}});
+      return bridge.apiGet("config/presets");
+    }
+    if(p==="stickers/action"){
+      if(value.action==="lock")stickerFixture.locked=true;
+      if(value.action==="delete")stickerFixture=null;
+      return {ok:true};
+    }
     if(p==="users/identity/profile"&&value.action==="generate")return {summary:"喜欢蓝鲸",sources:[{id:1,revision:2,title:"测试事实"}]};
     if(p==="media/dependencies/install")return {status:"ready",source:"managed",ffmpeg:true,ffprobe:true,install_supported:true,message:"已安装"};
     if (p === "groups/save") {
@@ -189,7 +210,7 @@ const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 assert.ok(beforeBoot > 0);
 vm.runInContext(source.slice(0, beforeBoot) + `
 showDialog = (title, fields, submit) => { $("dialog").open = true; globalThis.dialog = {title, fields:fields.filter(node=>node!==null&&node!==undefined), submit}; };
-globalThis.ui = {state, renderOverview, renderUsers, renderMemory, editUser, editGlobalUser, editMemory, scopeName, directoryOptions,
+globalThis.ui = {state, renderOverview, renderExternal, renderUsers, renderMemory, editUser, editGlobalUser, editMemory, scopeName, directoryOptions,
   drawConfig, currentConfig, saveConfig, renderResearch, renderRelay, editLegacyTitles, pageChange, openModule, modules};
 `, context);
 
@@ -214,7 +235,11 @@ async function main() {
   await ui.renderOverview(0);
   assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.5");
   assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.5");
-  const overview = ids.get("page").textContent;
+  const overviewText = ids.get("page").textContent;
+  assert.ok(overviewText.includes("今日模型用量")&&!overviewText.includes("OpenDota · 公开/段位胜率"));
+  assert.ok(overviewText.includes("主聊天")&&overviewText.includes("辅助任务")&&overviewText.includes("后台已暂停"));
+  await ui.renderExternal(0);
+  const overview=ids.get("page").textContent;
   assert.ok(overview.includes("OpenDota · 公开/段位胜率"));
   assert.ok(overview.includes("加权 50.00%"));
   assert.ok(overview.includes("Valve · 分组周统计"));
@@ -235,7 +260,6 @@ async function main() {
   assert.ok(overview.includes("仅目录 3"));
   assert.ok(overview.includes("可用版本 7.41f"));
   assert.ok(overview.includes("同步 Dota 版本资料"));
-  assert.ok(overview.includes("主聊天")&&overview.includes("辅助任务")&&overview.includes("后台已暂停"));
   ui.state.sessions = sessions;
   await ui.renderUsers(0);
   assert.ok(ids.get("page").textContent.includes("旧蓝"));
@@ -250,7 +274,8 @@ async function main() {
   assert.equal(members.hidden,false);
   assert.equal(toggle["aria-expanded"],"true");
   assert.equal(members.children.length,4);
-  assert.ok(members.textContent.includes("跨平台账号")&&members.textContent.includes("认知概述"));
+  assert.ok(members.textContent.includes("跨平台账号")&&!members.textContent.includes("认知概述"));
+  assert.ok(findNode(alice,n=>n.tag==="button"&&n.textContent==="认知卡"));
   assert.ok(members.textContent.includes("小鲸群")&&members.textContent.includes("刀塔群"));
   findNode(alice,n=>n.tag==="button"&&n.textContent==="编辑档案").fire("click");
   field("通用称呼").fire("input","小鲸");
@@ -460,14 +485,16 @@ async function main() {
   p=ids.get("page");
   const groups=allNodes(p,n=>n.className==="panel config-group");
   const paths=allNodes(p,n=>n.className==="key").map(n=>n.textContent);
-  assert.equal(groups.length,6);
+  assert.equal(groups.length,7);
+  assert.equal(findNode(p,n=>n.className==="config-subnav").hidden,true);
+  assert.equal(findNode(p,n=>n.className==="config-subnav").children.length,0);
   assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.flatMap(f=>
     f.children?.length ? f.children.filter(c=>!c.backend || c.backend===f.default.backend)
       .map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
   assert.ok(paths.includes("budget.chat_daily_tokens")&&paths.includes("budget.aux_daily_tokens"));
   assert.ok(!paths.includes("budget.daily_tokens")&&!paths.includes("models.casual_provider")&&!paths.includes("models.deep_provider"));
   const categories=findNode(p,n=>n["aria-label"]==="配置模块分类");
-  assert.equal(categories.children.length,7);
+  assert.equal(categories.children.length,8);
   categories.fire("change","conversation");
   assert.deepEqual(allNodes(p,n=>n.className==="config-section").map(n=>n.id),
     ["config-section-decision","config-section-reply","config-section-interrupt","config-section-sessions"]);
@@ -603,11 +630,11 @@ async function main() {
   ui.drawConfig();
   const presetsButton = findNode(ids.get("page"), n => n.tag==="button" && n.textContent==="场景预设与会话覆盖");
   await presetsButton.fire("click");
-  const scenarioScope = field("应用范围");
+  const scenarioScope = field("保存 / 应用范围");
   const selectedScope = ui.state.sessions[0].scope;
   scenarioScope.fire("change", selectedScope);
-  field("预设").fire("change", "questions");
-  assert.ok(context.dialog.fields.at(-1).textContent.includes("当前来源"));
+  field("选择预设").fire("change", "questions");
+  assert.ok(context.dialog.fields.some(x=>x.textContent.includes("当前草稿生效值")));
   await context.dialog.submit();
   assert.equal(ui.state.draft.sessions.overrides[selectedScope].decision.ordinary_check_probability, 0);
   assert.equal(ui.state.draft.decision.ordinary_check_probability, edited.decision.ordinary_check_probability);
@@ -682,7 +709,7 @@ async function main() {
   await context.dialog.submit();
   assert.deepEqual(calls.at(-1),["users/identity/private_limit",{identity_id:"G-test-a",revision:"budget-r1",daily_tokens:5000}]);
   current=findNode(p,n=>n["data-user"]==="G-test-a");
-  findNode(current,n=>n.tag==="button"&&n.textContent==="查看/编辑概述").fire("click");
+  findNode(current,n=>n.tag==="button"&&n.textContent==="认知卡").fire("click");
   await findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent==="按现有记忆生成").fire("click");
   assert.equal(field("概述").value,"喜欢蓝鲸");
   assert.equal(calls.at(-1)[1].confirm,true);
@@ -700,6 +727,56 @@ async function main() {
   await findNode(p,n=>n.tag==="button"&&n.textContent==="一键安装").fire("click");
   assert.deepEqual(calls.at(-1),["media/dependencies/install",{confirm:true}]);
   assert.ok(p.textContent.includes("插件安装版")&&p.textContent.includes("FFprobe 可用"));
+  // v0.3.8: static flow preserves a draft; presets capture that draft independently.
+  ui.state.dirty=false;
+  ui.state.configCategory="conversation";ui.state.configSearch="";
+  await ui.pageChange("config");
+  p=ids.get("page");
+  const cooldown=()=>findNode(findNode(p,n=>n["data-field"]==="decision.attention_cooldown_seconds"),n=>n.type==="number");
+  cooldown().fire("input","33");
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="处理流程").fire("click");
+  assert.ok(p.textContent.includes("结束冷却 33 秒"));
+  await findNode(p,n=>n.className==="flow-node"&&n.textContent.includes("固定关注窗口 / 独立冷却")).fire("click");
+  assert.equal(String(cooldown().value),"33");
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="场景预设与会话覆盖").fire("click");
+  field("名称").fire("input","测试自建预设");
+  await findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent==="将当前配置另存为预设").fire("click");
+  assert.equal(calls.at(-1)[0],"config/presets/action");
+  assert.equal(calls.at(-1)[1].draft.decision.attention_cooldown_seconds,33);
+  assert.notEqual(ui.state.config.config.decision.attention_cooldown_seconds,33);
+  cooldown().fire("input","45");
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="场景预设与会话覆盖").fire("click");
+  field("选择预设").fire("change","custom-preset");
+  await context.dialog.submit();
+  assert.equal(ui.state.draft.decision.attention_cooldown_seconds,33);
+  await ui.saveConfig();
+  ui.state.filters.usage={days:15,pool:""};
+  await ui.pageChange("usage");
+  assert.equal(allNodes(p,n=>String(n.className).split(" ").includes("usage-day")).length,15);
+  const lastDay=allNodes(p,n=>String(n.className).split(" ").includes("usage-day")).at(-1);
+  lastDay.fire("click");
+  assert.ok(context.dialog.fields.some(n=>n.textContent.includes("1,040")));
+  // Same identity, two persona-separated cards and stable write target.
+  extraProfiles.push({identity_id:"G-two",name:"双人格测试",uid:"two",revision:1,platform:"qq_official",
+    memberships:[],relationships:[{persona:"fish"},{persona:"old-fish"}],profiles:[
+      {persona:"fish",revision:1,summary:"第一张卡",card:{}},{persona:"old-fish",revision:2,summary:"第二张卡",card:{}}]});
+  await ui.pageChange("users");
+  const two=findNode(p,n=>n["data-user"]==="G-two");
+  findNode(two,n=>n.tag==="button"&&n.textContent==="认知卡").fire("click");
+  assert.equal(field("概述").textContent,"第一张卡");
+  findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent==="old-fish").fire("click");
+  assert.equal(field("概述").textContent,"第二张卡");
+  await context.dialog.submit();
+  assert.equal(calls.at(-1)[1].persona,"old-fish");
+  // Sticker page exposes admin-only preview/actions without changing collection settings.
+  await ui.pageChange("stickers");
+  assert.ok(p.textContent.includes("蓝鲸笑哭"));
+  await findNode(p,n=>n.tag==="button"&&n.textContent==="锁定").fire("click");
+  assert.ok(p.textContent.includes("解锁"));
+  findNode(p,n=>n.tag==="button"&&n.textContent==="删除").fire("click");
+  await context.dialog.submit();
+  assert.ok(calls.at(-1)[1].blocked);
+  assert.ok(p.textContent.includes("还没有符合条件的收藏"));
   console.log("Dashboard: existing flows plus cross-platform link, personal quota, profile preview/save and dependency installation controls passed.");
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

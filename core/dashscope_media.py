@@ -47,6 +47,12 @@ def media_format(data):
             return "image/png"
     if data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"):
         return "image/jpeg"
+    if data.startswith((b"GIF87a",b"GIF89a")) and len(data)>=14:
+        width,height=int.from_bytes(data[6:8],"little"),int.from_bytes(data[8:10],"little")
+        if 0<width<=8192 and 0<height<=8192:
+            return "image/gif"
+    if len(data)>=20 and data[:4]==b"RIFF" and data[8:12]==b"WEBP" and data[12:16] in (b"VP8 ",b"VP8L",b"VP8X"):
+        return "image/webp"
     if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
         return "audio/wav"
     if data.startswith(b"ID3") or (len(data) > 2 and data[0] == 0xff and data[1] & 0xe0 == 0xe0):

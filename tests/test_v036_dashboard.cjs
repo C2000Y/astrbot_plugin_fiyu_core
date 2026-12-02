@@ -59,7 +59,7 @@ let resolveProbe = null;
 
 const bridge = {
   async apiGet(p) {
-    if (p === "overview") {
+    if (p === "overview" || p === "external_data") {
       if (failOverview) throw new Error("模拟网络超时");
       return {
         version: "0.3.6", mode: "active", today: "2026-11-27",
@@ -197,19 +197,22 @@ async function main() {
   assert.ok(ids.get("page").textContent.includes("今日读空气消耗"));
   assert.ok(ids.get("page").textContent.includes("全群续聊关注"));
   assert.ok(ids.get("page").textContent.includes("聊天档案与记忆进度"));
-  assert.ok(ids.get("page").textContent.includes("11 / 60"));
-  assert.ok(ids.get("page").textContent.includes("高分抽样 10 场"));
+  assert.ok(ids.get("page").textContent.includes("今日模型用量"));
+  assert.ok(!ids.get("page").textContent.includes("11 / 60"));
   failOverview = true;
   await ui.pageChange("overview");
   assert.ok(ids.get("page").textContent.includes("今日收到消息"));
   assert.ok(ids.get("page").textContent.includes("本次刷新失败") && ids.get("page").textContent.includes("已保留上次成功数据"));
   failOverview = false;
+  await ui.pageChange("external");
+  assert.ok(ids.get("page").textContent.includes("11 / 60"));
+  assert.ok(ids.get("page").textContent.includes("高分排位 · 本地抽样"));
 
   // 3. PERSON-01: OC cognition card UI shows first impression, pending preview approve/reject, history, rollback
   await ui.pageChange("users");
   p = ids.get("page");
-  assert.ok(p.textContent.includes("有待审核预览") && p.textContent.includes("认知变化 1 条"));
-  findNode(p, n => n.tag === "button" && n.textContent === "查看/编辑概述").fire("click");
+  assert.ok(!p.textContent.includes("有待审核预览"));
+  findNode(p, n => n.tag === "button" && n.textContent === "认知卡").fire("click");
   const dlgText = context.dialog.fields.map(n => n.textContent).join("\n");
   assert.ok(dlgText.includes("初印象") && dlgText.includes("客观事实") && dlgText.includes("肥鱼主观印象"));
   assert.ok(dlgText.includes("发现喜欢 Dota") && dlgText.includes("新待审核预览"));

@@ -320,6 +320,11 @@ class ModelGateway:
     async def provider(self, module: str, umo: str, config: dict | None = None) -> str:
         cfg = config or self.cfg.snapshot()
         m = cfg["models"]
+        if module=="sticker_collect":
+            provider=cfg["stickers"]["provider"] or m["vision_provider"]
+            if not provider:
+                raise ModelFailure("provider_unavailable")
+            return provider
         strict_provider = {
             "vision": "vision_provider",
             "vision_observe": "vision_provider",
@@ -411,6 +416,10 @@ class ModelGateway:
                 if (not research["enabled"] or live["access"]["mode"] != "active"
                     or usage["module_tokens"].get(module,0)+self.reserved_module_tokens[(d,module)]+estimate>research["daily_tokens"]):
                     raise BudgetExceeded("自主学习独立预算不足或已停用")
+            if module == "sticker_collect":
+                sticker=live["stickers"]
+                if live["access"]["mode"]!="active" or calls_used(module)>=sticker["daily_evaluations"]:
+                    raise BudgetExceeded("表情包独立评估额度不足或插件未启用")
             self.reserved_pools[(d, pool)] += estimate
             self.reserved_calls[(d, module)] += 1
             self.reserved_module_tokens[(d,module)] += estimate

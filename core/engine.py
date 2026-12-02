@@ -28,8 +28,11 @@ from .reply import (FINAL_REPLY_RULES, TOOL_PROTOCOL_FALLBACK, TOOL_RETRY_RULES,
 from .research import ResearchService
 from .routing import ToolPlan, focus_text
 from .session_config import effective_config
+from .presets import PresetStore
+from .usage_view import today_models, today_media
 from .store import Store, compact_person, message_identity_refs
 from .chat_history import ChatHistory, LocalImage
+from .stickers import StickerService, extract_choice, explicit_request as sticker_requested
 from .telemetry import BalanceCheckError, BudgetExceeded, DailyLog, ModelFailure, ModelGateway, _model_failure
 from .tools import ToolRouter
 from .media import MediaGateway
@@ -130,11 +133,13 @@ class Engine:
         self.host = host
         self.root.mkdir(parents=True, exist_ok=True)
         self.config = ConfigStore(root)
+        self.presets = PresetStore(root)
         self.store = Store(root / "fiyu.sqlite3")
         self.history = ChatHistory(self.store)
         self.log = DailyLog(root / "logs", self.config, logger)
         self.gateway = ModelGateway(host, self.store, self.config, self.log)
         self.vision = VisionService(host, self.store, self.gateway, self.log)
+        self.stickers = StickerService(root,self.store,self.history,host,self.gateway,self.config,self.log)
         self.media = MediaGateway(self.gateway, self.store, self.config, self.log)
         self.dependencies = DependencyManager(root, self.config, self.log)
         self.conversation_media = ConversationMedia(host, self.store, self.media, self.config, self.log, self.dependencies)
@@ -211,6 +216,7 @@ class Engine:
         self.spawn(self._maintain_loop(), "maintenance")
         self.spawn(self._learn_loop(), "learning")
         self.spawn(self._external_loop(), "external")
+        self.spawn(self.stickers.loop(), "sticker_collection")
         self.log.emit(
             "CORE", "started", status=self.config.snapshot()["access"]["mode"]
         )
@@ -334,9 +340,10 @@ class Engine:
         if info["poke"] and not cfg["decision"]["poke_reply"]:
             return
         if active and not info["at_others"] and not denied:
-            prior = current_task(state, info["uid"])
+            sticker_turn=sticker_requested(info["text"]) and not info["images"] and not incoming
+            prior = None if sticker_turn else current_task(state, info["uid"])
             details = prior and prior.waiting_for == "details" and not info["images"] and not incoming
-            intent = media_intent(info, cfg, prior.kind if details else "", prior.operation if details else "")
+            intent = MediaIntent() if sticker_turn else media_intent(info, cfg, prior.kind if details else "", prior.operation if details else "")
             # The next actual attachment from the requester is a continuation,
             # not an unrelated ordinary image/audio message.
             if prior and not CANCEL_MEDIA.fullmatch(request_text(info, cfg)):
@@ -426,7 +433,9 @@ class Engine:
                 state.images.append(pic)
                 if cfg["persona"]["history_enabled"] and trusted_features(meta, cfg):
                     await asyncio.to_thread(self.history.index, scope, pic, "image")
-                    self.spawn(self._archive_image(meta, pic, cfg), "archive_image")
+                    self.spawn(self._archive_image(meta, pic, cfg, persona), "archive_image")
+                else:
+                    self.stickers.offer(meta,pic,persona,cfg)
                 received_ids.append(pic.asset_id)
             self.log.emit("MEDIA", "image_received", scope=scope, stage="ingress",
                           count=len(info["images"]), input_count=len(info["images"]),
@@ -528,7 +537,7 @@ class Engine:
         if state.worker is None or state.worker.done():
             state.worker = self.spawn(self._worker(meta, state), "chat")
 
-    async def _archive_image(self,meta,pic,cfg):
+    async def _archive_image(self,meta,pic,cfg,persona=None):
         async def eligible():
             live=effective_config(self.config.snapshot(),meta["scope"])
             if (live["access"]["mode"]=="off" or not live["persona"]["history_enabled"] or not trusted_features(meta,live)
@@ -538,6 +547,8 @@ class Engine:
             denied=set(live["access"]["blocked_users"]) | {p["uid"] for p in people if p["blocked"]}
             return pic.sender not in denied and pic.source not in denied
         await self.history.capture_image(self.host,meta["scope"],pic,cfg,eligible=eligible)
+        if persona:
+            self.stickers.offer(meta,pic,persona,self.config.snapshot())
 
     async def _worker(self, meta, state):
         while state.pending and self.running:
@@ -606,6 +617,14 @@ class Engine:
     def _interrupted(state):
         return bool(state.turn and state.turn.event.is_set())
 
+    @staticmethod
+    def _attention_cooldown(state, cfg, t=None):
+        d=cfg["decision"]
+        t=now() if t is None else t
+        if d["continuation_seconds"] and state.attention_until and t>=state.attention_until:
+            return max(0, state.attention_until+d.get("attention_cooldown_seconds",20)-t)
+        return 0
+
     def _limits(self, state, cfg, direct):
         d = cfg["decision"]
         t = now()
@@ -619,6 +638,8 @@ class Engine:
         if len(state.replies) >= d["max_replies_per_minute"]:
             return "hard_rate_limit"
         if not direct:
+            if self._attention_cooldown(state,cfg,t):
+                return "attention_cooldown"
             if len(state.unsolicited) >= d["max_unsolicited_replies"]:
                 return "ordinary_density_limit"
             if t - state.last_reply < d["unsolicited_gap_seconds"]:
@@ -680,6 +701,8 @@ class Engine:
             return None, "read_air_disabled"
         ordinary = not named and not continuation
         if ordinary:
+            if self._attention_cooldown(state,cfg):
+                return None, "attention_cooldown"
             if now() - batch[-1].row["ts"] > d["stale_seconds"]:
                 return None, "stale_batch"
             if not any(has_signal(p.row) for p in candidates):
@@ -1007,6 +1030,7 @@ class Engine:
         ids = [p.row["seq"] for p in batch]
         current = target.row["ref"]
         prompt_text = target.row["text"]
+        sticker_turn=sticker_requested(prompt_text)
         focus = focus_text(prompt_text, rows, target.row, ids)
         scene,detail=scene_for(prompt_text,target.scene,target.detail)
         # An elliptical lookup can inherit the subject from a nearby speaker.
@@ -1032,7 +1056,7 @@ class Engine:
         intent = target.info.get("media_intent") or media_intent(target.info, cfg)
         # Reference image editing uses the actual bytes, not an AI caption.
         # This also avoids charging for an unnecessary vision call.
-        vision = [] if (intent.kind == "image" and intent.operation == "edit" or media_observations) else await self._describe_vision(
+        vision = [] if (sticker_turn or intent.kind == "image" and intent.operation == "edit" or media_observations) else await self._describe_vision(
             meta, state, batch, cfg, people, stage="reply")
         if self._interrupted(state):
             return ""
@@ -1040,13 +1064,13 @@ class Engine:
             item.get("message") for item in vision if item.get("message")
         }
         recent_assets = [] if guest else session_assets(state, target, cfg, people, described_ids=described_ids)
-        if image_irrelevant(prompt_text):
+        if sticker_turn or image_irrelevant(prompt_text):
             recent_assets = [a for a in recent_assets if a["type"] != "image"]
         explicit = cfg["memory"]["explicit_immediate"] and any(
             p.row["explicit"] and p.row["ref"] == current for p in batch
         )
         pending_task = target.info.get("pending_media_task")
-        turn_meta = {**meta, "solicited": allow_media_actions and self._media_solicited(meta,target,direct),
+        turn_meta = {**meta, "solicited": allow_media_actions and not sticker_turn and self._media_solicited(meta,target,direct),
                      "trusted_private": meta["kind"]=="private" and not guest,
                      "available_image_assets": [a["asset_id"] for a in recent_assets if a["type"] == "image"],
                      "media_kind": intent.kind if allow_media_actions else "",
@@ -1192,6 +1216,15 @@ class Engine:
             and meta["kind"] == "group" and not direct and not explicit
             and not plan.ask and scene in ("casual", "banter")
         )
+        target.info["sticker_choices"]={}
+        if allow_media_actions and not intent.kind and not intent.inquiry and not media_observations and not guest:
+            if getattr(self.host,"media_supported",lambda *_:False)(target.event,"image"):
+                choices,automatic=await self.stickers.options(meta,cfg,prompt_text,scene,direct=direct)
+                if choices:
+                    target.info["sticker_choices"]={c["id"]:automatic for c in choices}
+                    request_data["sticker_candidates"]=choices
+            if direct and sticker_requested(prompt_text) and not target.info["sticker_choices"]:
+                request_data["sticker_notice"]="当前没有可获授权发送的合适表情包；按实情自然回复，不临时生成图片，不声称已发送。"
         prompt = dump(request_data)
         sys = (
             (persona_prompt(target.persona["system"]) or persona_prompt(cfg["persona"]["fallback_prompt"]) or "你是独立自然的群聊角色。")
@@ -1216,6 +1249,10 @@ class Engine:
             sys += "\nstyle_counterexamples 中 avoid 是不推荐的表达，prefer 仅为方向参考；不要照抄。"
         if can_silent:
             sys += "\n本轮仅普通闲聊，若不适合接话，可只输出 " + SILENT + "（不要附加任何文字）；查询过工具后仍需作答。"
+        if target.info["sticker_choices"]:
+            sys += ("\n可选 sticker_candidates 只表示当前会话许可使用的表情包描述，先正常回答。"
+                    "仅轻松接梗、表达情绪或明确索要时，确实适合才在完整自然回复最后独立附一个 [[FIYU_STICKER:候选的id]]。"
+                    "认真讨论、技术、安慰、争执、不确定、调用工具给事实答案时不附。不要生成图、伪造编号或声称已发送。")
         turn = ReplyTurn(
             meta=turn_meta, config=cfg, prompt=prompt, system=sys, examples=examples,
             plan=plan, explicit=explicit, direct=direct, can_silent=can_silent,
@@ -1229,7 +1266,8 @@ class Engine:
         signal = interruption if interruption is not None else (state.turn.event if state.turn else None)
         def cancelled():
             return bool(signal and signal.is_set())
-        content = plain_reply_text(text)
+        target.info["reply_complete"]=False
+        content = plain_reply_text(extract_choice(text,())[0] if model_reply else text)
         if model_reply and contains_dsml(content):
             self.log.emit("REPLY", "tool_protocol_blocked_at_send", "WARNING",
                           scope=meta["scope"], turn_id=target.row["seq"], chars=len(content))
@@ -1313,6 +1351,7 @@ class Engine:
                           part=i + 1, exception=type(exc).__name__)
         finally:
             sent = len(accepted)
+            target.info["reply_complete"]=bool(sent==len(parts) and status=="complete")
             self.log.emit("REPLY", "submitted_to_adapter" if sent else "submission_stopped",
                           scope=scope, turn_id=turn_id, planned=len(parts), parts=sent,
                           part_chars=[len(p) for p in parts], status=status,
@@ -1812,6 +1851,7 @@ class Engine:
         ):
             self.log.emit("REPLY", "stale_topic", scope=scope)
             return
+        reply,sticker_choice=extract_choice(reply,target.info.get("sticker_choices",{}))
         reply,filtered=light_filter(reply,cfg["social"],target.scene,target.cooldown)
         if filtered:
             self.log.emit("PERSONA","light_filter",scope=scope)
@@ -1823,7 +1863,14 @@ class Engine:
             return
         if direct and intent.needs_details and not reply:
             reply = fallback_reply(cfg, clarification)
-        await self._send(meta, state, target, reply, cfg, not direct, model_reply=True)
+        sent=await self._send(meta, state, target, reply, cfg, not direct, model_reply=True)
+        if sent and sticker_choice and target.info.get("reply_complete") and not self._interrupted(state):
+            automatic=target.info["sticker_choices"][sticker_choice]
+            if await self.stickers.submit(meta,target,sticker_choice,automatic,
+                                          is_open=lambda:self.running and not self._interrupted(state)):
+                await self.store.call("ingest",meta,dict(ext_id="sticker-"+uuid.uuid4().hex,
+                    uid="BOT",name=next(iter(cfg["persona"]["names"]),"肥鱼"),text="[表情包]",
+                    ts=now(),bot=True,image_count=1,memory_done=True,style_done=True),count_submission=True)
 
     async def maintain(self):
         if self.maintenance_lock.locked():
@@ -1832,6 +1879,7 @@ class Engine:
             cfg = self.config.snapshot()
             changed = await self.store.call("maintenance", cfg)
             await asyncio.to_thread(self.history.cleanup, cfg)
+            await asyncio.to_thread(self.stickers.library.cleanup, None if self.config.error else cfg)
             removed = await asyncio.to_thread(
                 self.log.clean_old, cfg["logs"]["retention_days"]
             )
@@ -2086,7 +2134,17 @@ class Engine:
         self.spawn(run(), name)
         return True
 
-    async def overview(self):
+    async def external_data(self,cfg=None):
+        cfg=cfg or self.config.snapshot()
+        d=cfg["dota"]
+        return {"today":day_key(),"actions":self.actions,
+            "dota":await self.dota.status(d) if d["enabled"] else {"state":"已关闭"},
+            "dota_knowledge":await self.dota.knowledge.status() if d["enabled"] else {"state":"已关闭"},
+            "dota_samples":await self.dota.matches.status() if d["enabled"] else [],
+            "dota_public":self.dota.public_samples.status(d) if d["enabled"] else {},
+            "opendota_quota":await asyncio.to_thread(self.dota.quota.status,d) if d["enabled"] else {}}
+
+    async def overview(self,include_external=True):
         cfg = self.config.snapshot()
         totals = await self.store.call("totals")
         usage, budgets = await self.gateway.usage_status()
@@ -2101,6 +2159,9 @@ class Engine:
              "observed_seconds_ago": max(0, round(time.monotonic() - traffic.last_sample))}
             for scope, traffic in active[:50]
         ]
+        labels=getattr(self.host,"usage_models",lambda:{})()
+        model_rows=await self.store.call("usage_rows",1)
+        media_rows=await self.media.overview(1)
         return {
             "version": __version__,
             "mode": cfg["access"]["mode"],
@@ -2108,6 +2169,8 @@ class Engine:
             "today": day_key(),
             "totals": totals,
             "usage": usage,
+            "model_usage_today":today_models(cfg,model_rows,day_key(),labels),
+            "media_usage_today":today_media(cfg,media_rows,day_key(),labels),
             "budgets": budgets,
             "workers": sum(
                 bool(s.worker and not s.worker.done()) for s in self.states.values()
@@ -2117,7 +2180,8 @@ class Engine:
             "decision_activity": activity,
             "attention_usage": [{"scope": scope[:12], "calls": s.attention_calls,
                 "input": s.attention_input, "output": s.attention_output, "replies": s.attention_replies,
-                "remaining_seconds": max(0, round(s.attention_until-now()))} for scope,s in self.states.items()],
+                "remaining_seconds": max(0, round(s.attention_until-now())),
+                "cooldown_remaining_seconds": int(self._attention_cooldown(s,effective_config(cfg,scope))+0.999)} for scope,s in self.states.items()],
             "chat_history": await asyncio.to_thread(self.history.status, cfg),
             "decision_usage": await self.store.call("decision_usage"),
             "embedding": await self.memory.embedding_status(cfg),
@@ -2127,11 +2191,7 @@ class Engine:
             } for kind, settings in cfg["media"].items() if isinstance(settings, dict)],
 
             "balance": self.last_balance,
-            "dota": await self.dota.status(cfg["dota"]) if cfg["dota"]["enabled"] else {"state": "已关闭"},
-            "dota_knowledge": await self.dota.knowledge.status() if cfg["dota"]["enabled"] else {"state": "已关闭"},
-            "dota_samples": await self.dota.matches.status() if cfg["dota"]["enabled"] else [],
-            "dota_public": self.dota.public_samples.status() if cfg["dota"]["enabled"] else {},
-            "opendota_quota": await asyncio.to_thread(self.dota.quota.status,cfg["dota"]) if cfg["dota"]["enabled"] else {},
+            **(await self.external_data(cfg) if include_external else {}),
             "research": await self.store.call("research_overview"),
             "actions": self.actions,
         }

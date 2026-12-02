@@ -67,6 +67,10 @@ def normalize_match(data, match_id):
         },
     }], require_league=False)[0]
     result["league_tier"] = label(league.get("tier"))
+    # Preserve source game type and coverage provenance for public-ranked statistics.
+    for key,maximum in (("game_mode",255),("lobby_type",255),("duration",14400),("avg_rank_tier",85)):
+        if int_between(data.get(key),0,maximum):
+            result[key]=data[key]
     if int_between(data.get("patch"), 0, 10000):
         result["patch_id"] = data["patch"]
     lineup = {}

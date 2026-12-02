@@ -211,7 +211,7 @@ class ToolRouter:
                 )
             )
         if cfg["dota"]["enabled"]:
-            specs.append(tool("query_dota_lane_sample", "查询本地定时收集的高分公开对局：按分路统计英雄胜率/选取占比，或指定英雄的物品关联胜率。中单问答先查lane=2。样本不足必须说明；分路不等于1至5号位，装备结果不是完整路线。此工具只读缓存。",
+            specs.append(tool("query_dota_lane_sample", "查询本地经模式核验的高分普通排位对局：按分路统计英雄胜率/选取占比，或指定英雄的物品关联胜率。中单问答先查lane=2。matches是同补丁已验证比赛数，eligible_matches是实际用于此统计的比赛数；missing_*_players是玩家条数，绝不是比赛场数。样本不足必须说明；分路不等于1至5号位，装备结果不是完整路线。此工具只读缓存。",
                 {"hero":prop("可选英雄名称或别名",maxLength=80),
                  "lane":prop("0全部分路、1优势路、2中路、3劣势路、4野区；英雄默认中路，装备默认全部","integer",minimum=0,maximum=4),
                  "items":prop("查该英雄的物品关联胜率；需要提供hero","boolean"),

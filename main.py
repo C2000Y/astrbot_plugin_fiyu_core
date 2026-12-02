@@ -19,6 +19,7 @@ from .core.persona_merge import PersonaMerge
 from .core.session_config import PRESETS
 from .core.util import day_key, clean, dump, contains_dsml, unsafe_secret
 from .core.telemetry import BudgetExceeded, ModelFailure
+from .core.usage_view import priced
 from .core.identity import canonical_global_id
 from .host import AstrHost
 
@@ -112,10 +113,16 @@ class FiyuCore(Star):
     def _register_routes(self):
         endpoints = {
             "overview": (self.api_overview, "GET"),
+            "external_data": (self.api_external_data, "GET"),
             "config": (self.api_config, "GET"),
             "config/defaults": (self.api_defaults, "GET"),
             "config/save": (self.api_save_config, "POST"),
             "config/restore": (self.api_restore_config, "POST"),
+            "config/presets": (self.api_presets, "GET"),
+            "config/presets/action": (self.api_preset_action, "POST"),
+            "stickers": (self.api_stickers, "GET"),
+            "stickers/preview": (self.api_sticker_preview, "GET"),
+            "stickers/action": (self.api_sticker_action, "POST"),
             "sessions": (self.api_sessions, "GET"),
             "directory": (self.api_directory, "GET"),
             "groups": (self.api_groups, "GET"),
@@ -179,7 +186,78 @@ class FiyuCore(Star):
     async def api_overview(self):
         if not self.ready():
             return fail("插件未就绪", 503)
-        return json_response(await self.engine.overview())
+        return json_response(await self.engine.overview(include_external=self.q("external","1")!="0"))
+
+    async def api_external_data(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        return json_response(await self.engine.external_data())
+
+    async def api_presets(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        return json_response(await asyncio.to_thread(self.engine.presets.info))
+
+    async def api_preset_action(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            body=await self.body()
+            if body.get("scope") and not await self.engine.store.call("get_session",body["scope"]):
+                return fail("会话不存在")
+            result=await asyncio.to_thread(self.engine.presets.action,body)
+            return json_response({"ok":True,**result})
+        except (ValueError,TypeError) as exc:
+            return fail(exc)
+        except OSError:
+            return fail("预设保存失败，请检查磁盘和权限",500)
+
+    async def api_stickers(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        cfg=self.engine.config.snapshot()
+        lib=self.engine.stickers.library
+        result=await asyncio.to_thread(lib.page,cfg,query=self.q("q"),scope=self.q("scope"),
+            persona=self.q("persona"),sort=self.q("sort","score"),offset=self.qint("offset",0,0,100000),
+            limit=self.qint("limit",18,1,24))
+        result["sends"]=await asyncio.to_thread(lib.history)
+        for row in result["items"]:
+            row["authorized"]=await self.engine.stickers.eligible(row,cfg,automatic=False)
+            row.pop("uid",None)
+        usage=await self.engine.store.call("usage_today",day_key())
+        result["status"].update(daily_evaluations=cfg["stickers"]["daily_evaluations"],
+            evaluated_today=usage["modules"].get("sticker_collect",0),queue=self.engine.stickers.queue.qsize())
+        return json_response(result)
+
+    async def api_sticker_preview(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            return json_response({"image":await asyncio.to_thread(self.engine.stickers.library.preview,self.q("id"))})
+        except (ValueError,OSError) as exc:
+            return fail(exc)
+
+    async def api_sticker_action(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            b=await self.body()
+            action=b.get("action");ident=str(b.get("id",""))
+            service=self.engine.stickers
+            if action=="add":
+                value=await service.manual_add(b.get("scope",""),b.get("image",""),b.get("label",""),
+                    b.get("score",80),b.get("tags",[]))
+            elif action=="rescore":
+                value=await service.rescore(ident)
+            else:
+                value=await asyncio.to_thread(service.library.change,ident,action,blocked=b.get("blocked") is True)
+            return json_response({"ok":True,**value})
+        except BudgetExceeded:
+            return fail("今日表情包评估预算不足")
+        except ModelFailure as exc:
+            return fail("评估/图片不可用："+exc.category)
+        except (ValueError,TypeError,OSError) as exc:
+            return fail(exc)
 
     async def api_config(self):
         if not self.ready():
@@ -681,27 +759,13 @@ class FiyuCore(Star):
         if not self.ready():
             return fail("插件未就绪", 503)
         rows = await self.engine.store.call("usage_rows", self.qint("days", 15, 1, 90))
-        prices = self.engine.config.snapshot()["budget"]["pricing"]
-        for row in rows:
-            row["budget_pool"] = budget_pool(row["module"])
-            rates = prices.get(row["provider"])
-            row["cost_cny_estimate"] = (
-                round(
-                    (
-                        row["input_other"] * rates["input"]
-                        + row["input_cached"] * rates["cached"]
-                        + row["output"] * rates["output"]
-                    )
-                    / 1e6,
-                    6,
-                )
-                if rates
-                else None
-            )
+        rows=priced(rows,self.engine.config.snapshot(),getattr(self.engine.host,"usage_models",lambda:{})())
         _, budgets = await self.engine.gateway.usage_status()
         return json_response(
             {
                 "items": rows,
+                "today":day_key(),
+                "timezone":"Asia/Shanghai (UTC+8)",
                 "budgets": budgets,
                 "media": await self.engine.media.overview(self.qint("days", 15, 1, 90)),
                 "private": await self.engine.store.call("private_usage_rows",day_key()),

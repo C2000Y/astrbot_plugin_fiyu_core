@@ -14,7 +14,8 @@ PRESETS = {
 
 OVERRIDE_FIELDS = {
     "decision": {"ordinary_check_probability", "dynamic_enabled", "max_unsolicited_replies",
-                 "unsolicited_gap_seconds"},
+                 "unsolicited_gap_seconds", "continuation_seconds", "attention_cooldown_seconds",
+                 "attention_merge_seconds"},
     "reply": {"vision_strategy"},
 }
 VISION_LEVELS = ("economy", "balanced", "full")

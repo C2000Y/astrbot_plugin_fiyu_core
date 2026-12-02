@@ -680,6 +680,28 @@ class AstrHost:
                 }
         raise BalanceCheckError("currency")
 
+    def sticker_persona(self,ident,cfg):
+        if ident.startswith("fallback:"):
+            return cfg["persona"]["fallback_prompt"]
+        try:
+            selected=self.context.persona_manager.get_persona_v3_by_id(ident)
+            if selected:
+                return str(selected.get("prompt",""))[:24000]
+        except Exception:
+            pass
+        return ident
+
+    def usage_models(self):
+        result={}
+        for method in ("get_all_providers","get_all_embedding_providers","get_all_tts_providers","get_all_stt_providers"):
+            try:
+                for p in getattr(self.context,method)():
+                    ident=str(p.meta().id)
+                    result[ident]=ident+" · "+str(p.get_model())
+            except Exception:
+                continue
+        return result
+
     async def options(self):
         def providers(items):
             return [

@@ -195,7 +195,7 @@ function fill(node, value) {
 }
 function tab(name) {
   const modules={overview:"overview",config:"config",users:"people",groups:"people",memory:"people",
-    learning:"learning",research:"learning",relay:"relay",usage:"operations",logs:"operations"};
+    learning:"learning",research:"learning",external:"learning",relay:"config",stickers:"stickers",usage:"operations",logs:"operations"};
   const group=$('[data-module="'+modules[name]+'"]');
   if(group.getAttribute("aria-current")!=="page")group.click();
   const leaf=$('#sectionTabs [data-tab="'+name+'"]');
@@ -229,7 +229,7 @@ async function main() {
   fill(search,"记忆");
   assert.ok($("#page").textContent.includes("models.memory_provider"));
   const category=$(".category-picker select");
-  assert.equal(category.options.length,7);
+  assert.equal(category.options.length,8);
   category.value="memory";
   category.dispatchEvent(new w.Event("change",{bubbles:true}));
   assert.ok([...doc.querySelectorAll(".field .key")].every(k=>/^(memory|habits|learning|research)\./.test(k.textContent)));
@@ -297,7 +297,12 @@ async function main() {
   assert.ok($(".group-card").textContent.includes("测试群"));
   tab("research");
   await until(()=>$("#page").textContent.includes("公开知识笔记"));
-  tab("relay");
+  tab("config");
+  await until(()=>$(".category-picker select"));
+  $(".category-picker select").value="access";
+  $(".category-picker select").dispatchEvent(new w.Event("change",{bubbles:true}));
+  fill($('input[placeholder="搜索名称、字段、描述…"]'),"");
+  btn("查看最近转达记录").click();
   await until(()=>$("#page").textContent.includes("受控转达"));
   tab("usage");
   await until(() => $("#page").textContent.includes("每日用量明细"));
