@@ -72,7 +72,7 @@ OFFSET = prop("从第几条继续（从0开始，使用上次返回的 next_offs
 
 
 class ToolRouter:
-    def __init__(self, host, store, memory, dota, log, config, research=None, actions=None):
+    def __init__(self, host, store, memory, dota, log, config, research=None, actions=None, image_inspector=None):
         self.host, self.store, self.memory, self._dota, self.log, self.config = (
             host,
             store,
@@ -84,6 +84,7 @@ class ToolRouter:
         self.web_cache = OrderedDict()
         self.research = research
         self.actions = actions
+        self.image_inspector = image_inspector
 
     @property
     def dota(self):
@@ -345,6 +346,29 @@ class ToolRouter:
                     ("query",),
                 )
             )
+        available_images = meta.get("available_image_assets") or ()
+        if (self.image_inspector and available_images and cfg["reply"]["image_enabled"]
+                and cfg["models"]["vision_provider"]):
+            specs.append(
+                tool(
+                    "inspect_image",
+                    "按 recent_assets 中的真实图片编号回看本会话近期图片。优先复用已有有效描述，不重复付费识图；需要细节或读图文字时再请求视觉/OCR。禁止传入任意 URL 或文件路径。",
+                    {
+                        "asset_ids": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": list(available_images)[:16]},
+                            "minItems": 1,
+                            "maxItems": min(4, max(1, cfg["reply"]["images_per_reply"])),
+                            "uniqueItems": True,
+                            "description": "要查看的本会话图片编号（来自 recent_assets）",
+                        },
+                        "mode": prop("normal=常规描述（优先复用缓存）；detail=针对细节追问；ocr=抄录图中文字",
+                                     enum=["normal", "detail", "ocr"]),
+                        "focus": prop("仅 mode=detail 时可填具体关注问题，如‘截图里的对话内容是什么’", maxLength=200),
+                    },
+                    ("asset_ids",),
+                )
+            )
         if self.actions:
             specs.extend(self.actions.specs(meta, cfg))
         return specs
@@ -426,6 +450,12 @@ class ToolRouter:
         }
         if name in actions:
             return await self.dota.stats(cfg["dota"], actions[name], **args)
+        if name == "inspect_image" and self.image_inspector:
+            return await self.image_inspector(
+                meta, cfg, args["asset_ids"],
+                mode=args.get("mode", "normal"),
+                focus=args.get("focus", ""),
+            )
         if name == "search_web":
             query = args["query"].strip()
             if unsafe_secret(query):

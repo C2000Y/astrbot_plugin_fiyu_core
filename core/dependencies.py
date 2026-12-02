@@ -45,8 +45,13 @@ def tool_path(name, directory=None):
         return None
     directory = _directory.get() if directory is None else directory
     if directory:
-        path = Path(directory) / (name + (".exe" if os.name == "nt" else ""))
-        return str(path) if path.is_absolute() and path.is_file() else None
+        base = Path(directory)
+        names = (name + ".exe", name) if os.name == "nt" else (name,)
+        for candidate in names:
+            path = base / candidate
+            if path.is_absolute() and path.is_file():
+                return str(path)
+        return None
     return shutil.which(name)
 
 
@@ -98,13 +103,26 @@ class DependencyManager:
         cfg = cfg or self.config.snapshot()
         directory = self.directory(cfg)
         manual = bool(cfg["media"].get("ffmpeg_directory", "").strip())
+        has_ffmpeg = bool(tool_path("ffmpeg", directory))
+        has_ffprobe = bool(tool_path("ffprobe", directory))
+        # UI-01: Clear stale install failure messages once both tools are genuinely available.
+        effective_state = self.state
+        effective_message = self.message
+        if has_ffmpeg and has_ffprobe and self.state in ("failed", "cancelled"):
+            self.state = "ready"
+            self.message = ""
+            effective_state = "ready"
+            effective_message = ""
         return {
             "source": "manual" if manual else "managed" if directory else "system",
             "directory": directory, "version": VERSION,
             "install_supported": windows_install_supported(),
-            "status": self.state, "message": self.message,
+            "status": effective_state, "message": effective_message,
             "downloaded_bytes": self.downloaded,
-            **{name: bool(tool_path(name, directory)) for name in TOOLS},
+            "ffmpeg": has_ffmpeg,
+            "ffprobe": has_ffprobe,
+            "ffmpeg_status": "available" if has_ffmpeg else "missing",
+            "ffprobe_status": "available" if has_ffprobe else "missing",
         }
 
     def start(self, spawn):

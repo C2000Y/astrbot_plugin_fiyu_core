@@ -196,12 +196,15 @@ class DailyLog:
                     entry[k] = status
             elif k == "stage":
                 if v in ("observe", "pre-decision", "reply", "prepare", "reserve", "acknowledge",
-                         "submit", "poll", "download", "deliver", "credentials", "summary", "ingress", "probe", "convert"):
+                         "submit", "poll", "download", "deliver", "credentials", "summary", "ingress",
+                         "probe", "convert", "tool", "synthesize", "normalize", "profile"):
                     entry[k] = v
             elif type(v) in (float, int, bool) or v is None:
                 entry[k] = v
             elif module == "REPLY" and k == "part_chars" and isinstance(v, list):
                 entry[k] = [n for n in v[:8] if type(n) is int and 0 <= n <= MAX_REPLY_CHARS]
+            elif k == "asset_ids" and isinstance(v, (list, tuple)):
+                entry[k] = [str(x)[:40] for x in v[:16] if isinstance(x, str) and re.fullmatch(r"[a-z]{3}-\d+-\d+|#\d+", x)]
             elif k == "budget_pool":
                 if type(v) is str and v in POOL_FIELDS:
                     entry[k] = v
@@ -209,7 +212,8 @@ class DailyLog:
                 entry[k] = [c for c in v[:24] if c in (
                     "At", "AtAll", "Plain", "Record", "Video", "Image", "File", "Reply", "Poke", "Attachment")]
             elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome",
-                       "backend", "media_type", "platform", "session_kind"):
+                       "backend", "media_type", "platform", "session_kind", "container", "codec",
+                       "association", "link_state", "mode"):
                 entry[k] = clean(v, 120)
         with self.lock:
             self.recent.append(entry)

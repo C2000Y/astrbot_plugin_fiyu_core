@@ -105,6 +105,8 @@ class CapabilityConversationTests(IsolatedAsyncioTestCase):
 
     async def test_merged_reference_and_instruction_need_no_second_request(self):
         self.configure(private=True)
+        self.cfg["decision"].update(merge_wait_seconds=0.15, merge_max_wait_seconds=0.35)
+        self.save()
         self.host.responses.append(tool_response("ref",("edit_image",{"prompt":"保留人物，画在海边"})))
         await self.deliver(
             event("a","一会发参考图，请画一张海边的图",location="alice",kind="private"),

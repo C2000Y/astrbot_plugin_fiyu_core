@@ -567,18 +567,43 @@ pre {
 }
 .help-trigger:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .help-bubble {
-  display: none; position: absolute; z-index: 60; top: calc(100% + 7px); left: 0;
+  display: none; position: fixed; z-index: 220; top: calc(100% + 7px); left: 0;
   width: max-content; max-width: min(320px, calc(100vw - 24px));
   padding: 10px 12px; color: var(--ink); background: var(--panel);
-  border: 1px solid var(--brand); border-radius: 8px; box-shadow: var(--shadow);
+  border: 1px solid var(--brand); border-radius: 8px; box-shadow: 0 8px 28px #0003;
   font-weight: 400; font-size: 12px; line-height: 1.6; white-space: normal;
   overflow-wrap: anywhere; pointer-events: none;
 }
 .field-help:not(.dismissed):hover .help-bubble,
 .field-help:not(.dismissed):focus-within .help-bubble, .field-help.open .help-bubble { display: block; }
+.config-subnav {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 0 2px; border-top: 1px solid var(--line); margin-top: 4px;
+}
+.config-subnav-btn {
+  border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+  color: var(--muted); font-size: 12px; padding: 4px 10px; min-height: 28px;
+  white-space: nowrap;
+}
+.config-subnav-btn:hover, .config-subnav-btn.active {
+  border-color: var(--brand); background: var(--brand2); color: var(--brand); font-weight: 600;
+}
+.config-subblock {
+  margin-top: 12px; padding: 12px 14px 6px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--bg); scroll-margin-top: 10.5rem;
+}
+.config-subblock-head {
+  margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px dashed var(--line);
+}
+.config-subblock-head h4 {
+  margin: 0; color: var(--head); font-size: 14px;
+}
+.subblock-desc {
+  margin: 3px 0 0; font-size: 12px; color: var(--muted); line-height: 1.45;
+}
 .config-subsection {
   margin-top: 16px; padding: 8px 12px 5px; border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 9px; background: var(--panel);
 }
 .config-subheading { display: flex; align-items:center; gap:8px; margin: 6px 0 10px; }
 .config-subheading h4 { margin: 0; color: var(--head); font-size: 14px; }
@@ -734,6 +759,52 @@ td.num {
 }
 .badge.bad {
   color: var(--bad);
+}
+.status-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  border: 1px solid transparent; max-width: 100%; overflow-wrap: anywhere;
+}
+.status-pill::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+}
+.status-pill.status-waiting {
+  background: #fef6e4; color: #8a5308; border-color: #f3d296;
+}
+.status-pill.status-waiting::before { background: #d98a12; }
+.status-pill.status-running {
+  background: #e6f3ff; color: #0e5ca0; border-color: #9dcdf6;
+}
+.status-pill.status-running::before { background: #1d82dc; }
+.status-pill.status-success {
+  background: #e7f7f1; color: #176c55; border-color: #9adbc6;
+}
+.status-pill.status-success::before { background: #1c9c77; }
+.status-pill.status-failed {
+  background: #fdecef; color: #9c2f3a; border-color: #f2b4bd;
+}
+.status-pill.status-failed::before { background: #cf3d4c; }
+@media (prefers-color-scheme: dark) {
+  .status-pill.status-waiting { background: #3b2d14; color: #f7c77d; border-color: #6b5020; }
+  .status-pill.status-running { background: #16324d; color: #8fd0ff; border-color: #2b5a84; }
+  .status-pill.status-success { background: #12362d; color: #7ee3c3; border-color: #216352; }
+  .status-pill.status-failed { background: #411b21; color: #ffa3ad; border-color: #77323c; }
+}
+.stale-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 12px; padding: 10px 13px; border-radius: 8px;
+  border: 1px solid var(--bad); background: var(--panel); color: var(--bad); font-size: 12px;
+}
+.oc-pending-box {
+  margin: 10px 0; padding: 10px 12px; border: 1px solid var(--warn);
+  border-radius: 8px; background: var(--bg);
+}
+.oc-history-list {
+  display: grid; gap: 6px; margin-top: 6px;
+}
+.oc-history-item {
+  padding: 7px 10px; border-left: 3px solid var(--brand); background: var(--bg);
+  border-radius: 4px; font-size: 12px;
 }
 .empty,
 .loading {

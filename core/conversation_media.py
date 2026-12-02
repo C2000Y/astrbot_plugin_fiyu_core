@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .dashscope_media import DashScopeMedia, duration_seconds, media_format, read_media
-from .attachments import recent_pictures
+from .attachments import recent_pictures, resolve_pictures, has_multi_reference_hint
 from .dependencies import use_converters
 from .media import MeteredResult
 from .media_credentials import MediaCredentials
@@ -44,6 +44,10 @@ class RecentMedia:
     kind: str
     component: object
     ordinal: int = 0
+
+    @property
+    def asset_id(self):
+        return f"{'aud' if self.kind == 'audio' else 'vid'}-{self.message}-{self.ordinal + 1}"
 
 
 @dataclass(frozen=True)
@@ -126,7 +130,7 @@ class ConversationMedia:
             else:
                 self._caption_locks[key] = (lock, count - 1)
 
-    async def caption(self, kind, meta, target, item, question, interrupt, *, before=None):
+    async def caption(self, kind, meta, target, item, question, interrupt, *, before=None, mode="report"):
         """A verified attachment is transcribed only once per active route.
 
         Auto input and a following explicit request share the result. Neither
@@ -146,11 +150,11 @@ class ConversationMedia:
         backend = "native" if direct else "astrbot"
         key = (kind, meta["scope"], item.sender, item.message, item.ordinal,
                backend, provider, cfg["media"]["credential_provider"], cfg["media"]["api_origin"],
-               question if kind == "omni" else "")
+               f"{mode}:{question}" if kind == "omni" else "")
 
         def progress(code, **fields):
             self.log.emit("MEDIA", code, scope=meta["scope"], task=kind, job=meta.get("job", ""),
-                          provider=provider, backend=backend, **fields)
+                          provider=provider, backend=backend, asset_ids=[item.asset_id], **fields)
 
         async def execute():
             async with self._serialize_caption(key):
@@ -193,9 +197,10 @@ class ConversationMedia:
                         if kind == "omni":
                             model, api = native
                             args = (model, prepared.data, prepared.mime, question, live["max_units"])
+                            extra = {"mode": mode} if mode != "report" else {}
                             if prepared.url:
-                                return await api.understand(*args, url=prepared.url)
-                            return await api.understand(*args)
+                                extra["url"] = prepared.url
+                            return await api.understand(*args, **extra)
                         if native:
                             model, api = native
                             return await api.transcribe(model, prepared.data, prepared.mime, prepared.seconds)
@@ -250,12 +255,18 @@ class ConversationMedia:
                 and item.sender == target.row["uid"] and item.timestamp >= now() - RECENT_MEDIA_SECONDS]
 
     @staticmethod
-    def related_audio(state, target, kind, media_type="auto"):
+    def related_audio(state, target, kind, media_type="auto", asset_id=""):
         cutoff = now() - RECENT_MEDIA_SECONDS
         valid = [item for item in state.media
                  if item.sender == target.row["uid"] and item.timestamp >= cutoff
                  and item.message <= target.row["seq"]
                  and (kind == "omni" or item.kind == "audio")]
+        if asset_id:
+            wanted = str(asset_id).strip()
+            for item in valid:
+                if item.asset_id == wanted or f"#{item.message}" == wanted:
+                    return item
+            return None
         if kind == "omni":
             request = target.info.get("original", "")
             if media_type == "video" or media_type == "auto" and "视频" in request:
@@ -265,18 +276,22 @@ class ConversationMedia:
         return valid[-1] if valid else None
 
     @staticmethod
-    def related_pictures(state, target, cfg=None):
+    def related_pictures(state, target, cfg=None, *, reference_ids=None, multi_hint=False):
         pending = target.info.get("pending_media_task")
         intent = target.info.get("media_intent")
         after = pending.after_seq if pending and intent and intent.followup and pending.waiting_for == "reference" else None
-        pictures=recent_pictures(state, target, (cfg or {}).get("media", {}).get("reference_seconds", 300), after_seq=after)
-        # An edit normally refers to the last actual attachment message.
-        # Multiple pictures in that message remain one reference set; do not
-        # accidentally mix an older unrelated picture into the composition.
-        if not pictures:
-            return []
-        latest=max(p.message for p in pictures)
-        return [picture for picture in pictures if picture.message==latest]
+        text_multi = multi_hint or (intent.multi_ref if intent else False) or has_multi_reference_hint(target.info.get("original", ""))
+        if not reference_ids and pending and pending.collected_ids:
+            # Preserve exact mobile sequential upload order collected across turns.
+            ids = list(pending.collected_ids)
+            for pic in recent_pictures(state, target, (cfg or {}).get("media", {}).get("reference_seconds", 300), after_seq=after):
+                if pic.asset_id not in ids:
+                    ids.append(pic.asset_id)
+            reference_ids = ids[:4]
+        return resolve_pictures(
+            state, target, (cfg or {}).get("media", {}).get("reference_seconds", 300),
+            after_seq=after, asset_ids=reference_ids, multi_hint=text_multi, max_count=4,
+        )
 
     async def references(self, meta, state, target, interruption, candidates=None):
         candidates = self.related_pictures(state, target, self.config.snapshot()) if candidates is None else candidates
@@ -284,7 +299,7 @@ class ConversationMedia:
         blocked = {person["uid"] for person in profiles if person["blocked"]}
         blocked.update(self.config.snapshot()["access"]["blocked_users"])
         result = []
-        for image in candidates[-2:]:
+        for image in candidates[:4]:
             if image.source in blocked or interruption.is_set() or not await self.meter.authorized("image", meta):
                 continue
             try:
@@ -292,7 +307,8 @@ class ConversationMedia:
                 result.append((image.source, await asyncio.to_thread(read_media, path, IMAGE)))
             except (OSError, asyncio.TimeoutError) as exc:
                 self.log.emit("MEDIA", "reference_unreadable", "WARNING", scope=meta["scope"], task="image",
-                              turn_id=image.message, error_kind="timeout" if isinstance(exc, asyncio.TimeoutError) else "media_download_failed")
+                              turn_id=image.message, asset_ids=[image.asset_id],
+                              error_kind="timeout" if isinstance(exc, asyncio.TimeoutError) else "media_download_failed")
                 raise ModelFailure("media_download_failed") from None
         return result
 
@@ -347,7 +363,8 @@ class ConversationMedia:
         async def synthesize(live):
             if native:
                 model, api = native
-                return await api.synthesize(model, live["native_voice"], text, stream=live["native_stream"])
+                with use_converters(self.dependencies.directory(cfg) if self.dependencies else ""):
+                    return await api.synthesize(model, live["native_voice"], text, stream=live["native_stream"])
             source = await self.host.synthesize(provider, text)
             try:
                 data, mime = await asyncio.to_thread(read_media, source, AUDIO)

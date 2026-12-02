@@ -21,7 +21,7 @@ class CapabilityManager:
         elif not cfg["reply"]["image_enabled"] or not cfg["models"]["vision_provider"]:
             result["图片理解"] = "未启用"
         else:
-            result["图片理解"] = "已配置；仅实际收到并理解的图片可作为视觉证据"
+            result["图片理解"] = "已配置；仅实际收到并理解的图片可作为视觉证据，近期图片可按编号回看"
         if cfg["models"]["ocr_provider"] and cfg["reply"]["image_enabled"] and not private_guest:
             result["图片文字识别"] = "已配置"
         return result

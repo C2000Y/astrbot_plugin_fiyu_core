@@ -11,6 +11,7 @@ const state = {
   editMode: "form",
   configSearch: "",
   configCategory: "",
+  activeSubblock: "",
   options: {},
   sessions: [],
   directory: {sessions: [], users: []},
@@ -18,6 +19,7 @@ const state = {
   filters: {},
   expandedUsers: new Set(),
   moduleTabs: {},
+  asyncBusy: {},
   epoch: 0,
 };
 const i18n = {
@@ -116,6 +118,13 @@ const i18n = {
   dota_pro: "Dota 职业比赛",
   dota_pro_cache: "Dota 职业比赛缓存",
   dota_meta: "Dota 胜率快照",
+  downloading: "下载中",
+  verifying: "校验中",
+  installing: "安装中",
+  idle: "未检测",
+  review: "待审核预览",
+  auto: "自动生效",
+  profile_organize: "人物认知卡整理",
 };
 const names = {
   overview: ["运行总览", "回复、记忆与工具统一运行状态"],
@@ -150,6 +159,142 @@ const configFamilies = [
   { key: "knowledge", label: "知识与工具", sections: ["tools", "dota"] },
   { key: "system", label: "模型、预算与日志", sections: ["models", "budget", "logs", "media"] },
 ];
+
+// UI-02: Fine-grained sub-block grouping per section, each with title and concise description.
+const configSubblocks = {
+  access: [
+    { id: "access_mode", title: "运行模式与平台接入", desc: "控制插件接管模式、允许平台及框架指令让行",
+      fields: ["mode", "allowed_platforms", "command_prefixes"] },
+    { id: "access_groups", title: "群聊接管与显示名称", desc: "管理授权群聊白名单、全群开关及群显示备注",
+      fields: ["allowed_groups", "allow_all_groups", "group_labels"] },
+    { id: "access_private", title: "私聊接管与用量限额", desc: "配置私聊白名单、开放私聊开关及每人/全局限额",
+      fields: ["private_enabled", "private_users", "private_open", "private_limits_enabled",
+               "private_user_daily_tokens", "private_user_overrides", "private_daily_tokens", "private_requests_per_minute"] },
+    { id: "access_block", title: "黑名单控制", desc: "屏蔽指定发送者，不记录、不学习也不回复",
+      fields: ["blocked_users"] },
+  ],
+  relay: [
+    { id: "relay_main", title: "跨会话受控转达", desc: "授权私聊向指定白名单群转达普通文字与草稿确认规则",
+      fields: ["enabled", "allowed_users", "group_aliases", "daily_limit", "max_chars", "confirmation_minutes"] },
+  ],
+  persona: [
+    { id: "persona_core", title: "宿主人格与长期规则", desc: "绑定或跟随 AstrBot 人格，维护名字别名与管理员长期规则",
+      fields: ["persona_id", "fallback_prompt", "extra_prompt", "names"] },
+    { id: "persona_context", title: "短期上下文与留存", desc: "控制回复读取的近期消息窗口与原文保留策略",
+      fields: ["context_messages", "context_chars", "raw_retention_days", "raw_max_per_scope"] },
+  ],
+  social: [
+    { id: "social_style", title: "人格与场景表达", desc: "设置场景化文风规范、关注话题及正反表达示例",
+      fields: ["enabled", "interests", "style_prompt", "examples_count", "examples_chars", "examples",
+               "negative_examples_count", "negative_examples"] },
+    { id: "social_energy", title: "熟悉度与社交精力", desc: "区分真实互动熟悉度、轻量精力恢复及普通闲聊自然不接话",
+      fields: ["relationships_enabled", "energy_enabled", "casual_silence"] },
+    { id: "social_phrase", title: "口头禅冷却", desc: "减少最近发言中的重复表达（按段数与时间窗限频，非禁词表）",
+      fields: ["phrase_control", "phrases", "phrase_window", "phrase_limit", "phrase_cooldown_minutes"] },
+    { id: "social_filter", title: "闲聊风格清理", desc: "轻量去除普通闲聊中明显的模板化套话开头或结尾",
+      fields: ["light_filter"] },
+  ],
+  decision: [
+    { id: "decision_trigger", title: "读空气触发与合并", desc: "控制非 @ 接话判断、名字/戳一戳策略与连续消息合并",
+      fields: ["enabled", "ordinary_check_probability", "name_mode", "poke_reply", "poke_reply_text",
+               "confidence_threshold", "decision_messages", "decision_chars", "timeout_seconds",
+               "merge_wait_seconds", "merge_max_wait_seconds", "max_batch_messages", "max_pending_messages", "extra_prompt"] },
+    { id: "decision_dynamic", title: "群聊流量自适应采样", desc: "根据短时突发流量与活跃发言人数动态调节普通判断采样率",
+      fields: ["dynamic_enabled", "dynamic_short_seconds", "dynamic_window_seconds", "dynamic_busy_rate",
+               "dynamic_busy_speakers", "dynamic_min_probability", "dynamic_max_probability", "dynamic_recovery_seconds"] },
+    { id: "decision_limits", title: "插话密度与限频保护", desc: "限制普通插话间隔、窗口密度、续聊优先及硬限频",
+      fields: ["continuation_seconds", "unsolicited_window_seconds", "max_unsolicited_replies",
+               "unsolicited_gap_seconds", "max_replies_per_minute", "stale_seconds"] },
+  ],
+  reply: [
+    { id: "reply_delivery", title: "分段发送与备用短句", desc: "控制换行分段、长文长度、段间延迟与模型故障备用文案",
+      fields: ["split_enabled", "split_on_newline", "split_chars", "max_parts", "gap_min", "gap_max",
+               "max_reply_chars", "failure_replies"] },
+    { id: "reply_tools", title: "工具轮次与结果预算", desc: "约束每轮主聊天的工具轮次、总调用次数与单次返回字符",
+      fields: ["max_tool_rounds", "max_tool_calls", "tool_result_chars"] },
+    { id: "reply_vision", title: "普通图片理解策略", desc: "配置识图时机（经济/平衡/完整）、回看窗口与描述缓存",
+      fields: ["image_enabled", "vision_strategy", "vision_observe_daily_calls", "vision_observe_interval_seconds",
+               "images_per_reply", "image_lookback_seconds", "image_cache_entries"] },
+  ],
+  interrupt: [
+    { id: "interrupt_main", title: "轻量打断与补充", desc: "允许当前交谈者明确停止未发段落或补充纠正",
+      fields: ["enabled", "supplement_enabled"] },
+  ],
+  sessions: [
+    { id: "sessions_override", title: "会话级行为覆盖", desc: "查看各作用域独立覆盖参数；可通过顶部「场景预设与会话覆盖」快速配置",
+      fields: ["overrides"] },
+  ],
+  memory: [
+    { id: "memory_extract", title: "记忆提取与捕获", desc: "控制批量语义提取节奏、置信度下限及私聊长期记忆开关",
+      fields: ["enabled", "batch_messages", "batch_chars", "flush_minutes", "explicit_immediate",
+               "minimum_confidence", "capture_private"] },
+    { id: "memory_lifecycle", title: "清晰度与归档周期", desc: "管理核心事实、重要经历、普通琐事与临时约定的留存周期",
+      fields: ["core_blur_after_days", "important_threshold", "experience_clear_days", "experience_fuzzy_days",
+               "experience_archive_days", "ordinary_days", "ordinary_archive_days", "default_task_days"] },
+    { id: "memory_recall", title: "自动与主动召回", desc: "控制回复前自动注入的相关记忆数量、字符预算与向量阈值",
+      fields: ["auto_recall_count", "auto_recall_chars", "recall_top_k", "semantic_similarity"] },
+    { id: "memory_profile", title: "人物认知卡自动整理", desc: "配置 OC 风格人物认知卡的触发记忆阈值、最短间隔与审核生效方式",
+      fields: ["profile_auto_enabled", "profile_initial_threshold", "profile_delta_threshold",
+               "profile_min_interval_hours", "profile_apply_mode", "profile_max_evidence"] },
+  ],
+  habits: [
+    { id: "habits_main", title: "自愿习惯归纳", desc: "仅针对本人明确授权的群友按独立日期归纳非敏感兴趣习惯",
+      fields: ["enabled", "min_days", "window_days", "stale_days", "max_per_batch"] },
+  ],
+  learning: [
+    { id: "learning_style", title: "表达与黑话学习", desc: "控制群特有表达的严格程度、审核门槛、注入预算及基础好感度",
+      fields: ["enabled", "batch_messages", "flush_minutes", "auto_approve", "strictness",
+               "max_new_per_batch", "min_evidence_batches", "max_injected", "inject_chars", "affinity_enabled"] },
+  ],
+  research: [
+    { id: "research_schedule", title: "自主学习计划与预算", desc: "配置后台公开资料学习的会话、每日主题数与独立 Token 上限",
+      fields: ["enabled", "session_umo", "daily_topics", "start_hour", "interval_minutes",
+               "daily_tokens", "data_requests"] },
+    { id: "research_sources", title: "数据源、冷却与笔记", desc: "配置公告传输策略、超时冷却、允许来源及见闻注入预算",
+      fields: ["news_transport", "network_timeout", "model_timeout_seconds", "network_retries",
+               "source_cooldown_minutes", "source_failover", "sources", "interests",
+               "dedupe_days", "note_days", "recall_count", "recall_chars"] },
+  ],
+  tools: [
+    { id: "tools_general", title: "工具调度与网页搜索", desc: "控制按场景加载工具与复用 AstrBot 原生网页搜索缓存",
+      fields: ["contextual_tools", "web_enabled", "web_cache_minutes"] },
+    { id: "tools_kb", title: "文档知识库映射", desc: "为各会话绑定独立的 AstrBot 文档知识库及检索片段数",
+      fields: ["kb_enabled", "kb_bindings", "kb_top_k"] },
+  ],
+  dota: [
+    { id: "dota_sync", title: "Dota 2 统计与同步", desc: "配置每日胜率/周统计/对阵自动同步、旧快照复用与网络超时",
+      fields: ["enabled", "auto_sync", "sync_hour", "existing_snapshots_dir", "existing_catalog_md",
+               "default_rank", "rank_labels", "snapshot_retention_days", "detail_ttl_hours", "network_timeout"] },
+    { id: "dota_knowledge", title: "版本资料与技能映射", desc: "控制英雄/装备详情同步、自定义技能别名与人工按键映射",
+      fields: ["knowledge_auto_sync", "knowledge_batch_size", "skill_aliases", "skill_slots", "patchnotes_json"] },
+  ],
+  models: [
+    { id: "models_routing", title: "模型分工", desc: "为主聊天、读空气、记忆、视觉、OCR、Embedding 分别选择 Provider",
+      fields: ["chat_provider", "decision_provider", "memory_provider", "style_provider",
+               "vision_provider", "ocr_provider", "research_provider", "embedding_provider", "embedding_limits"] },
+    { id: "models_timeout", title: "分任务超时与并发", desc: "按任务独立设置 API 超时和最大并行请求数",
+      fields: ["timeout_seconds", "memory_timeout_seconds", "style_timeout_seconds",
+               "vision_timeout_seconds", "ocr_timeout_seconds", "embedding_timeout_seconds", "max_parallel_requests"] },
+  ],
+  budget: [
+    { id: "budget_pools", title: "双池预算与模块限次", desc: "独立控制主聊天与辅助任务每日 Token 预算及模块调用次数",
+      fields: ["chat_daily_tokens", "aux_daily_tokens", "soft_ratio", "module_call_limits"] },
+    { id: "budget_balance", title: "估算单价与余额监测", desc: "配置每百万 Token 估算价及 DeepSeek 官方余额提醒",
+      fields: ["pricing", "balance_enabled", "balance_provider", "balance_threshold", "balance_currency",
+               "balance_interval_minutes", "balance_target_umo", "balance_mention_id", "balance_remind_hours"] },
+  ],
+  media: [
+    { id: "media_global", title: "媒体全局凭证、依赖与时限", desc: "配置百炼备用凭证、FFmpeg 目录、并行任务与参考图保留时长",
+      fields: ["credential_provider", "api_origin", "ffmpeg_directory", "max_parallel_jobs",
+               "acknowledge_long_tasks", "reference_seconds", "task_wait_seconds"] },
+    { id: "media_caps", title: "分能力授权与用量", desc: "分别开关并配置绘图编辑、语音识别、语音合成与音视频理解",
+      fields: ["image", "stt", "tts", "omni"] },
+  ],
+  logs: [
+    { id: "logs_main", title: "独立日志与轮转", desc: "控制独立运行日志等级、保留天数与单日分片体积上限",
+      fields: ["level", "retention_days", "max_file_mb"] },
+  ],
+};
 
 function configGroups(schema) {
   const remaining = new Map(schema.map(section => [section.key, section]));
@@ -229,6 +374,24 @@ function btn(text, action, cls = "secondary") {
 }
 function badge(v, cls = "") {
   return h("span", { class: "badge " + cls }, label(v));
+}
+// UI-01: Unified 4-state semantic status component (waiting=yellow, running=blue, success=green, failed=red).
+function statusTone(raw) {
+  const s = String(raw || "").toLowerCase();
+  if (["running", "loading", "checking", "connecting", "syncing", "downloading", "verifying", "installing",
+       "queued", "preparing", "drafting", "sending", "同步中", "加载中", "检测中", "连接中", "整理中", "进行中", "同步装备资料", "同步英雄资料"].some(k => s.includes(k)))
+    return "running";
+  if (["success", "ok", "ready", "reachable", "available", "succeeded", "completed", "done", "submitted", "approved",
+       "同步成功", "已发布", "已同步", "可用", "连接成功", "正常", "有已验证样本", "上次可用"].some(k => s.includes(k)))
+    return "success";
+  if (["failed", "error", "bad", "missing", "unavailable", "auth_error", "http_error", "connection_error",
+       "timeout", "rejected", "失败", "不可用", "缺失", "异常", "余额低", "连接失败"].some(k => s.includes(k)))
+    return "failed";
+  return "waiting";
+}
+function statusPill(text, tone = null) {
+  const resolved = tone || statusTone(text);
+  return h("span", { class: "status-pill status-" + resolved, "data-status": resolved }, label(text));
 }
 function panel(title, ...children) {
   return h("div", { class: "panel" }, h("h2", {}, title), ...children);
@@ -428,19 +591,39 @@ function pageChange(tab, force = false) {
   $("pageDesc").textContent = names[tab][1];
   notice("");
   const token = ++state.epoch;
-  page.replaceChildren(h("div", { class: "loading" }, "加载中…"));
-  return safe(async () => {
-    if (tab === "overview") await renderOverview(token);
-    else if (tab === "config") await renderConfig(force, token);
-    else if (tab === "users") await renderUsers(token);
-    else if (tab === "groups") await renderGroups(token);
-    else if (tab === "memory") await renderMemory(token);
-    else if (tab === "learning") await renderLearning(token);
-    else if (tab === "research") await renderResearch(token);
-    else if (tab === "relay") await renderRelay(token);
-    else if (tab === "usage") await renderUsage(token);
-    else if (tab === "logs") await renderLogs(token);
-  });
+  const preserveExisting = !changed && page.children.length && !page.children[0]?.className?.includes("loading");
+  if (!preserveExisting) {
+    page.replaceChildren(h("div", { class: "loading" }, statusPill("加载中…", "running")));
+  }
+  return (async () => {
+    try {
+      if (tab === "overview") await renderOverview(token);
+      else if (tab === "config") await renderConfig(force, token);
+      else if (tab === "users") await renderUsers(token);
+      else if (tab === "groups") await renderGroups(token);
+      else if (tab === "memory") await renderMemory(token);
+      else if (tab === "learning") await renderLearning(token);
+      else if (tab === "research") await renderResearch(token);
+      else if (tab === "relay") await renderRelay(token);
+      else if (tab === "usage") await renderUsage(token);
+      else if (tab === "logs") await renderLogs(token);
+    } catch (e) {
+      if (!still(token)) return;
+      const msg = e?.message || String(e);
+      notice(msg, "error");
+      if (preserveExisting) {
+        const oldBanner = $("staleBanner");
+        if (oldBanner) oldBanner.remove?.();
+        page.prepend(h("div", { id: "staleBanner", class: "stale-banner" },
+          h("span", {}, statusPill("本次刷新失败", "failed"), " 已保留上次成功数据 · ", msg),
+          btn("重试", () => pageChange(tab, true), "small")));
+      } else {
+        page.replaceChildren(h("div", { class: "panel" },
+          statusPill("加载失败", "failed"), " ", msg, " ",
+          btn("重试", () => pageChange(tab, true), "small")));
+      }
+    }
+  })();
 }
 function still(token) {
   return token === state.epoch;
@@ -456,12 +639,21 @@ function refresh() {
   pageChange(state.tab, true);
 }
 
-async function runAction(name, scope) {
-  await safe(async () => {
+async function runAction(name, scope, triggerBtn = null) {
+  if (state.asyncBusy[name]) return;
+  state.asyncBusy[name] = true;
+  if (triggerBtn) triggerBtn.disabled = true;
+  const token = state.epoch;
+  try {
     await post("action", { name, scope: scope || undefined });
-    notice("任务已开始。可在总览中查看结果。", "success");
-    if (state.tab === "overview") await renderOverview(state.epoch);
-  });
+    notice("任务已开始，正在执行中…", "success");
+    if (state.tab === "overview" && still(token)) await renderOverview(token);
+  } catch (e) {
+    notice(e?.message || String(e), "error");
+  } finally {
+    delete state.asyncBusy[name];
+    if (triggerBtn && still(token)) triggerBtn.disabled = false;
+  }
 }
 
 function budgetBars(budgets) {
@@ -544,6 +736,13 @@ async function renderOverview(token) {
     btn("查看完整用量", () => pageChange("usage"), "small"),
   );
   const dotaEnabled = s.dota?.state !== "已关闭";
+  const actions = s.actions || {};
+  const actionRunning = (key) => actions[key]?.state === "running" || !!state.asyncBusy[key];
+  const actionBtn = (text, key, scope) => {
+    const b = btn(actionRunning(key) ? text + "（进行中…）" : text, () => runAction(key, scope, b));
+    b.disabled = actionRunning(key);
+    return b;
+  };
   const external = h(
     "div",
     { class: "panel" },
@@ -552,7 +751,7 @@ async function renderOverview(token) {
       "p",
       {},
       "Dota 2：",
-      badge(s.dota?.state || "未同步"),
+      statusPill(s.dota?.state || "未同步"),
       s.dota?.date ? " " + s.dota.date : "",
     ),
     dotaEnabled ? [
@@ -565,7 +764,7 @@ async function renderOverview(token) {
         "div",
         { class: "help" },
         title + "：",
-        badge(data?.state || "无已校验数据"),
+        statusPill(data?.state || "无已校验数据"),
         data?.date ? " " + data.date + (data.date !== s.today ? "（非今日）" : "") : "",
         data?.weighted_win_rate_pct !== undefined ? ` · 加权 ${Number(data.weighted_win_rate_pct).toFixed(2)}%` : "",
         data?.reason ? h("div", {}, data.reason) : null,
@@ -579,14 +778,14 @@ async function renderOverview(token) {
           ? h("div", {}, "再次手动同步最早 " + data.next_manual_attempt.replace("T", " ")) : null,
       );
     }) : null,
-    dotaEnabled ? h("p", {}, "Dota 版本资料：", badge(s.dota_knowledge?.state || "未同步"),
+    dotaEnabled ? h("p", {}, "Dota 版本资料：", statusPill(s.dota_knowledge?.state || "未同步"),
       s.dota_knowledge?.patch ? " · " + s.dota_knowledge.patch : "") : null,
     dotaEnabled ? [["hero", "英雄与技能"], ["item", "装备与合成"]].map(([key, title]) => {
       const data = s.dota_knowledge?.[key];
       const n = Number(data?.total || 0), done = Number(data?.done || 0);
       return h("div", {class:"help"},
         title + "：",
-        data?.published ? badge("已发布") : badge(n ? "同步中" : "待同步"),
+        data?.published ? statusPill("已发布", "success") : statusPill(n ? "同步中" : "待同步", n ? "running" : "waiting"),
         n ? " " + fmt(done) + " / " + fmt(n) : "",
         data?.metadata_only ? " · 仅目录 " + fmt(data.metadata_only) : "",
         data?.latest_published ? " · 可用版本 " + data.latest_published + "（共 " + data.versions + " 版）" : "",
@@ -600,7 +799,7 @@ async function renderOverview(token) {
         opendota_pro:"OpenDota 职业样本",
         opendota_match_detail:"OpenDota 比赛明细",
         opendota_item_popularity:"OpenDota 购买频次",
-      })[entry.source] + "：", badge(entry.state),
+      })[entry.source] + "：", statusPill(entry.state),
       entry.sample_count != null ? " · " + fmt(entry.sample_count) + " 场" : "",
       entry.observed_at ? " · " + entry.observed_at.replace("T", " ") : "",
       entry.stale ? "（缓存已过期）" : "",
@@ -609,7 +808,7 @@ async function renderOverview(token) {
       "p",
       {},
       "DeepSeek：",
-      badge(s.balance?.state || "未检查"),
+      statusPill(s.balance?.state || "未检查"),
       s.balance?.amount !== undefined
         ? " " + s.balance.amount + " " + s.balance.currency
         : "",
@@ -618,10 +817,10 @@ async function renderOverview(token) {
     h(
       "div",
       { class: "toolbar" },
-      dotaEnabled ? btn("同步 Dota 统计", () => runAction("dota_sync")) : null,
-      dotaEnabled ? btn("同步 Dota 版本资料", () => runAction("dota_knowledge")) : null,
-      dotaEnabled ? btn("检测 OpenDota 样本来源", () => runAction("dota_sample_probe")) : null,
-      btn("检查余额", () => runAction("balance_check")),
+      dotaEnabled ? actionBtn("同步 Dota 统计", "dota_sync") : null,
+      dotaEnabled ? actionBtn("同步 Dota 版本资料", "dota_knowledge") : null,
+      dotaEnabled ? actionBtn("检测 OpenDota 样本来源", "dota_sample_probe") : null,
+      actionBtn("检查余额", "balance_check"),
     ),
     h(
       "p",
@@ -629,12 +828,11 @@ async function renderOverview(token) {
       "统计来源与英雄/装备版本资料独立校验；中断自动续传，旧版快照保留。条件查询等待完整目录发布。同数据同步、余额检查均不消耗对话模型 Token。",
     ),
   );
-  const actions = s.actions || {};
   const actionRows = Object.entries(actions).map(([key, val]) => [
-    key,
-    badge(
-      val.state,
-      val.state === "error" ? "bad" : val.state === "running" ? "warn" : "good",
+    label(key),
+    statusPill(
+      val.state === "running" ? "进行中" : val.state === "done" ? "已完成" : val.state === "error" ? "失败" : val.state,
+      val.state === "error" ? "failed" : val.state === "running" ? "running" : val.state === "done" ? "success" : "waiting",
     ),
     h(
       "div",
@@ -669,9 +867,10 @@ async function renderOverview(token) {
       h(
         "div",
         { class: "toolbar" },
-        btn("立即清理/维护", () => runAction("maintenance")),
-        btn("整理一批记忆", () => runAction("memory_flush")),
-        btn("学习一批表达", () => runAction("style_flush")),
+        actionBtn("立即清理/维护", "maintenance"),
+        actionBtn("整理一批记忆", "memory_flush"),
+        actionBtn("学习一批表达", "style_flush"),
+        actionBtn("整理人物认知卡", "profile_organize"),
       ),
       table(["任务", "状态", "结果", "完成时间"], actionRows),
     ),
@@ -1184,28 +1383,33 @@ function fieldControl(group, f, parent = null, refresh = drawConfig) {
   return input(val, update);
 }
 let helpCounter = 0;
+let activeHelpDismiss = null;
 function helpTip(description) {
   if (!description) return null;
   const id = "field-help-" + (++helpCounter);
   const bubble = h("span", {id, class:"help-bubble", role:"tooltip"}, description);
   const wrapper = h("span", {class:"field-help"});
   function place() {
-    // AstrBot can embed this view at a much narrower height/width. Keep the
-    // explanation inside the visible frame even for labels near its edges.
+    // UI-01: Single active tooltip, fixed above sticky headers and clamped to viewport.
+    if (activeHelpDismiss && activeHelpDismiss !== dismiss) activeHelpDismiss();
+    activeHelpDismiss = dismiss;
     if (!trigger.getBoundingClientRect || !bubble.style) return;
     const viewport = document.documentElement;
     const rect = trigger.getBoundingClientRect();
-    const width = Math.min(320, viewport.clientWidth - 24);
-    Object.assign(bubble.style, {position:"fixed", width:width+"px", left:"0", top:"0"});
-    const height = bubble.getBoundingClientRect().height;
+    const width = Math.min(320, Math.max(180, (viewport?.clientWidth || 800) - 24));
+    Object.assign(bubble.style, {position:"fixed", zIndex:"220", width:width+"px", left:"0", top:"0"});
+    const height = bubble.getBoundingClientRect().height || 64;
     const below = rect.bottom + 7;
-    const top = below + height <= viewport.clientHeight - 8 ? below : Math.max(8,rect.top-height-7);
-    bubble.style.left = Math.max(8,Math.min(rect.left,viewport.clientWidth-width-8)) + "px";
+    const viewH = viewport?.clientHeight || 600;
+    const viewW = viewport?.clientWidth || 800;
+    const top = below + height <= viewH - 8 ? below : Math.max(8, rect.top - height - 7);
+    bubble.style.left = Math.max(8, Math.min(rect.left, viewW - width - 8)) + "px";
     bubble.style.top = top + "px";
   }
   function dismiss() {
     wrapper.className = "field-help dismissed";
     trigger.setAttribute("aria-expanded","false");
+    if (activeHelpDismiss === dismiss) activeHelpDismiss = null;
   }
   // Avoid a native browser title tooltip competing with the real explanation.
   const trigger = h("button", {type:"button", class:"help-trigger",
@@ -1238,33 +1442,56 @@ function fieldRow(group, f, parent = null, refresh) {
 function mediaCredentialStatus(kind) {
   const item = (state.mediaStatus?.items || []).find(x => x.kind === kind);
   const tools = state.mediaStatus?.preprocessing;
-  const availability = kind === "omni" && tools ?
-    "FFmpeg " + (tools.ffmpeg ? "可用" : "缺失") + " · FFprobe " + (tools.ffprobe ? "可用" : "缺失") :
-    kind === "stt" && tools ? "SILK 解码 " + (tools.silk ? "可用" : "未检测到") : "";
+  const probeBadge = h("span", {}, statusPill("未检测", "waiting"));
   const result = h("span", {class:"help"}, item?.message || (item?.origin ? item.origin : ""));
-  return h("div", {class:"media-provider-status"}, badge(item?.status || "unknown"),
+  let checking = false;
+  const testBtn = btn("检测连接", () => safe(async () => {
+    if (checking) return;
+    if (state.dirty) throw new Error("请先保存配置，再检测已保存的 Provider。");
+    checking = true;
+    testBtn.disabled = true;
+    probeBadge.replaceChildren(statusPill("检测中…", "running"));
+    result.textContent = "正在验证配置与连接…";
+    try {
+      const response = await post("media/test", {kind});
+      const ok = ["reachable", "ready", "not_applicable", "ok"].includes(response.probe || response.status);
+      probeBadge.replaceChildren(statusPill(ok ? "连接成功" : "连接失败", ok ? "success" : "failed"));
+      result.textContent = label(response.probe || response.status) +
+        (response.http_status ? " · HTTP " + response.http_status : "") +
+        (response.message ? " · " + response.message : "");
+    } catch (err) {
+      probeBadge.replaceChildren(statusPill("连接失败", "failed"));
+      result.textContent = err?.message || "检测请求失败";
+      throw err;
+    } finally {
+      checking = false;
+      testBtn.disabled = false;
+    }
+  }), "small");
+  return h("div", {class:"media-provider-status"},
+    statusPill(item?.status || "未检测", item?.status === "ready" ? "success" : item?.status === "unavailable" ? "failed" : "waiting"),
     item?.backend ? h("span", {class:"help"}, label(item.backend)) : null,
     item?.provider ? h("span", {class:"help"}, "已保存：" + item.provider) : null,
     item?.model && item.model !== item.provider ? h("span", {class:"help"}, item.model) : null,
     item?.source ? h("span", {class:"help"}, item.source === "astrbot" ?
       (item.backend === "astrbot" ? "调用宿主语音服务" : "复用 AstrBot Provider") : "环境变量备用") : null,
-    availability ? h("span", {class:"help"}, availability) : null,
-    result, btn("检测连接", () => safe(async () => {
-      if (state.dirty) throw new Error("请先保存配置，再检测已保存的 Provider。");
-      const response = await post("media/test", {kind});
-      result.textContent = label(response.probe || response.status) +
-        (response.http_status ? " · HTTP " + response.http_status : "") +
-        (response.message ? " · " + response.message : "");
-    }), "small"), helpTip("插件原生检查配置及固定模型列表接口连接/鉴权；AstrBot 路径仅检查宿主配置。不消耗媒体额度，不代表实际生成或识别成功。"));
+    kind === "omni" && tools ? [
+      statusPill("FFmpeg " + (tools.ffmpeg ? "可用" : "缺失"), tools.ffmpeg ? "success" : "failed"),
+      statusPill("FFprobe " + (tools.ffprobe ? "可用" : "缺失"), tools.ffprobe ? "success" : "failed"),
+    ] : null,
+    kind === "stt" && tools ? statusPill("SILK 解码 " + (tools.silk ? "可用" : "未检测到"), tools.silk ? "success" : "waiting") : null,
+    probeBadge, result, testBtn,
+    helpTip("插件原生检查配置及固定模型列表接口连接/鉴权；AstrBot 路径仅检查宿主配置。不消耗媒体额度，不代表实际生成或识别成功。"));
 }
 function dependencyControl() {
   const initial=state.mediaStatus?.preprocessing||{};
   const token=state.epoch;
-  const value=h("span",{class:"help"});
+  const statusBox=h("span",{class:"toolbar",style:"margin-bottom:0"});
   const install=btn("一键安装",()=>safe(async()=>{
     if(state.dirty)throw new Error("请先保存配置");
     if(!confirm("从 Gyan 官方发布站下载 Windows x64 FFmpeg 9.0.2（约109 MB），校验固定 SHA-256 后安装到插件目录。不改变系统 PATH。继续？"))return;
     install.disabled=true;
+    render({...state.mediaStatus?.preprocessing, status:"downloading", message:"准备下载…"});
     try{
       const result=await post("media/dependencies/install",{confirm:true});
       render(result);
@@ -1274,16 +1501,24 @@ function dependencyControl() {
   function render(data) {
     const sources={manual:"手动目录",managed:"插件安装版",system:"系统 PATH"};
     const progress=["downloading","verifying","installing"].includes(data.status);
-    value.textContent=(sources[data.source]||"自动检测")+" · FFmpeg "+(data.ffmpeg?"可用":"缺失")+
-      " · FFprobe "+(data.ffprobe?"可用":"缺失")+
-      (progress?" · "+label(data.status)+" "+Math.round((data.downloaded_bytes||0)/1048576)+" MB":"")+
-      (data.message?" · "+data.message:"");
-    install.hidden=!data.install_supported||data.source==="manual"||(data.ffmpeg&&data.ffprobe);
+    const bothReady=Boolean(data.ffmpeg&&data.ffprobe);
+    const showMessage=bothReady&&data.status==="failed"?"":(data.message||"");
+    const stateNode=progress
+      ? statusPill(label(data.status)+" "+Math.round((data.downloaded_bytes||0)/1048576)+" MB","running")
+      : bothReady ? statusPill("已就绪","success")
+      : data.status==="failed" ? statusPill("安装失败","failed")
+      : statusPill("待安装/配置","waiting");
+    statusBox.replaceChildren(
+      h("span",{class:"help"},sources[data.source]||"自动检测"),
+      statusPill("FFmpeg "+(data.ffmpeg?"可用":"缺失"),data.ffmpeg?"success":"failed"),
+      statusPill("FFprobe "+(data.ffprobe?"可用":"缺失"),data.ffprobe?"success":"failed"),
+      stateNode,
+      ...(showMessage?[h("span",{class:"help"},showMessage)]:[]),
+    );
+    install.hidden=!data.install_supported||data.source==="manual"||bothReady;
     install.disabled=progress;
   }
   async function poll() {
-    // Installation is a server-side background operation. Leaving this
-    // page stops the UI polling, never interrupts or duplicates the install.
     for(let attempt=0;attempt<310&&still(token);attempt++){
       await new Promise(resolve=>setTimeout(resolve,2000));
       if(!still(token))return;
@@ -1294,52 +1529,108 @@ function dependencyControl() {
     }
   }
   render(initial);
+  let refreshing=false;
   const refresh=btn("刷新状态",()=>safe(async()=>{
-    state.mediaStatus=await get("media/status");
-    render(state.mediaStatus.preprocessing||{});
+    if(refreshing)return;
+    refreshing=true;
+    refresh.disabled=true;
+    statusBox.append(statusPill("检测中…","running"));
+    try{
+      state.mediaStatus=await get("media/status");
+      render(state.mediaStatus.preprocessing||{});
+    }finally{
+      refreshing=false;
+      if(still(token))refresh.disabled=false;
+    }
   }),"small");
-  return h("div",{class:"toolbar"},value,install,refresh,
+  return h("div",{class:"toolbar"},statusBox,install,refresh,
     helpTip("安装从服务器联网下载，不需要在浏览器电脑安装。手动目录优先；安装失败不覆盖旧文件。Linux 等平台请自行安装系统 FFmpeg。"));
 }
-function configSection(group, q, refresh) {
+function renderSectionField(group, f, q, matches, refresh) {
+  if (f.children?.length) {
+    const backend = group.key === "media" ? activeMediaBackend(f.key, state.draft.media?.[f.key]) : "";
+    const allMatches = f.children.filter(child => matches(f) || matches(child, f));
+    const children = allMatches.filter(child => !child.backend || child.backend === backend);
+    // A search for an inactive field should still reveal the switch rather
+    // than show an empty form with no way to reach that other backend.
+    if (allMatches.some(child => child.backend && child.backend !== backend) &&
+        !children.some(child => child.widget === "media_backend")) {
+      const toggle = f.children.find(child => child.widget === "media_backend");
+      if (toggle) children.unshift(toggle);
+    }
+    if (!children.length) return null;
+    return h("div", {class:"config-subsection"},
+      h("div", {class:"config-subheading"}, h("h4", {}, f.label), helpTip(f.description)),
+      group.key === "media" ? mediaCredentialStatus(f.key) : null,
+      children.map(child => fieldRow(group,child,f,refresh)));
+  }
+  return matches(f) ? fieldRow(group,f,null,refresh) : null;
+}
+
+function configSection(group, q, refresh, navItems) {
   const matches = (f, parent=null) => !q || [
     group.label, group.key, f.label, f.key, fieldPath(group,f,parent), f.description,
   ].join(" ").toLowerCase().includes(q);
+  const defs = configSubblocks[group.key];
   const nodes = [];
-  for (const f of group.fields) {
-    if (f.children?.length) {
-      const backend = group.key === "media" ? activeMediaBackend(f.key, state.draft.media?.[f.key]) : "";
-      const allMatches = f.children.filter(child => matches(f) || matches(child, f));
-      const children = allMatches.filter(child => !child.backend || child.backend === backend);
-      // A search for an inactive field should still reveal the switch rather
-      // than show an empty form with no way to reach that other backend.
-      if (allMatches.some(child => child.backend && child.backend !== backend) &&
-          !children.some(child => child.widget === "media_backend")) {
-        const toggle = f.children.find(child => child.widget === "media_backend");
-        if (toggle) children.unshift(toggle);
-      }
-      if (children.length) nodes.push(h("div", {class:"config-subsection"},
-        h("div", {class:"config-subheading"}, h("h4", {}, f.label), helpTip(f.description)),
-        group.key === "media" ? mediaCredentialStatus(f.key) : null,
-        children.map(child => fieldRow(group,child,f,refresh))));
-    } else if (matches(f)) nodes.push(fieldRow(group,f,null,refresh));
+  if (defs?.length) {
+    const byKey = new Map(group.fields.map(f => [f.key, f]));
+    const assigned = new Set();
+    const blocks = defs.map(def => ({
+      ...def,
+      items: def.fields.map(k => { assigned.add(k); return byKey.get(k); }).filter(Boolean),
+    }));
+    const extra = group.fields.filter(f => !assigned.has(f.key));
+    if (extra.length) blocks.push({ id: group.key + "_extra", title: "其他设置", desc: "本模块其余配置字段", items: extra });
+    for (const block of blocks) {
+      const rendered = block.items.map(f => renderSectionField(group, f, q, matches, refresh)).filter(Boolean);
+      if (!rendered.length) continue;
+      navItems?.push({ id: block.id, title: block.title });
+      nodes.push(h("div", { class: "config-subblock", id: "config-subblock-" + block.id, "data-subblock": block.id },
+        h("div", { class: "config-subblock-head" },
+          h("h4", {}, block.title),
+          block.desc ? h("p", { class: "subblock-desc" }, block.desc) : null),
+        rendered));
+    }
+  } else {
+    for (const f of group.fields) {
+      const node = renderSectionField(group, f, q, matches, refresh);
+      if (node) nodes.push(node);
+    }
   }
   if (!nodes.length) return null;
   return h("section", { class: "config-section", id: "config-section-" + group.key },
            h("h3", {}, group.label), nodes);
 }
 
-function drawFields(container) {
+function drawFields(container, subnav = null) {
   container.replaceChildren();
+  const navItems = [];
   const q = state.configSearch.trim().toLowerCase();
   for (const family of configGroups(state.config.schema)) {
     if (state.configCategory && state.configCategory !== family.key) continue;
-    const sections = family.sections.map(group => configSection(group, q, () => drawFields(container))).filter(Boolean);
+    const sections = family.sections.map(group => configSection(group, q, () => drawFields(container, subnav), navItems)).filter(Boolean);
     if (sections.length) container.append(
       h("section", {class: "panel config-group"}, h("h2", {}, family.label), sections));
   }
   if (!container.children.length)
     container.append(h("p", { class: "empty" }, "没有匹配的配置字段"));
+  if (subnav) {
+    if (!navItems.some(item => item.id === state.activeSubblock)) {
+      state.activeSubblock = navItems[0]?.id || "";
+    }
+    subnav.replaceChildren(...navItems.map(item => h("button", {
+      type: "button",
+      class: "config-subnav-btn" + (state.activeSubblock === item.id ? " active" : ""),
+      "data-jump-subblock": item.id,
+      onclick: () => {
+        state.activeSubblock = item.id;
+        for (const el of subnav.children) el.className = "config-subnav-btn" + (el["data-jump-subblock"] === item.id ? " active" : "");
+        $("config-subblock-" + item.id)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      },
+    }, item.title)));
+    subnav.hidden = !navItems.length;
+  }
 }
 async function editScenario(initialScope = "") {
   await refreshSessions();
@@ -1391,9 +1682,10 @@ async function editScenario(initialScope = "") {
 function drawConfig() {
   const form = state.editMode === "form";
   const groupContainer = h("div");
+  const subnav = h("div", { class: "config-subnav", "aria-label": "当前模块子区块导航" });
   const picker = selected(state.configCategory,
     [["", "全部模块"], ...configGroups(state.config.schema).map(group => [group.key, group.label])],
-    value => { state.configCategory = value; drawFields(groupContainer); });
+    value => { state.configCategory = value; state.activeSubblock = ""; drawFields(groupContainer, subnav); });
   picker.setAttribute("aria-label", "配置模块分类");
   const b = btn(
     "保存配置",
@@ -1425,6 +1717,7 @@ function drawConfig() {
         () => switchMode("json"),
         !form ? "active" : "secondary",
       ),
+      state.config.presets ? btn("场景预设与会话覆盖", () => safe(editScenario), "secondary") : null,
       form
         ? h("div", { class: "category-picker" }, picker)
         : null,
@@ -1436,7 +1729,7 @@ function drawConfig() {
               state.configSearch,
               (v) => {
                 state.configSearch = v;
-                drawFields(groupContainer);
+                drawFields(groupContainer, subnav);
               },
               "搜索名称、字段、描述…",
             ),
@@ -1445,27 +1738,29 @@ function drawConfig() {
       dirty,
       b,
     ),
-    h(
-      "div",
-      { class: "toolbar" },
-      form && state.config.presets ? btn("场景预设与会话覆盖", () => safe(editScenario), "small") : null,
-      btn("复制完整 JSON", copyJson, "small"),
-      btn("导入 JSON 文件", chooseFile, "small"),
-      btn("导出 JSON", exportJson, "small"),
-      btn(
-        "加载默认草稿",
-        () =>
-          safe(async () => {
-            if (!confirm("加载默认配置到草稿？保存前不会生效。")) return;
-            state.draft = (await get("config/defaults")).config;
-            state.invalidJson = {};
-            state.mappingDrafts = {};
-            markDirty();
-            drawConfig();
-          }),
-        "small",
-      ),
-    ),
+    // UI-02: Visual mode shows sub-block quick navigation; JSON operations appear ONLY in JSON edit mode.
+    form
+      ? subnav
+      : h(
+          "div",
+          { class: "toolbar" },
+          btn("复制完整 JSON", copyJson, "small"),
+          btn("导入 JSON 文件", chooseFile, "small"),
+          btn("导出 JSON", exportJson, "small"),
+          btn(
+            "加载默认草稿",
+            () =>
+              safe(async () => {
+                if (!confirm("加载默认配置到草稿？保存前不会生效。")) return;
+                state.draft = (await get("config/defaults")).config;
+                state.invalidJson = {};
+                state.mappingDrafts = {};
+                markDirty();
+                drawConfig();
+              }),
+            "small",
+          ),
+        ),
   );
   const backups = state.config.backups || [];
   const restoreSelect = selected("", [
@@ -1499,7 +1794,7 @@ function drawConfig() {
     ),
   );
   if (form) {
-    drawFields(groupContainer);
+    drawFields(groupContainer, subnav);
     page.replaceChildren(controls, groupContainer, backupPanel);
   } else {
     const editor = textarea(
@@ -1801,10 +2096,15 @@ function identityCard(r, selectedScope) {
       btn("调整额度",()=>editPrivateLimit(r),"small")):null,
     ...(r.relationships||[]).map(rel=>{
       const profile=(r.profiles||[]).find(p=>p.persona===rel.persona);
+      const histCount=(profile?.history||[]).length;
       return h("div",{class:"identity-member-heading"},
-        h("div",{},h("strong",{},rel.persona+" · 认知概述"),
-          profile?h("div",{class:"help"},profile.summary.slice(0,160)+(profile.summary.length>160?"…":""),
-            profile.stale?badge("来源已变化","warn"):null):h("small",{class:"help"},"尚未生成")),
+        h("div",{},h("strong",{},rel.persona+" · 认知概述 / OC 认知卡"),
+          profile?.summary?h("div",{class:"help"},profile.summary.slice(0,160)+(profile.summary.length>160?"…":""),
+            profile.stale?statusPill("来源已变化","waiting"):statusPill("已生效","success"),
+            profile.pending?statusPill("有待审核预览","waiting"):null,
+            histCount?h("span",{class:"help"}," · 认知变化 "+histCount+" 条"):null)
+          :profile?.pending?h("div",{class:"help"},statusPill("有待审核预览","waiting")," ",String(profile.pending.summary||"").slice(0,120))
+          :h("small",{class:"help"},statusPill("尚未生成","waiting"))),
         btn("查看/编辑概述",()=>editIdentityProfile(r,rel.persona),"small"));
     })));
   body.hidden=!expanded;
@@ -1896,32 +2196,92 @@ function editPrivateLimit(r) {
 function editIdentityProfile(r,persona) {
   const token=state.epoch, existing=(r.profiles||[]).find(p=>p.persona===persona);
   let summary=existing?.summary||"", sources=clone(existing?.source_ids||[]);
-  const field=textarea(summary,v=>summary=v,8);
+  let firstImpression=existing?.first_impression||"";
+  let card=clone(existing?.card||{facts:[],interests:[],interaction_style:"",impression:""});
+  let changeNote="";
+  const field=textarea(summary,v=>summary=v,5);
+  const firstField=textarea(firstImpression,v=>firstImpression=v,2);
+  const factsField=textarea((card.facts||[]).join("\n"),v=>card.facts=v.split("\n").map(x=>x.trim()).filter(Boolean),3);
+  const interestsField=input((card.interests||[]).join("、"),v=>card.interests=v.split(/[、,，\n]/).map(x=>x.trim()).filter(Boolean),"留空表示暂无证据");
+  const styleField=input(card.interaction_style||"",v=>card.interaction_style=v,"无证据留白");
+  const impressionField=textarea(card.impression||"",v=>card.impression=v,3);
+  const changeField=input("",v=>changeNote=v,"选填：记录本次认识变化原因（留空不新增历程）");
   const evidence=h("div",{class:"help"});
+  const genStatus=h("span",{});
   const renderSources=()=>{evidence.textContent=sources.length?
     "来源："+sources.map(s=>"#"+s.id+(s.title?" "+s.title:"")).join(" · "):
     "无来源记忆；手动概述仅供管理查看。";};
   renderSources();
   const request=btn("按现有记忆生成",()=>safe(async()=>{
-    if(!confirm("使用辅助模型生成一份可审核概述？本次会消耗辅助 Token，不自动保存。"))return;
+    if(!confirm("使用辅助模型生成一份可审核 OC 认知卡预览？本次会消耗辅助 Token，不自动保存。"))return;
     request.disabled=true;
+    genStatus.replaceChildren(statusPill("整理中…","running"));
     try{
       const result=await post("users/identity/profile",{action:"generate",identity_id:r.identity_id,persona,confirm:true});
-      summary=result.summary;field.value=summary;sources=result.sources||[];renderSources();
+      summary=result.summary||"";field.value=summary;
+      if(result.first_impression&&!firstImpression){firstImpression=result.first_impression;firstField.value=firstImpression;}
+      if(result.card){
+        card=clone(result.card);
+        factsField.value=(card.facts||[]).join("\n");
+        interestsField.value=(card.interests||[]).join("、");
+        styleField.value=card.interaction_style||"";
+        impressionField.value=card.impression||"";
+      }
+      if(result.change_note){changeNote=result.change_note;changeField.value=changeNote;}
+      sources=result.sources||[];renderSources();
+      genStatus.replaceChildren(statusPill("已生成预览","success"));
+    }catch(err){
+      genStatus.replaceChildren(statusPill("整理失败","failed"));
+      throw err;
     }finally{request.disabled=false;}
   }),"small");
+  const pending=existing?.pending;
+  const pendingBox=pending?h("div",{class:"oc-pending-box"},
+    h("div",{class:"toolbar"},statusPill("待审核自动整理预览","waiting"),
+      btn("审核通过并生效",()=>safe(async()=>{
+        if(!confirm("确认将待审核预览生效为当前认知卡？"))return;
+        await post("users/identity/profile",{action:"approve_pending",identity_id:r.identity_id,persona,revision:existing.revision,confirm:true});
+        $("dialog").close();notice("待审核认知卡已生效","success");if(still(token))await renderUsers(token);
+      }),"small primary"),
+      btn("忽略本次预览",()=>safe(async()=>{
+        await post("users/identity/profile",{action:"reject_pending",identity_id:r.identity_id,persona,revision:existing.revision});
+        $("dialog").close();notice("已忽略待审核预览");if(still(token))await renderUsers(token);
+      }),"small")),
+    h("p",{class:"help"},pending.summary||""),
+    pending.change_note?h("p",{class:"help"},"变化说明："+pending.change_note):null):null;
+  const history=existing?.history||[];
+  const historyBox=history.length?h("div",{class:"oc-history-list"},
+    ...history.slice().reverse().map(item=>h("div",{class:"oc-history-item"},
+      h("strong",{},dt(item.at))," · ",item.change,
+      item.source_ids?.length?h("small",{class:"help"},"（证据 "+item.source_ids.map(x=>"#"+x).join("、")+"）"):null))):
+    h("small",{class:"help"},"暂无认知变化记录。");
   showDialog("认知概述 · "+(r.display_name||r.name)+" / "+persona,[
+    pendingBox,
+    line("初印象（建立后保留）",firstField,"首次根据有效证据建立后保留，不随普通更新自动覆盖。"),
     line("概述",field,"只有已保存、全部来源仍有效且在当前会话可见的摘要才提供给聊天模型；不根据跨群资料推断。"),
-    evidence,existing?.stale?badge("来源已变化，请重新生成","warn"):null,
-    h("div",{class:"toolbar"},request,existing?btn("清除概述",()=>safe(async()=>{
-      if(!confirm("清除概述？原始记忆不删除。"))return;
-      await post("users/identity/profile",{action:"clear",identity_id:r.identity_id,persona,revision:existing.revision,confirm:true});
-      $("dialog").close();if(still(token))await renderUsers(token);
-    }),"small danger"):null)
+    line("客观事实（有证据才填，每行一条）",factsField,"未知或无依据项保持留白。"),
+    line("兴趣偏好（顿号或逗号分隔）",interestsField),
+    line("相处方式",styleField),
+    line("肥鱼主观印象（与客观事实分开）",impressionField),
+    line("本次变化说明（可选）",changeField),
+    line("认知变化历程",historyBox),
+    evidence,existing?.stale?statusPill("来源已变化，请重新生成","waiting"):null,
+    h("div",{class:"toolbar"},request,genStatus,
+      existing?.versions?.length?btn("回退上一版本",()=>safe(async()=>{
+        if(!confirm("回退到上一次保存的认知卡版本？"))return;
+        await post("users/identity/profile",{action:"rollback",identity_id:r.identity_id,persona,revision:existing.revision,confirm:true});
+        $("dialog").close();notice("已回退上一版本","success");if(still(token))await renderUsers(token);
+      }),"small"):null,
+      existing?btn("清除概述",()=>safe(async()=>{
+        if(!confirm("清除概述？原始记忆不删除。"))return;
+        await post("users/identity/profile",{action:"clear",identity_id:r.identity_id,persona,revision:existing.revision,confirm:true});
+        $("dialog").close();if(still(token))await renderUsers(token);
+      }),"small danger"):null)
   ],async()=>{
     if(!summary.trim())throw new Error("概述不能为空");
     await post("users/identity/profile",{action:"save",identity_id:r.identity_id,persona,
-      revision:existing?.revision||0,summary:summary.trim(),sources});
+      revision:existing?.revision||0,summary:summary.trim(),sources,
+      first_impression:firstImpression.trim(),card,change_note:changeNote.trim()});
     notice("概述已保存","success");
     if(still(token))await renderUsers(token);
   });
@@ -2943,6 +3303,7 @@ $("nav").addEventListener("click", (e) => {
 $("refresh").addEventListener("click", refresh);
 $("dialogClose").addEventListener("click", () => $("dialog").close());
 $("dialogCancel").addEventListener("click", () => $("dialog").close());
+window.addEventListener?.("scroll", () => { if (activeHelpDismiss) activeHelpDismiss(); }, true);
 window.addEventListener("beforeunload", (e) => {
   if (state.dirty) {
     e.preventDefault();

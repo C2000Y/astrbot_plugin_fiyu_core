@@ -45,6 +45,10 @@ CREATE TABLE IF NOT EXISTS identity_bindings (
 CREATE TABLE IF NOT EXISTS identity_profiles (
  identity_id TEXT NOT NULL, persona TEXT NOT NULL, summary TEXT NOT NULL,
  source_ids TEXT NOT NULL DEFAULT '[]', updated REAL NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+ card_json TEXT NOT NULL DEFAULT '{}', first_impression TEXT NOT NULL DEFAULT '',
+ history_json TEXT NOT NULL DEFAULT '[]', pending_json TEXT NOT NULL DEFAULT '',
+ processed_sources TEXT NOT NULL DEFAULT '[]', last_auto_at REAL NOT NULL DEFAULT 0,
+ last_attempt_at REAL NOT NULL DEFAULT 0, versions_json TEXT NOT NULL DEFAULT '[]',
  PRIMARY KEY(identity_id,persona), FOREIGN KEY(identity_id) REFERENCES person_identities(identity_id)
 );
 """

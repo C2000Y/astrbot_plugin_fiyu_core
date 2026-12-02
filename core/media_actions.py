@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .attachments import expected_reference_count, has_multi_reference_hint
 from .conversation_media import explicit_request, request_text, VOICE_REQUEST
 from .media import media_permission
 from .media_policy import MAX_UNITS, MEDIA_LABELS, configured_allowance
@@ -58,25 +59,38 @@ def text_arg(description, maximum=1000, minimum=1):
 
 
 ACK = text_arg("根据本工具的实际完整任务内容，用人格说一句简短开始陈述。插件仅在原图/内容/权限及额度检查通过后发送；不再追问、不索要素材、不表示已经完成。需要澄清时不要提交该工具。", 100, 0)
+ASSET_ID = {"type": "string", "minLength": 2, "maxLength": 40, "description": "recent_assets 中的真实素材编号，例如 img-518-1 或 vid-520-1"}
+REFERENCE_IDS = {
+    "type": "array", "items": ASSET_ID, "minItems": 1, "maxItems": 4, "uniqueItems": True,
+    "description": "按使用顺序指定本人上传或本条引用的参考图编号（如先动作参考、后角色参考）。省略时按近期素材顺序选择。",
+}
 DRAW = {
     "prompt": text_arg("可实际生成的具体画面提示词。依据本人明确需求；只在本人授权自由发挥时由你决定主题。"),
     "count": {"type": "integer", "minimum": 1, "maximum": MAX_UNITS["image"],
               "description": "图片张数，默认一张。"},
     "ack": ACK,
 }
+EDIT = {
+    **DRAW,
+    "reference_ids": REFERENCE_IDS,
+}
 DEFINITIONS = {
     "generate_image": MediaDefinition("image", "draw", True,
         "根据用户明确绘图请求生成图片。需求没有主题且未授权自由发挥时先自然追问，不调用本工具。"
         "仅询问是否会画图不执行。自行组织具体提示词和开始回应。", DRAW, ("prompt",)),
     "edit_image": MediaDefinition("image", "edit", True,
-        "依据明确要求编辑当前会话同一用户最近上传或引用的授权图片；缺少修改要求/原图时先询问。不能传 URL、路径或其他群的图。",
-        DRAW, ("prompt",)),
+        "依据明确要求编辑当前会话同一用户最近上传或引用的授权图片；支持多图按顺序传入 reference_ids（如动作参考、角色参考）。缺少修改要求/原图时先询问。不能传 URL、路径或其他群的图，绝不私自转为纯文生图。",
+        EDIT, ("prompt",)),
     "transcribe_audio": MediaDefinition("stt", "caption", False,
-        "将当前请求者近期实际收到的语音转换为文字。", {}, ()),
+        "将当前请求者近期实际收到的语音转换为文字。",
+        {"asset_id": ASSET_ID}, ()),
     "analyze_media": MediaDefinition("omni", "caption", True,
         "分析当前请求者实际收到的近期音频或视频，依据明确问题或用户授权的概述。不能读取任意链接。",
         {"question": text_arg("针对实际音视频的问题", 400), "media_type": {
             "type":"string", "enum":["auto","audio","video"], "description":"实际媒体类型"},
+         "asset_id": ASSET_ID,
+         "detail": {"type": "string", "enum": ["observe", "report"],
+                    "description": "observe=作为观察供聊天自然接话；report=用户明确要求详细分析报告"},
          "ack": ACK}, ("question",)),
     "speak": MediaDefinition("tts", "speak", False,
         "用户明确要求语音回复时，将你按人格组织好的实际回复合成为语音。",
@@ -113,6 +127,8 @@ class MediaIntent:
     operation: str = ""
     awaiting: str = ""
     confirmed: bool = False
+    expected_count: int = 1
+    multi_ref: bool = False
 
 
 def media_intent(info, cfg, pending="", pending_operation=""):
@@ -132,17 +148,21 @@ def media_intent(info, cfg, pending="", pending_operation=""):
         return MediaIntent("stt")
     if re.search(r"(?:分析|理解|听|看看|讲讲).{0,16}(?:音频|视频|语音|录音)|(?:音频|视频|录音).{0,14}(?:说了|讲了|内容|是什么)", text):
         return MediaIntent("omni")
-    if IMAGE_HINT.search(text) or EDIT_HINT.search(text) or fixed and fixed[0] == "image":
+    if (IMAGE_HINT.search(text) or EDIT_HINT.search(text)
+            or (REFERENCE_HINT.search(text) and WAIT_ATTACHMENT.search(text))
+            or fixed and fixed[0] == "image"):
         free = bool(FREE_CREATIVE.search(text))
         # For the explicit fast path test the actual content, not the command prefix.
         body = fixed[1] if fixed and fixed[0] == "image" else text
         edit = bool(fixed and fixed[2] or EDIT_HINT.search(text) or REFERENCE_HINT.search(text))
         bare = not free and bool((BARE_EDIT if edit else BARE_DRAW).fullmatch(re.sub(r"\s+", "", body)))
         wait = "reference" if edit and WAIT_ATTACHMENT.search(text) else ""
+        exp_count = expected_reference_count(text) if edit else 1
+        multi = edit and (exp_count > 1 or has_multi_reference_hint(text))
         confirmed=bool(not bare and not wait and CLEAR_IMAGE_REQUEST.search(compact)
                        and not re.search(r"多久|多少钱|需要多少|贵不贵|收费|教程|步骤",compact))
         return MediaIntent("image", bare, creative=free, operation="edit" if edit else "draw", awaiting=wait,
-                           confirmed=confirmed)
+                           confirmed=confirmed, expected_count=exp_count, multi_ref=multi)
     if (pending and len(compact) > 1
             and not re.fullmatch(r"(?:哈哈+|呵呵+|嗯+|哦+|好|好的|行|随便聊聊)[。！!？?]*", compact)
             and not re.search(r"[？?]$|(?:是什么|怎么样|多少|怎么回事|有何影响)[。！!]*$", compact)):
@@ -156,7 +176,7 @@ def legacy_action(request):
         return DeferredAction("edit_image" if edit else "generate_image", {"prompt": prompt, "count": count})
     if kind == "stt":
         return DeferredAction("transcribe_audio", {})
-    return DeferredAction("analyze_media", {"question": prompt[:400]})
+    return DeferredAction("analyze_media", {"question": prompt[:400], "detail": "report"})
 
 
 class MediaActions:
@@ -190,6 +210,10 @@ class MediaActions:
                         "request_quote": text_arg("本轮本人原话中的明确请求片段；补充素材时引用已有任务", 400),
                         "content": text_arg("具体生成提示词、修改内容、语音正文或分析问题；不足时可留空", 1000, 0),
                         "wait_for": {"type": "string", "enum": ["none", "details", "reference", "audio", "video"]},
+                        "reference_ids": REFERENCE_IDS,
+                        "asset_id": ASSET_ID,
+                        "expected_count": {"type": "integer", "minimum": 1, "maximum": 4,
+                                           "description": "等待参考图时预期的图片张数（如用户说要发两张图则填 2）"},
                         "ack": ACK},
                     "required": ["operation", "request_quote", "content", "wait_for"]}})
         return loaded
@@ -301,10 +325,17 @@ class MediaActions:
                 wait in ("audio", "video") and definition.operation != "caption") or (
                 name == "transcribe_audio" and wait == "video"):
                 return {"error": "等待素材类型与任务不符。"}
-            return DeferredAction("await_media", {"operation": name, "content": content, "wait_for": wait,
-                                                   "request_quote": quote})
+            return DeferredAction("await_media", {
+                "operation": name, "content": content, "wait_for": wait,
+                "request_quote": quote,
+                **({"expected_count": args["expected_count"]} if "expected_count" in args else {}),
+            })
         planned = {"prompt": content, "count": 1} if definition.kind == "image" else (
             {"text": content} if name == "speak" else ({"question": content} if name == "analyze_media" else {}))
+        if name == "edit_image" and args.get("reference_ids"):
+            planned["reference_ids"] = list(args["reference_ids"])
+        if name in ("transcribe_audio", "analyze_media") and args.get("asset_id"):
+            planned["asset_id"] = args["asset_id"]
         if "ack" in args and definition.long_running:
             planned["ack"] = safe_ack(args["ack"])
         return self.action(name, planned, {**meta, "media_kind": definition.kind,

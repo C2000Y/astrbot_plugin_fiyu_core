@@ -10,6 +10,7 @@ GROUPS = {
     "remember": {"remember_memory"},
     "knowledge": {"search_knowledge"},
     "research": {"recall_research"},
+    "vision_read": {"inspect_image"},
     "dota_info": {"query_dota_hero", "query_dota_item", "search_dota_mechanics", "query_dota_patch"},
     "dota_stats": {"get_hero_stats", "rank_hero_stats", "compare_hero_stats", "get_dota_matchups", "get_dota_trends",
                    "query_dota_pro_matches", "query_dota_item_builds"},
@@ -20,6 +21,7 @@ GROUP_LABELS = {
     "remember": "明确保存记忆",
     "knowledge": "已授权文档知识库",
     "research": "已读过的公开见闻",
+    "vision_read": "按需回看近期图片",
     "dota_info": "刀塔英雄、装备、机制、版本",
     "dota_stats": "刀塔胜率、排名、对抗、趋势",
     "web": "公开网页",
@@ -136,6 +138,8 @@ class ToolPlan:
             self.selected = wanted & self.available
             if "remember" in self.available:
                 self.selected.add("remember")
+            if "vision_read" in self.available:
+                self.selected.add("vision_read")
         self.can_expand = self.enabled and can_expand
         self.ask = ask
 
@@ -226,8 +230,13 @@ DOMAIN_RULES = {
     ),
     "research": ("", "已阅读的公开资料与自己的看法分开；未读过不假称已经研究。"),
     "web": ("公开搜索仅发送必要的公开关键词；不用用户ID、聊天隐私、密钥或非公开业务数据作为查询词。", ""),
+    "vision_read": (
+        "看到 recent_assets 中有近期图片且当前话题可能涉及该图（哪怕对方没提“图”字）时，按需调用 inspect_image 传入对应 asset_id 查看；已有描述会自动复用缓存，不产生额外视觉费用。",
+        "严禁把 [图片] 占位符当已看到内容；未实际查看、已过期或不可用的图片不得猜测画面。",
+    ),
     "media": (
         "明确请求时选择已授权的媒体工具。绘图需要具体主题或明确授权自由发挥；不完整先问，不为未请求的普通聊天启动付费媒体任务。"
+        "多图参考编辑按用户要求顺序传 reference_ids（如先动作参考后角色参考）；缺参考图时等待或询问，绝不私自把改图转为纯文生图。"
         "绘图/分析长任务的 ack 是发送前的自然应答，完成与否由插件真实结果决定。",
         "不得声称已生成或发送尚未实际完成的媒体，不对失败状态编造结果。",
     ),

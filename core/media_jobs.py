@@ -56,7 +56,8 @@ class MediaJobs:
         self.log.emit("MEDIA", "cancel_requested", scope=scope, task=job.kind, job=job.id)
         return True
 
-    def schedule(self, action, meta, state, target, cfg, spawn, send, record, *, input_item=None, ordinary=False):
+    def schedule(self, action, meta, state, target, cfg, spawn, send, record, *,
+                 input_item=None, ordinary=False, on_observation=None):
         definition = DEFINITIONS.get(action.name)
         if not definition:
             return None
@@ -67,32 +68,48 @@ class MediaJobs:
         provider = media_target(definition.kind, cfg["media"][definition.kind])
         backend = "native" if self.conversation.credentials.direct(definition.kind, provider, cfg) else "astrbot"
         job = MediaJob(uuid.uuid4().hex[:12], *key, definition.kind, provider, backend)
+        asset_ids = []
         if definition.operation == "caption" and input_item is None:
             # Bind the actual earlier attachment at scheduling time. A new
             # message arriving while the job waits cannot replace its source.
-            input_item = self.conversation.related_audio(state, target, definition.kind,
-                action.args.get("media_type", "auto"))
+            input_item = self.conversation.related_audio(
+                state, target, definition.kind,
+                action.args.get("media_type", "auto"),
+                asset_id=action.args.get("asset_id", ""),
+            )
+        if definition.operation == "caption" and input_item is not None:
+            asset_ids = [input_item.asset_id]
         if definition.operation == "edit":
-            input_item = tuple(self.conversation.related_pictures(state, target, cfg)[-2:])
+            input_item = tuple(self.conversation.related_pictures(
+                state, target, cfg,
+                reference_ids=action.args.get("reference_ids"),
+                multi_hint=bool(action.args.get("multi_ref")),
+            )[:4])
+            asset_ids = [pic.asset_id for pic in input_item]
             self.log.emit("MEDIA", "reference_bound", scope=job.scope, job=job.id, task="image",
-                          count=len(input_item), turn_id=target.row["seq"])
+                          count=len(input_item), input_count=len(input_item),
+                          asset_ids=asset_ids, turn_id=target.row["seq"])
         self.active[key] = job
         self.log.emit("MEDIA", "job_queued", scope=job.scope, task=job.kind,
-                      provider=job.provider, backend=job.backend, job=job.id)
+                      provider=job.provider, backend=job.backend, job=job.id,
+                      turn_id=target.row["seq"], asset_ids=asset_ids,
+                      mode=action.args.get("detail", ""))
         task = spawn(self._run(job, definition, action.args, {**meta, "job": job.id},
-                               state, target, cfg, send, record, input_item, ordinary), "media")
+                               state, target, cfg, send, record, input_item, ordinary, on_observation), "media")
         if task is None:
             self.active.pop(key, None)
             return None
         job.task = task
         return job
 
-    async def _run(self, job, definition, args, meta, state, target, cfg, send, record, input_item, ordinary):
+    async def _run(self, job, definition, args, meta, state, target, cfg, send, record,
+                   input_item, ordinary, on_observation=None):
         kind = definition.kind
         interrupt = job.interruption
         settings = cfg["media"][kind]
         delivered = False
         inputs_ready = False
+        observe_mode = kind == "omni" and args.get("detail") == "observe" and on_observation is not None
 
         async def text(value):
             if value and not interrupt.is_set():
@@ -122,7 +139,8 @@ class MediaJobs:
             nonlocal inputs_ready
             inputs_ready = True
             job.status = "running"
-            if definition.long_running and not ordinary and self.config.snapshot()["media"]["acknowledge_long_tasks"]:
+            if (definition.long_running and not ordinary and not observe_mode
+                    and self.config.snapshot()["media"]["acknowledge_long_tasks"]):
                 self.log.emit("MEDIA", "acknowledging", scope=job.scope, task=kind,
                               job=job.id, stage="acknowledge")
                 await status("started", args.get("ack", ""))
@@ -158,8 +176,11 @@ class MediaJobs:
                     self.log.emit("MEDIA", "input_missing", scope=job.scope, task=kind, job=job.id,
                                   stage="prepare", count=0)
                     raise ModelFailure("media_input_missing")
-                answer = await self.conversation.caption(kind, meta, target, item,
-                    args.get("question", ""), interrupt, before=before)
+                answer = await self.conversation.caption(
+                    kind, meta, target, item,
+                    args.get("question", ""), interrupt, before=before,
+                    mode="observe" if observe_mode else "report",
+                )
                 if answer:
                     if kind == "stt":
                         result = await self.conversation.accept_transcript(meta, item, answer)
@@ -180,6 +201,10 @@ class MediaJobs:
                             self.log.emit("MEDIA", "analysis_denied", scope=job.scope, task=kind, job=job.id)
                             if not ordinary:
                                 delivered = await text(person["deny_reply"] or "这个我就不回答啦。")
+                        elif observe_mode:
+                            delivered = await on_observation(
+                                meta, state, target, item, answer, self.config.snapshot(), ordinary, interrupt
+                            )
                         else:
                             delivered = await text(answer)
                 elif not interrupt.is_set() and await self.meter.authorized(kind, meta):

@@ -174,16 +174,17 @@ def scene_examples(settings, scene, text, native, cooldown=()):
     return positives, negatives
 
 
-def style_rules(settings, scene, detail):
+def style_rules(settings, scene, detail, *, session_type="group"):
     if not settings["enabled"]:
         return ""
     common = persona_prompt(settings["style_prompt"])
+    partner = "熟悉的朋友一对一私聊" if session_type == "private" else "群里的朋友"
     if scene in ("casual", "banter") and detail != "detailed":
-        specific = "这是日常聊天，像群友即时回应，可半句、附和、带个人偏好，不用客套开场、文学旁白、总结或强行抛问题。"
+        specific = f"这是日常轻松聊天，像和{partner}随口互动一样自然回应，可短句、附和、带个人偏好；保持真诚鲜活。"
     elif scene in ("game", "question", "technical", "correction"):
-        specific = "本轮认真回答实际问题，直接讲结论与必要依据，准确使用单位和术语；如果我错了可以承认，不自圆其说，也不为文风故意省掉关键信息。"
+        specific = "本轮认真回答实际问题，先给清晰结论与必要依据，准确使用单位和术语；发现理解有误可以坦然纠正。"
     else:
-        specific = "自然接话，按对方真实情绪与请求回应，不做戏剧化表演，不擅自许诺。"
+        specific = "自然顺着对方的情绪与话题回应，真诚有温度，不做作、不擅自许诺。"
     return "\n".join(x for x in (common, specific) if x)
 
 

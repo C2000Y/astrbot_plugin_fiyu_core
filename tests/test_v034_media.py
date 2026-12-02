@@ -670,7 +670,7 @@ class EngineMediaTests(IsolatedAsyncioTestCase):
         await self.engine.on_event(msg)
         await asyncio.wait_for(entered.wait(), 6)
         try:
-            self.host.responses.append("聊天没有被堵住")
+            self.host.responses.extend(["聊天没有被堵住", "哇这个视频真有意思"])
             await self.engine.on_event(event("check", "在嘛", location="alice", kind="private"))
             state = self.engine.states[metadata("alice", "private")["scope"]]
             await asyncio.wait_for(state.worker, 3)
@@ -679,5 +679,5 @@ class EngineMediaTests(IsolatedAsyncioTestCase):
             release.set()
         jobs = [j.task for j in self.engine.media_jobs.active.values()]
         await asyncio.wait_for(asyncio.gather(*jobs), 4)
-        self.assertEqual(self.host.sent[-1][1], "看见实际合成画面了")
+        self.assertEqual(self.host.sent[-1][1], "哇这个视频真有意思")
         self.host.transcribe.assert_not_awaited()

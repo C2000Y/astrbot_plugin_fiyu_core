@@ -440,6 +440,13 @@ def manual_proposal(data, settings):
     return result
 
 
+COMMON_FILLERS = {
+    "哈哈", "哈哈哈", "好的", "好吧", "嗯嗯", "确实", "笑死", "收到", "ok", "okay",
+    "可以", "行吧", "不是", "怎么了", "在吗", "晚安", "早安", "谢谢", "没事", "知道",
+    "来了", "来了来了", "加油", "辛苦了", "厉害", "牛逼", "卧槽", "啊这", "好耶",
+}
+
+
 def normalize_styles(data, rows, settings=None):
     if not isinstance(data, dict) or not isinstance(data.get("styles"), list):
         raise ValueError("表达学习 JSON 无效")
@@ -481,6 +488,9 @@ def normalize_styles(data, rows, settings=None):
         ):
             continue
         explicit = item.get("explicit_definition") is True and evidence_kind in ("group_specific", "domain_ambiguous")
+        # STYLE-01: Generic conversational phrases are never admitted unless explicitly defined as group-specific.
+        if entity_key(p) in COMMON_FILLERS and not (explicit and evidence_kind == "group_specific"):
+            continue
         # The evidence must contain the expression, not just be an unrelated
         # batch ID. Use actual excerpts rather than synthesized example text.
         variants=[v.strip() for v in re.split(r"[/／、]",p) if v.strip()]
