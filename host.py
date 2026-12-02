@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 from astrbot.api.event import MessageChain
-from astrbot.api.message_components import At, AtAll, Image, Plain, Poke, Record, Reply, Video
+from astrbot.api.message_components import At, AtAll, File, Image, Plain, Poke, Record, Reply, Video
 from astrbot.core.agent.message import (
     AssistantMessageSegment,
     TextPart,
@@ -22,7 +22,9 @@ from astrbot.core.provider.entities import ToolCallsResult
 from openai import APIConnectionError, APITimeoutError
 
 from .core.embedding import EmbeddingProtocolError, EmbeddingProviderError, EmbeddingResult, ordered_vectors
-from .core.media_policy import DASHSCOPE_MODEL_TYPES, native_origin
+from .core.media_policy import DASHSCOPE_MODEL_TYPES, native_origin, MIB
+from .core.media_input import checked_size, local_path
+from .core.media_ingress import collect_media, component_sources, is_bot_mention
 from .core.telemetry import BalanceCheckError, ModelFailure
 from .core.util import clean, contains_dsml, dump, ident, now, plain_reply_text, unsafe_secret
 
@@ -152,16 +154,17 @@ class AstrHost:
                 elif target:
                     other_poke = True
         at = any(
-            isinstance(m, At) and not isinstance(m, AtAll) and str(m.qq) == selfid
+            isinstance(m, At) and not isinstance(m, AtAll) and is_bot_mention(platform, m.qq, selfid)
             for m in msgs
         )
         at_others = any(
-            isinstance(m, At) and (isinstance(m, AtAll) or str(m.qq) != selfid)
+            isinstance(m, AtAll) or isinstance(m, At) and not is_bot_mention(platform, m.qq, selfid)
             for m in msgs
         )
         quotes = [m for m in msgs if isinstance(m, Reply)]
         mentioned_uids = list(dict.fromkeys(str(m.qq) for m in msgs
-            if isinstance(m, At) and not isinstance(m, AtAll) and m.qq and str(m.qq) not in (selfid, "all")))[:12]
+            if isinstance(m, At) and not isinstance(m, AtAll) and m.qq and str(m.qq) != "all"
+            and not is_bot_mention(platform, m.qq, selfid)))[:12]
         quoted_uids = list(dict.fromkeys(str(q.sender_id) for q in quotes
             if q.sender_id and str(q.sender_id) != selfid))[:12]
         quote_bot = any(m.sender_id and str(m.sender_id) == selfid for m in quotes)
@@ -193,8 +196,7 @@ class AstrHost:
             image_senders.extend([str(q.sender_id or uid)] * len(quoted_images))
         if images:
             text += f" [图片×{min(len(images), 20)}]"
-        media = [("audio" if isinstance(m, Record) else "video", m)
-                 for m in msgs if isinstance(m, (Record, Video))][:4]
+        media = collect_media(msgs, raw, platform, record_type=Record, video_type=Video, file_type=File)
         for kind, _ in media:
             text += " [语音]" if kind == "audio" else " [视频]"
         if poke:
@@ -236,6 +238,7 @@ class AstrHost:
             "images": images[:20],
             "image_senders": image_senders[:20],
             "media": media,
+            "media_components": [type(m).__name__ for m in msgs[:24]],
             "unverified_quotes": unverified_quotes,
         }
 
@@ -499,13 +502,39 @@ class AstrHost:
             raise ValueError("图片不可读或超过12MB")
         return str(path)
 
+    @staticmethod
+    def media_sources(component):
+        return component_sources(component)
+
+    @staticmethod
+    async def decode_silk(path, output):
+        # Reuse the host's decoder only on the input already downloaded and
+        # bounded by Fiyu. It has no network activity. The SDK decoder is
+        # synchronous internally; keep it off the chat event loop.
+        def decode():
+            from astrbot.core.utils.tencent_record_helper import tencent_silk_to_wav
+            return asyncio.run(tencent_silk_to_wav(str(path), str(output)))
+
+        work = asyncio.create_task(asyncio.to_thread(decode))
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # Keep the temporary directory alive until the bounded decode ends.
+            await asyncio.gather(work, return_exceptions=True)
+            raise
+        except ImportError:
+            raise ModelFailure("media_converter_missing") from None
+        except Exception:
+            raise ModelFailure("media_conversion_failed") from None
+
     async def media_file(self, component):
-        if not isinstance(component, (Record, Video)):
-            raise ModelFailure("unsupported_modality")
-        path = Path(await component.convert_to_file_path())
-        if not path.is_file() or not 0 < path.stat().st_size <= 7 * 1024 * 1024:
-            raise ModelFailure("unsupported_modality")
-        return str(path)
+        # Compatibility accessor for an already materialized host file.
+        # Actual remote inputs go through the bounded preparation module.
+        for value in self.media_sources(component):
+            if path := local_path(value):
+                checked_size(path, 300 * MIB)
+                return str(path)
+        raise ModelFailure("media_source_unavailable")
 
     async def synthesize(self, provider_id, text):
         provider = self.context.get_provider_by_id(provider_id)
@@ -676,6 +705,8 @@ class AstrHost:
             "tts_provider": providers(self.context.get_all_tts_providers())
                 if hasattr(self.context, "get_all_tts_providers") else [],
             "stt_provider": stt + [p for p in direct_options("stt") if p["id"] not in {x["id"] for x in stt}],
+            "stt_host_provider": stt,
+            "stt_native_provider": direct_options("stt"),
             "image_provider": direct_options("image"),
             "omni_provider": direct_options("omni"),
             "media_credential_provider": [{"id": p["id"], "label": f"{p['id']} · {p['origin']}"}

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 
 from .interaction import fallback_reply
 from .media_actions import DEFINITIONS, CANCEL_MEDIA
+from .media_policy import media_target
 from .memory import allowed
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
-from .util import now
+from .util import normalized, now
 
 
 @dataclass
@@ -20,6 +22,7 @@ class MediaJob:
     uid: str
     kind: str
     provider: str
+    backend: str
     started: float = field(default_factory=now)
     status: str = "queued"
     interruption: asyncio.Event = field(default_factory=asyncio.Event)
@@ -28,7 +31,7 @@ class MediaJob:
 
     def public(self):
         return {"job": self.id, "scope": self.scope[:12], "kind": self.kind,
-                "provider": self.provider, "status": self.status, "reason": self.reason,
+                "provider": self.provider, "backend": self.backend, "status": self.status, "reason": self.reason,
                 "started": self.started}
 
 
@@ -53,7 +56,7 @@ class MediaJobs:
         self.log.emit("MEDIA", "cancel_requested", scope=scope, task=job.kind, job=job.id)
         return True
 
-    def schedule(self, action, meta, state, target, cfg, spawn, send, record):
+    def schedule(self, action, meta, state, target, cfg, spawn, send, record, *, input_item=None, ordinary=False):
         definition = DEFINITIONS.get(action.name)
         if not definition:
             return None
@@ -61,20 +64,26 @@ class MediaJobs:
         # One active task per requester and bounded queue per instance.
         if key in self.active or len(self.active) >= 24:
             return None
-        job = MediaJob(uuid.uuid4().hex[:12], *key, definition.kind,
-                       cfg["media"][definition.kind]["provider"])
+        provider = media_target(definition.kind, cfg["media"][definition.kind])
+        backend = "native" if self.conversation.credentials.direct(definition.kind, provider, cfg) else "astrbot"
+        job = MediaJob(uuid.uuid4().hex[:12], *key, definition.kind, provider, backend)
+        if definition.operation == "caption" and input_item is None:
+            # Bind the actual earlier attachment at scheduling time. A new
+            # message arriving while the job waits cannot replace its source.
+            input_item = self.conversation.related_audio(state, target, definition.kind,
+                action.args.get("media_type", "auto"))
         self.active[key] = job
         self.log.emit("MEDIA", "job_queued", scope=job.scope, task=job.kind,
-                      provider=job.provider, job=job.id)
+                      provider=job.provider, backend=job.backend, job=job.id)
         task = spawn(self._run(job, definition, action.args, {**meta, "job": job.id},
-                               state, target, cfg, send, record), "media")
+                               state, target, cfg, send, record, input_item, ordinary), "media")
         if task is None:
             self.active.pop(key, None)
             return None
         job.task = task
         return job
 
-    async def _run(self, job, definition, args, meta, state, target, cfg, send, record):
+    async def _run(self, job, definition, args, meta, state, target, cfg, send, record, input_item, ordinary):
         kind = definition.kind
         interrupt = job.interruption
         settings = cfg["media"][kind]
@@ -84,11 +93,11 @@ class MediaJobs:
         async def text(value):
             if value and not interrupt.is_set():
                 return await send(meta, state, target, value, self.config.snapshot(),
-                                  False, model_reply=True, interruption=interrupt)
+                                  ordinary, model_reply=True, interruption=interrupt)
             return False
 
         async def status(reason, supplied=""):
-            if interrupt.is_set():
+            if interrupt.is_set() or ordinary:
                 return
             live = self.config.snapshot()
             if live["access"]["mode"] != "active" or not allowed(meta, live):
@@ -109,7 +118,7 @@ class MediaJobs:
             nonlocal inputs_ready
             inputs_ready = True
             job.status = "running"
-            if definition.long_running and self.config.snapshot()["media"]["acknowledge_long_tasks"]:
+            if definition.long_running and not ordinary and self.config.snapshot()["media"]["acknowledge_long_tasks"]:
                 self.log.emit("MEDIA", "acknowledging", scope=job.scope, task=kind,
                               job=job.id, stage="acknowledge")
                 await status("started", args.get("ack", ""))
@@ -119,9 +128,11 @@ class MediaJobs:
         try:
             job.status = "preparing"
             self.log.emit("MEDIA", "job_started", scope=job.scope, task=kind, job=job.id,
-                          provider=job.provider, stage="prepare")
+                          provider=job.provider, backend=job.backend, stage="prepare")
             if not await self.meter.authorized(kind, meta):
                 raise ModelFailure("media_permission_denied")
+            if settings != self.config.snapshot()["media"][kind]:
+                raise ModelFailure("provider_unavailable")
             if definition.operation in ("draw", "edit"):
                 delivery = await self.conversation.draw(meta, state, target, args["prompt"],
                     definition.operation == "edit", args.get("count", 1), interrupt, before=before)
@@ -137,13 +148,35 @@ class MediaJobs:
                 elif await self.meter.authorized(kind, meta):
                     raise ModelFailure("invalid_response")
             elif definition.operation == "caption":
-                item = self.conversation.related_audio(state, target, kind, args.get("media_type", "auto"))
+                item = input_item
                 if item is None:
+                    self.log.emit("MEDIA", "input_missing", scope=job.scope, task=kind, job=job.id,
+                                  stage="prepare", count=0)
                     raise ModelFailure("media_input_missing")
                 answer = await self.conversation.caption(kind, meta, target, item,
                     args.get("question", ""), interrupt, before=before)
                 if answer:
-                    delivered = await text(("语音转写：" if kind == "stt" else "") + answer)
+                    if kind == "stt":
+                        result = await self.conversation.accept_transcript(meta, item, answer)
+                        if result["status"] == "denied":
+                            self.log.emit("MEDIA", "transcript_denied", scope=job.scope, task=kind, job=job.id)
+                            delivered = await text(result["reply"])
+                        elif result["status"] == "ok":
+                            delivered = await text("语音转写：" + answer)
+                        elif result["status"] == "missing":
+                            raise ModelFailure("media_input_missing")
+                    elif await self.meter.authorized(kind, meta):
+                        person = await self.meter.store.call("person", meta["scope"], meta["uid"])
+                        try:
+                            keywords = json.loads(person["deny_keywords"]) if person else []
+                        except (ValueError, TypeError):
+                            keywords = []
+                        if any(normalized(k) in normalized(answer) for k in keywords if k):
+                            self.log.emit("MEDIA", "analysis_denied", scope=job.scope, task=kind, job=job.id)
+                            if not ordinary:
+                                delivered = await text(person["deny_reply"] or "这个我就不回答啦。")
+                        else:
+                            delivered = await text(answer)
                 elif not interrupt.is_set() and await self.meter.authorized(kind, meta):
                     raise ModelFailure("invalid_response")
             elif definition.operation == "speak":
@@ -189,4 +222,4 @@ class MediaJobs:
             self.active.pop((job.scope, job.uid), None)
             self.recent.append(job.public())
             self.log.emit("MEDIA", "job_finished", scope=job.scope, task=kind, job=job.id,
-                          status=job.status, reason=job.reason)
+                          status=job.status, reason=job.reason, backend=job.backend)

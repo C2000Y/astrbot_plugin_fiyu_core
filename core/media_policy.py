@@ -14,6 +14,8 @@ MEDIA_LABELS = {"image": "绘图与编辑", "stt": "语音识别", "tts": "语�
 DASHSCOPE_MODEL_TYPES = {
     "image": ("wan2.7-image", "wan2.7-image-pro"),
     "stt": ("fun-asr-flash-2026-06-15",),
+    "tts": ("cosyvoice-v3.5-flash", "cosyvoice-v3.5-plus", "cosyvoice-v3-flash",
+            "cosyvoice-v3-plus", "cosyvoice-v2"),
     "omni": ("qwen3.5-omni-plus", "qwen3.8-omni-flash"),
 }
 DEFAULT_MODELS = {"image": "wan2.7-image", "stt": "", "tts": "", "omni": "qwen3.8-omni-flash"}
@@ -27,6 +29,29 @@ MAX_UNITS = {"image": 4, "stt": 120, "tts": 500, "omni": 100000}
 DAILY_MAX = {"image": 100, "stt": 86400, "tts": 500000, "omni": 5000000}
 TIMEOUT_MAX = {"image": 300, "stt": 180, "tts": 180, "omni": 300}
 UNIT_LABELS = {"image": "张", "stt": "秒", "tts": "字符", "omni": "Token"}
+MIB = 1024 * 1024
+# Seven MiB of raw media encodes to < 10 MB including the data-URI prefix.
+INLINE_BYTES = 7 * MIB
+VIDEO_MAX_DEFAULT = 150
+AUDIO_SOURCE_BYTES = 20 * MIB
+
+
+def media_target(kind, settings):
+    """One active target for permission, job dispatch and accounting."""
+    if settings.get("backend") == "native":
+        if kind == "stt":
+            return settings.get("native_provider", "")
+        if kind == "tts":
+            return settings.get("native_model", "") if settings.get("native_voice") else ""
+    return settings.get("provider", "")
+
+
+def configured_allowance(settings, day):
+    """Configured limit, before the persistent ledger's concurrent reservation."""
+    total = settings["daily_units"]
+    if settings["free_only"]:
+        total = min(total, settings["free_units_per_day"]) if settings["free_until"] >= day else 0
+    return total, settings["scope_daily_units"]
 
 
 def valid_origin(value):
@@ -66,10 +91,42 @@ def media_fields(kind):
             result["choices"] = choices
         return result
 
-    fields = [
-        spec("enabled", "启用", False, "仅对已接管、明确授权的会话开放。"),
-        spec("provider", "Provider", DEFAULT_MODELS[kind],
-             "优先选择 AstrBot 已配置的模型。原始模型名兼容自动匹配及环境变量备用方案。", widget=kind+"_provider"),
+    fields = [spec("enabled", "启用", False, "仅对已接管、明确授权的会话开放。")]
+    if kind in ("stt", "tts"):
+        # Auto is only a migration compatibility value for old STT selections.
+        fields.append(spec("backend", "执行方式", "astrbot",
+            "只执行所选路径。切换保留两边的配置和同一份预算；失败不会自动重复付费调用。",
+            widget="media_backend", choices=["astrbot", "native"] + (["auto"] if kind == "stt" else [])))
+    provider_field = spec("provider", "Provider", DEFAULT_MODELS[kind],
+        "优先选择 AstrBot 已配置的模型。原始模型名兼容自动匹配及环境变量备用方案。",
+        widget="stt_host_provider" if kind == "stt" else kind+"_provider")
+    if kind in ("stt", "tts"):
+        provider_field["backend"] = "astrbot"
+        provider_field["description"] = "调用 AstrBot 已配置的语音服务，不在肥鱼中重复维护密钥。"
+    else:
+        provider_field["fallback_options"] = list(DASHSCOPE_MODEL_TYPES[kind])
+    fields.append(provider_field)
+    if kind == "stt":
+        fields.extend([
+            {**spec("native_provider", "插件识别 Provider", DASHSCOPE_MODEL_TYPES["stt"][0],
+                "选已配置的官方 Fun-ASR 模型或原始模型名，复用对应官方凭证。",
+                widget="stt_native_provider"), "backend": "native",
+                "fallback_options": list(DASHSCOPE_MODEL_TYPES["stt"])},
+            spec("auto_transcribe", "接话时自动转写", True,
+                "已授权的私聊、明确指向肥鱼或被读空气选中的语音先转写再回复。未选中的群聊语音不调用识别服务；显式转文字不受此开关影响。"),
+        ])
+    elif kind == "tts":
+        fields.extend([
+            {**spec("native_provider", "插件凭证 Provider", "",
+                "选已有官方 Provider，复用同地域、同业务空间的密钥。空值使用同模型唯一匹配或显式设置的备用凭证。",
+                widget="media_credential_provider"), "backend": "native"},
+            {**spec("native_model", "合成模型", DASHSCOPE_MODEL_TYPES["tts"][0],
+                "使用官方非实时 HTTP 接口；模型必须与音色匹配。",
+                choices=list(DASHSCOPE_MODEL_TYPES["tts"])), "backend": "native"},
+            {**spec("native_voice", "音色 ID", "", "完整的已有音色 ID，不填写 API Key。"),
+             "backend": "native"},
+        ])
+    fields.extend([
         spec("allowed_groups", "授权群", [], "须同时通过全局会话白名单。", widget="groups"),
         spec("allow_private", "允许已接管私聊", False, "仍须在私聊白名单中。"),
         spec("max_units", f"单次上限（{unit}）", maximum, low=0, high=MAX_UNITS[kind]),
@@ -81,15 +138,30 @@ def media_fields(kind):
         spec("free_only", "仅限本地免费额度", False, "供应商是否停止计费由其账户设置决定。"),
         spec("free_units_per_day", f"每日免费限额（{unit}）", 0, low=0, high=DAILY_MAX[kind]),
         spec("free_until", "免费有效期", "", "格式 YYYY-MM-DD；空值表示未设有效免费期。"),
-    ]
+    ])
     if kind == "image":
         fields.append(spec("size", "绘图尺寸", "1024*1024", choices=["1024*1024", "1280*720", "720*1280", "2048*2048"]))
     if kind == "tts":
         fields.extend([spec("text_with_audio", "同时提交文字", False),
                        spec("fallback_text", "合成失败时回退文字", True)])
-    for entry in fields:
-        if entry["key"] == "provider":
-            entry["fallback_options"] = list(DASHSCOPE_MODEL_TYPES.get(kind, ()))
+    if kind == "omni":
+        fields.extend([
+            spec("auto_understand", "接话时自动理解媒体", True,
+                "视频被选中接话时理解；仅启用音视频理解而未启用自动语音转写时，也可理解语音。显式分析不受此开关影响。"),
+            spec("video_max_mb", "原始视频上限（MB）", VIDEO_MAX_DEFAULT,
+                "按 MiB（1024×1024 字节）计，原始附件流式接收上限，不是供应商 Base64 上限。",
+                low=1, high=300),
+            spec("video_max_seconds", "视频时长上限（秒）", 60,
+                "超过上限时提示，不将截断片段当成完整视频。",
+                low=1, high=300),
+            spec("video_prefer_url", "优先媒体 URL", True,
+                "仅转交已授权、已验证的 QQ 官方附件 HTTPS 地址。模型拉取失败不自动再次付费。"),
+            spec("video_compress", "大视频自动压缩", True,
+                "没有合适公网 URL 时，本地 FFmpeg 压缩并验证大小、时长及音轨，不改动原文件。"),
+            spec("video_resolution", "压缩分辨率", 480,
+                "480p／720p 压缩画幅上限。必要时降低帧率或码率，保留完整时长及音轨。",
+                choices=[480, 720]),
+        ])
     return fields
 
 
@@ -102,6 +174,8 @@ def validate_media(kind, settings):
     if not isinstance(settings, dict) or settings.keys() - default.keys():
         raise ValueError("未知媒体配置项")
     merged = {**default, **settings}
+    if kind == "stt" and "backend" not in settings and settings.get("provider"):
+        merged["backend"] = "auto"
     for spec in media_fields(kind):
         key = spec["key"]
         value = merged[key]
@@ -112,10 +186,20 @@ def validate_media(kind, settings):
             raise ValueError(f"{key} 范围 {spec['min']}～{spec['max']}")
         if "choices" in spec and value not in spec["choices"]:
             raise ValueError(f"{key} 选项无效")
-    provider = merged["provider"].strip()
-    if len(provider) > 160 or unsafe_secret(provider) or (merged["enabled"] and not provider):
-        raise ValueError("Provider ID 无效")
-    merged["provider"] = provider
+    for key in ("provider", "native_provider", "native_voice"):
+        if key not in merged:
+            continue
+        value = merged[key].strip()
+        if key == "native_voice" and value:
+            # Custom voice IDs may legitimately contain a hexadecimal suffix.
+            invalid = not re.fullmatch(r"[A-Za-z0-9_.-]{1,256}", value) or value.lower().startswith(("sk-", "bearer-"))
+        else:
+            invalid = len(value) > 160 or unsafe_secret(value)
+        if invalid:
+            raise ValueError(f"{key} 无效")
+        merged[key] = value
+    if merged["enabled"] and not media_target(kind, merged):
+        raise ValueError("所选执行方式需要 Provider 或有效模型与音色")
     if merged["free_until"]:
         date.fromisoformat(merged["free_until"])
     return merged

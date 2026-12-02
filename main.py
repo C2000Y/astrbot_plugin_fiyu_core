@@ -14,6 +14,7 @@ from .core.config import ConfigError, defaults
 from .core.engine import Engine
 from .core.groups import GroupDirectory, group_names, group_ref, named_directory, session_names
 from .core.memory import manual_proposal
+from .core.media_input import converter_status
 from .core.persona_merge import PersonaMerge
 from .core.session_config import PRESETS
 from .core.util import day_key
@@ -270,7 +271,7 @@ class FiyuCore(Star):
         cfg = self.engine.config.snapshot()
         credentials = self.engine.conversation_media.credentials
         return json_response({"items": [credentials.describe(kind, cfg) for kind in ("image", "stt", "tts", "omni")],
-                              "jobs": self.engine.media_jobs.overview()})
+                              "jobs": self.engine.media_jobs.overview(), "preprocessing": converter_status()})
 
     async def api_media_test(self):
         if not self.ready():
@@ -282,7 +283,7 @@ class FiyuCore(Star):
         cfg = self.engine.config.snapshot()
         result = await self.engine.conversation_media.credentials.probe(kind, cfg)
         self.engine.log.emit("MEDIA", "connection_probe", task=kind, status=result.get("probe","unknown"),
-                             http_status=result.get("http_status"))
+                             backend=result.get("backend", ""), http_status=result.get("http_status"))
         return json_response(result)
 
     async def api_users(self):

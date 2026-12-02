@@ -79,6 +79,12 @@ const i18n = {
   provider_ambiguous: "多个同模型 Provider",
   media_permission_denied: "会话未授权媒体",
   media_input_missing: "缺少媒体输入",
+  media_source_unavailable: "附件地址或文件不可用",
+  media_download_failed: "附件下载失败",
+  media_size_limit: "文件大小超限",
+  media_duration_limit: "媒体时长超限",
+  media_converter_missing: "转换组件未安装",
+  media_conversion_failed: "媒体读取或转码失败",
   image_input_missing: "缺少原图",
   media_job_busy: "媒体任务繁忙",
   media_result_unknown: "供应商结果未确认",
@@ -88,6 +94,7 @@ const i18n = {
   unavailable: "未就绪", reachable: "模型列表接口可用", auth_error: "鉴权失败",
   http_error: "HTTP 错误", connection_error: "连接失败", not_applicable: "仅检查配置",
   unsupported_modality: "模型不支持该媒体类型",
+  astrbot: "AstrBot", native: "插件原生",
   embedding: "向量检索",
   research: "自主学习",
   submitted: "已提交",
@@ -1033,14 +1040,57 @@ function kbEditor(values, change) {
 function fieldPath(group, f, parent) {
   return group.key + "." + (parent ? parent.key + "." : "") + f.key;
 }
-function fieldControl(group, f, parent = null) {
+function legacyStt(kind, section) {
+  return kind === "stt" && (section?.backend === "auto" ||
+    (!section?.backend && !!section?.provider));
+}
+function activeMediaBackend(kind, section) {
+  if (!legacyStt(kind, section)) return section?.backend || "astrbot";
+  const saved = (state.mediaStatus?.items || []).find(item =>
+    item.kind === kind && item.selection === section.provider);
+  if (saved?.backend) return saved.backend;
+  const stt = state.config?.schema?.find(g => g.key === "media")?.fields?.find(f => f.key === "stt");
+  const native = stt?.children?.find(f => f.key === "native_provider");
+  return (state.options.stt_native_provider || []).some(p => p.id === section.provider) ||
+    (native?.fallback_options || []).includes(section.provider) ? "native" : "astrbot";
+}
+function materializeSttBackend(kind, section) {
+  if (!legacyStt(kind, section)) return;
+  const backend = activeMediaBackend(kind, section);
+  if (backend === "native") {
+    section.native_provider = section.provider;
+    // The legacy single selection was already a native route, not a
+    // configured host STT service. Keep the native selection and ask for a
+    // real host Provider when switching to the other side.
+    section.provider = "";
+  }
+  section.backend = backend;
+}
+function fieldControl(group, f, parent = null, refresh = drawConfig) {
   const top = (state.draft[group.key] ||= {});
   const section = parent ? (top[parent.key] ||= clone(parent.default)) : top;
-  const val = section[f.key] ?? clone(f.default);
+  const val = parent && legacyStt(parent.key, section) && f.key === "native_provider" ?
+    section.provider : section[f.key] ?? clone(f.default);
   const update = (v) => {
+    if (parent && ["provider", "native_provider"].includes(f.key)) materializeSttBackend(parent.key, section);
     section[f.key] = v;
     markDirty();
   };
+  if (f.widget === "media_backend") {
+    const active = activeMediaBackend(parent.key, section);
+    return h("div", {class:"backend-switch", role:"group", "aria-label":f.label},
+      ["astrbot","native"].map(backend => h("button", {
+        type:"button", class:"backend-option" + (active === backend ? " active" : ""),
+        "aria-pressed":active === backend ? "true" : "false",
+        onclick: () => {
+          if (active === backend && !legacyStt(parent.key, section)) return;
+          materializeSttBackend(parent.key, section);
+          section.backend = backend;
+          markDirty();
+          refresh();
+        }
+      }, label(backend))));
+  }
   if (f.widget === "kb_bindings") return kbEditor(clone(val), update);
   if (["groups","users","group_umo","session_umo","user_id"].includes(f.widget))
     return directoryPicker(f.widget, val, update, f.type === "array");
@@ -1059,8 +1109,8 @@ function fieldControl(group, f, parent = null) {
             ["observe", "观察模式"],
             ["active", "正式运行"],
           ]
-        : f.choices,
-      update,
+        : f.key === "video_resolution" ? f.choices.map(v => [v, v + "p"]) : f.choices,
+      f.type === "integer" || f.type === "number" ? v => update(Number(v)) : update,
     );
   if (f.type === "boolean")
     return h(
@@ -1170,7 +1220,7 @@ function helpTip(description) {
   wrapper.append(trigger, bubble);
   return wrapper;
 }
-function fieldRow(group, f, parent = null) {
+function fieldRow(group, f, parent = null, refresh) {
   const path = fieldPath(group, f, parent);
   const wide = ["kb_bindings","group_labels","relay_groups"].includes(f.widget);
   return h("div", {class:"field" + (wide ? " wide" : ""), "data-field": path},
@@ -1178,35 +1228,52 @@ function fieldRow(group, f, parent = null) {
       h("div", {class:"field-title"}, h("span", {class:"label"}, f.label), helpTip(f.description)),
       h("div", {class:"key"}, path),
       f.min !== undefined ? h("div", {class:"field-range"}, "范围 " + f.min + " ～ " + f.max) : null),
-    h("div", {class:"control"}, fieldControl(group, f, parent)));
+    h("div", {class:"control"}, fieldControl(group, f, parent, refresh)));
 }
 function mediaCredentialStatus(kind) {
   const item = (state.mediaStatus?.items || []).find(x => x.kind === kind);
+  const tools = state.mediaStatus?.preprocessing;
+  const availability = kind === "omni" && tools ?
+    "FFmpeg " + (tools.ffmpeg ? "可用" : "缺失") + " · FFprobe " + (tools.ffprobe ? "可用" : "缺失") :
+    kind === "stt" && tools ? "SILK 解码 " + (tools.silk ? "可用" : "未检测到") : "";
   const result = h("span", {class:"help"}, item?.message || (item?.origin ? item.origin : ""));
   return h("div", {class:"media-provider-status"}, badge(item?.status || "unknown"),
+    item?.backend ? h("span", {class:"help"}, label(item.backend)) : null,
     item?.provider ? h("span", {class:"help"}, "已保存：" + item.provider) : null,
-    item?.source ? h("span", {class:"help"}, item.source === "astrbot" ? "复用 AstrBot Provider" : "环境变量备用") : null,
+    item?.model && item.model !== item.provider ? h("span", {class:"help"}, item.model) : null,
+    item?.source ? h("span", {class:"help"}, item.source === "astrbot" ?
+      (item.backend === "astrbot" ? "调用宿主语音服务" : "复用 AstrBot Provider") : "环境变量备用") : null,
+    availability ? h("span", {class:"help"}, availability) : null,
     result, btn("检测连接", () => safe(async () => {
       if (state.dirty) throw new Error("请先保存配置，再检测已保存的 Provider。");
       const response = await post("media/test", {kind});
       result.textContent = label(response.probe || response.status) +
         (response.http_status ? " · HTTP " + response.http_status : "") +
         (response.message ? " · " + response.message : "");
-    }), "small"), helpTip("仅检查配置及固定模型列表接口的连接/鉴权，不生成图片、不消耗绘图额度；不代表模型生成实测成功。"));
+    }), "small"), helpTip("插件原生检查配置及固定模型列表接口连接/鉴权；AstrBot 路径仅检查宿主配置。不消耗媒体额度，不代表实际生成或识别成功。"));
 }
-function configSection(group, q) {
+function configSection(group, q, refresh) {
   const matches = (f, parent=null) => !q || [
     group.label, group.key, f.label, f.key, fieldPath(group,f,parent), f.description,
   ].join(" ").toLowerCase().includes(q);
   const nodes = [];
   for (const f of group.fields) {
     if (f.children?.length) {
-      const children = f.children.filter(child => matches(f) || matches(child, f));
+      const backend = group.key === "media" ? activeMediaBackend(f.key, state.draft.media?.[f.key]) : "";
+      const allMatches = f.children.filter(child => matches(f) || matches(child, f));
+      const children = allMatches.filter(child => !child.backend || child.backend === backend);
+      // A search for an inactive field should still reveal the switch rather
+      // than show an empty form with no way to reach that other backend.
+      if (allMatches.some(child => child.backend && child.backend !== backend) &&
+          !children.some(child => child.widget === "media_backend")) {
+        const toggle = f.children.find(child => child.widget === "media_backend");
+        if (toggle) children.unshift(toggle);
+      }
       if (children.length) nodes.push(h("div", {class:"config-subsection"},
         h("div", {class:"config-subheading"}, h("h4", {}, f.label), helpTip(f.description)),
         group.key === "media" ? mediaCredentialStatus(f.key) : null,
-        children.map(child => fieldRow(group,child,f))));
-    } else if (matches(f)) nodes.push(fieldRow(group,f));
+        children.map(child => fieldRow(group,child,f,refresh))));
+    } else if (matches(f)) nodes.push(fieldRow(group,f,null,refresh));
   }
   if (!nodes.length) return null;
   return h("section", { class: "config-section", id: "config-section-" + group.key },
@@ -1218,7 +1285,7 @@ function drawFields(container) {
   const q = state.configSearch.trim().toLowerCase();
   for (const family of configGroups(state.config.schema)) {
     if (state.configCategory && state.configCategory !== family.key) continue;
-    const sections = family.sections.map(group => configSection(group, q)).filter(Boolean);
+    const sections = family.sections.map(group => configSection(group, q, () => drawFields(container))).filter(Boolean);
     if (sections.length) container.append(
       h("section", {class: "panel config-group"}, h("h2", {}, family.label), sections));
   }
@@ -2466,7 +2533,8 @@ async function renderUsage(token) {
       h("div", {class:"toolbar"}, h("small", {}, "执行与发送状态分开记录；失败/未知后不会自动重试。"),
         btn("刷新任务", () => pageChange("usage"), "small")),
       table(["任务","能力","Provider","状态","开始时间","原因"], mediaStatus.jobs.map(job =>
-        [job.job, label(job.kind), job.provider, badge(job.status), dt(job.started), label(job.reason)]))
+        [job.job, label(job.kind), [label(job.backend), job.provider].filter(Boolean).join(" · "),
+          badge(job.status), dt(job.started), label(job.reason)]))
     )] : []),
     panel(
       "每日用量明细",

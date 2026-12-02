@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import aiohttp
 
-from .media_policy import DASHSCOPE_MODEL_TYPES, valid_origin
+from .media_policy import DASHSCOPE_MODEL_TYPES, media_target, valid_origin
 from .telemetry import ModelFailure
 
 
@@ -35,9 +35,13 @@ class MediaCredentials:
         except Exception:
             return []
 
-    def direct(self, kind, provider):
+    def direct(self, kind, provider, cfg=None):
         if kind in ("image", "omni"):
             return True
+        if cfg is not None:
+            backend = cfg["media"][kind].get("backend", "auto")
+            if backend != "auto":
+                return backend == "native"
         if kind != "stt":
             return False
         return provider in DASHSCOPE_MODEL_TYPES["stt"] or any(
@@ -50,7 +54,17 @@ class MediaCredentials:
         entries = self.catalog()
         models = DASHSCOPE_MODEL_TYPES.get(kind, ())
         chosen = next((p for p in entries if p["id"] == provider), None)
-        if chosen:
+        explicit = cfg["tts"].get("native_provider") if kind == "tts" else ""
+        if explicit:
+            # Use the account explicitly selected by the operator, even if
+            # that chat Provider's own model is not a speech model.
+            model = provider
+            chosen = next((p for p in entries if p["id"] == explicit), None)
+            if not chosen:
+                raise ModelFailure("provider_unavailable")
+            if model not in models:
+                raise ModelFailure("unsupported_modality")
+        elif chosen:
             if chosen["model"] not in models:
                 raise ModelFailure("unsupported_modality")
             model = chosen["model"]
@@ -95,12 +109,16 @@ class MediaCredentials:
     def describe(self, kind, cfg):
         """Administrator-only, secret-free, no paid request."""
         settings = cfg["media"][kind]
-        provider = settings["provider"]
-        info = {"kind": kind, "enabled": settings["enabled"], "provider": provider}
+        provider = media_target(kind, settings)
+        direct = self.direct(kind, provider, cfg)
+        info = {"kind": kind, "enabled": settings["enabled"], "provider": provider,
+                "backend": "native" if direct else "astrbot", "selection": provider}
         if not settings["enabled"]:
             return {**info, "status": "disabled"}
         try:
-            if self.direct(kind, provider):
+            if not provider:
+                raise ModelFailure("provider_unavailable")
+            if direct:
                 bound = self.resolve(kind, provider, cfg)
                 return {**info, "status": "ready", "source": bound.source,
                         "provider": bound.provider, "model": bound.model, "origin": bound.origin}
@@ -113,10 +131,10 @@ class MediaCredentials:
     async def probe(self, kind, cfg):
         """Non-generating connectivity/auth probe; never submits a media job."""
         status = self.describe(kind, cfg)
-        if status["status"] != "ready" or not self.direct(kind, cfg["media"][kind]["provider"]):
+        if status["status"] != "ready" or status["backend"] != "native":
             return {**status, "probe": "not_applicable"}
         try:
-            bound = self.resolve(kind, cfg["media"][kind]["provider"], cfg)
+            bound = self.resolve(kind, media_target(kind, cfg["media"][kind]), cfg)
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), trust_env=True) as session:
                 async with session.get(bound.origin + "/compatible-mode/v1/models",
                     headers={"Authorization": "Bearer " + bound.api_key}, allow_redirects=False) as response:

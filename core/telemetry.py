@@ -44,6 +44,12 @@ _MODEL_ERROR_REASONS = {
     "provider_ambiguous": "存在多个同模型 Provider，需要明确选择",
     "media_permission_denied": "当前会话没有此媒体能力的授权",
     "media_input_missing": "没有可用的媒体输入或绘图内容",
+    "media_source_unavailable": "媒体附件没有可读取的本地文件或受支持的 QQ CDN 地址",
+    "media_download_failed": "媒体附件下载失败或已过期",
+    "media_size_limit": "媒体文件超过已设置的接收或提交大小上限",
+    "media_duration_limit": "媒体时长超过已设置的单次上限",
+    "media_converter_missing": "宿主缺少音视频转换或探测组件",
+    "media_conversion_failed": "音视频读取或转码失败，未获得完整可用结果",
     "image_input_missing": "没有当前请求者可用于编辑的近期图片",
     "submission_unknown": "媒体结果的发送状态无法确认",
     "media_result_unknown": "供应商可能已受理，但未取得可确认的生成结果",
@@ -190,7 +196,7 @@ class DailyLog:
                     entry[k] = status
             elif k == "stage":
                 if v in ("observe", "pre-decision", "reply", "prepare", "reserve", "acknowledge",
-                         "submit", "poll", "download", "deliver", "credentials", "summary"):
+                         "submit", "poll", "download", "deliver", "credentials", "summary", "ingress", "probe", "convert"):
                     entry[k] = v
             elif type(v) in (float, int, bool) or v is None:
                 entry[k] = v
@@ -199,7 +205,11 @@ class DailyLog:
             elif k == "budget_pool":
                 if type(v) is str and v in POOL_FIELDS:
                     entry[k] = v
-            elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome"):
+            elif module == "MEDIA" and k == "components" and isinstance(v, list):
+                entry[k] = [c for c in v[:24] if c in (
+                    "At", "AtAll", "Plain", "Record", "Video", "Image", "File", "Reply", "Poke", "Attachment")]
+            elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome",
+                       "backend", "media_type", "platform", "session_kind"):
                 entry[k] = clean(v, 120)
         with self.lock:
             self.recent.append(entry)

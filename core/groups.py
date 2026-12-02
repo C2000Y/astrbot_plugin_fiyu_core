@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .media_policy import MEDIA_LABELS
+from .media_policy import MEDIA_LABELS, media_target
 
 
 GROUP_UMO = re.compile(r"([^:\s]{1,100}):GroupMessage:([^:\s]{1,200})")
@@ -92,7 +92,7 @@ def group_access(row, cfg):
         listed = row["location"] in settings["allowed_groups"] or row["umo"] in settings["allowed_groups"]
         media.append({"kind": kind, "label": label, "enabled": settings["enabled"],
                       "listed": listed, "authorized": bool(state == "active" and listed
-                                                             and settings["enabled"] and settings["provider"])})
+                                                             and settings["enabled"] and media_target(kind, settings))})
     return {"access_state": state, "access_sources": sources, "media": media}
 
 

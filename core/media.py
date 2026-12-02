@@ -8,7 +8,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 
-from .media_policy import MEDIA_UNITS
+from .media_policy import MEDIA_UNITS, configured_allowance, media_target
 from .memory import allowed
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
 from .util import day_key, dump, now
@@ -29,7 +29,7 @@ def media_permission(kind, meta, cfg):
     settings = cfg.get("media", {}).get(kind, {})
     return (
         cfg["access"]["mode"] == "active" and allowed(meta, cfg)
-        and settings.get("enabled") and settings.get("provider")
+        and settings.get("enabled") and media_target(kind, settings)
         and (settings.get("allow_private") if meta["kind"] == "private"
              else meta["location"] in settings.get("allowed_groups", ())
              or meta["umo"] in settings.get("allowed_groups", ()))
@@ -159,7 +159,7 @@ class MediaGateway:
             self.inflight -= 1
             self.condition.notify_all()
 
-    async def run(self, kind, meta, reserve, operation, *, before=None, expected=None):
+    async def run(self, kind, meta, reserve, operation, *, before=None, expected=None, backend=None):
         job = meta.get("job", "")
         try:
             await self._acquire()
@@ -182,16 +182,15 @@ class MediaGateway:
                 raise ModelFailure("provider_unavailable")
             if type(reserve) is not int or not 0 < reserve <= settings["max_units"]:
                 raise BudgetExceeded("超出媒体单次额度")
-            limit = settings["daily_units"]
-            if settings["free_only"]:
-                limit = min(limit, settings["free_units_per_day"]) if settings["free_until"] >= day else 0
-            provider = settings["provider"]
+            limits = configured_allowance(settings, day)
+            provider = media_target(kind, settings)
+            backend = backend or settings.get("backend", "native")
             self.log.emit("MEDIA", "operation_started", scope=meta["scope"], task=kind, job=job,
-                          provider=provider, stage="reserve", units=reserve,
+                          provider=provider, backend=backend, stage="reserve", units=reserve,
                           timeout_seconds=settings["timeout_seconds"])
             reservation = asyncio.create_task(asyncio.to_thread(
                 self.ledger.reserve, day, kind, provider, meta["scope"], reserve,
-                (limit, settings["scope_daily_units"]),
+                limits,
             ))
             try:
                 key = await asyncio.shield(reservation)
@@ -210,7 +209,7 @@ class MediaGateway:
                     raise ModelFailure("media_permission_denied")
                 entered = True
                 self.log.emit("MEDIA", "provider_call", scope=meta["scope"], task=kind, job=job,
-                              provider=provider, stage="submit")
+                              provider=provider, backend=backend, stage="submit")
                 result = await asyncio.wait_for(operation(settings), timeout=settings["timeout_seconds"])
                 if not isinstance(result, MeteredResult) or type(result.units) is not int or result.units < 0:
                     raise ModelFailure("invalid_response")
@@ -227,14 +226,14 @@ class MediaGateway:
                 if entered and failure.category in UNCERTAIN:
                     actual, estimated, outcome = reserve, True, "unknown"
                 self.log.emit("MEDIA", "operation_failed", "WARNING", scope=meta["scope"], task=kind,
-                              provider=provider, units=actual, job=job, **failure.log_fields())
+                              provider=provider, backend=backend, units=actual, job=job, **failure.log_fields())
                 raise failure from None
         finally:
             try:
                 if key:
                     await asyncio.to_thread(self.ledger.finish, day, key, reserve, outcome, actual, estimated)
                     self.log.emit("MEDIA", "operation_finished", scope=meta["scope"], task=kind,
-                                   status=outcome, provider=provider, units=actual, job=job,
+                                   status=outcome, provider=provider, backend=backend, units=actual, job=job,
                                   elapsed_ms=int((time.monotonic() - started) * 1000))
             finally:
                 await self._release()

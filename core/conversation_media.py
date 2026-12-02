@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import re
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,8 +13,10 @@ from tempfile import TemporaryDirectory
 from .dashscope_media import DashScopeMedia, duration_seconds, media_format, read_media
 from .media import MeteredResult
 from .media_credentials import MediaCredentials
+from .media_input import prepare
+from .media_policy import configured_allowance, media_target
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
-from .util import contains_dsml, now, plain_reply_text, unsafe_secret
+from .util import clean, contains_dsml, day_key, now, plain_reply_text, unsafe_secret
 
 DRAW_REQUEST = re.compile(r"^(?:请|帮我)?\s*(画图|画一张|生成图片|文生图|编辑图片|改图)(?:\s*[:：]\s*|[ \t]+)(.+)$", re.S)
 TRANSCRIBE_REQUEST = re.compile(r"^(?:请|帮我)?\s*(?:转文字|语音转文字|转写(?:这条)?语音|转录)(?:\s|[:：。！!？?]|$)")
@@ -23,6 +25,13 @@ VOICE_REQUEST = re.compile(r"^(?:请|帮我)?\s*(?:用语音(?:回答|回复|说
 AUDIO = {"audio/wav", "audio/mpeg"}
 VIDEO = {"video/mp4"}
 IMAGE = {"image/png", "image/jpeg"}
+RECENT_MEDIA_SECONDS = 300
+
+
+def media_question(info, cfg):
+    """Actual accompanying text, not the adapter's media placeholder."""
+    value = request_text(info, cfg)
+    return re.sub(r"\[(?:语音|音频|视频|文件)(?:消息)?(?:×\d+)?\]", "", value).strip()
 
 
 @dataclass(frozen=True)
@@ -32,6 +41,7 @@ class RecentMedia:
     timestamp: float
     kind: str
     component: object
+    ordinal: int = 0
 
 
 @dataclass(frozen=True)
@@ -83,6 +93,10 @@ class ConversationMedia:
         self.host, self.store, self.meter, self.config, self.log = host, store, meter, config, log
         self.cache = OrderedDict()
         self.credentials = MediaCredentials(host, config)
+        # Input processing is separate from paid provider concurrency. A long
+        # video cannot occupy the slots for short group/private voice messages.
+        self.preparation = {"video": asyncio.Semaphore(1), "audio": asyncio.Semaphore(2)}
+        self._caption_locks = {}
 
     def api(self, kind, provider, meta):
         cfg = self.config.snapshot()
@@ -91,58 +105,149 @@ class ConversationMedia:
         def progress(code, **fields):
             self.log.emit("MEDIA", code, scope=meta["scope"], task=kind, job=job,
                           provider=bound.provider, **fields)
-        progress("credentials_ready", stage="credentials", source=bound.source)
+        progress("credentials_ready", stage="credentials", source=bound.source, backend="native")
         return bound.model, DashScopeMedia(bound.origin, bound.api_key,
             timeout_seconds=cfg["media"][kind]["timeout_seconds"], progress=progress)
 
+    @asynccontextmanager
+    async def _serialize_caption(self, key):
+        lock, count = self._caption_locks.get(key, (asyncio.Lock(), 0))
+        self._caption_locks[key] = (lock, count + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            _, count = self._caption_locks[key]
+            if count <= 1:
+                self._caption_locks.pop(key, None)
+            else:
+                self._caption_locks[key] = (lock, count - 1)
+
     async def caption(self, kind, meta, target, item, question, interrupt, *, before=None):
+        """A verified attachment is transcribed only once per active route.
+
+        Auto input and a following explicit request share the result. Neither
+        user nor persona nor session is allowed to borrow another one's file.
+        """
         if not await self.meter.authorized(kind, meta):
             raise ModelFailure("media_permission_denied")
-        path = await asyncio.wait_for(self.host.media_file(item.component), timeout=8)
-        data, mime = await asyncio.to_thread(read_media, path, AUDIO if kind == "stt" else AUDIO | VIDEO)
-        seconds = await asyncio.to_thread(duration_seconds, path, data, mime)
-        question = question[:400]
-        if contains_dsml(question) or unsafe_secret(question):
+        if item.sender != meta["uid"] or item.kind not in self.preparation or (kind == "stt" and item.kind != "audio"):
+            raise ModelFailure("media_input_missing")
+        question = clean(question, 400)
+        if contains_dsml(question):
             raise ModelFailure("invalid_response")
-        settings = self.config.snapshot()["media"][kind]
-        if seconds > (min(120, settings["max_units"]) if kind == "stt" else 60):
-            raise BudgetExceeded("媒体时长超限")
-        provider = settings["provider"]
-        digest = hashlib.sha256(data).hexdigest()
-        key = (kind, meta["scope"], provider, digest, question if kind == "omni" else "")
-        if (cached := self.cache.get(key)) and cached[0] > now() and await self.meter.authorized(kind, meta):
-            self.cache.move_to_end(key)
-            return cached[1]
-        if interrupt.is_set():
-            return None
-        native = self.api(kind, provider, meta) if self.credentials.direct(kind, provider) else None
+        cfg = self.config.snapshot()
+        settings = cfg["media"][kind]
+        provider = media_target(kind, settings)
+        direct = self.credentials.direct(kind, provider, cfg)
+        backend = "native" if direct else "astrbot"
+        key = (kind, meta["scope"], item.sender, item.message, item.ordinal,
+               backend, provider, cfg["media"]["credential_provider"], cfg["media"]["api_origin"],
+               question if kind == "omni" else "")
 
-        async def analyze(live):
-            if live["provider"] != provider:
-                raise ModelFailure("provider_unavailable")
-            if kind == "omni":
-                model, api = native
-                return await api.understand(model, data, mime, question[:400], live["max_units"])
-            if native:
-                model, api = native
-                return await api.transcribe(model, data, mime, seconds)
-            text = plain_reply_text(await self.host.transcribe(provider, path))
-            if not text:
-                raise ModelFailure("invalid_response")
-            return MeteredResult(text[:4000], seconds, True)
+        def progress(code, **fields):
+            self.log.emit("MEDIA", code, scope=meta["scope"], task=kind, job=meta.get("job", ""),
+                          provider=provider, backend=backend, **fields)
 
-        reserve = seconds if kind == "stt" else settings["max_units"]
-        text = await interruptible(self.meter.run(kind, meta, reserve, analyze, before=before, expected=settings), interrupt)
-        if text and not contains_dsml(text) and await self.meter.authorized(kind, meta):
-            self.cache[key] = (now() + 300, text)
-            if len(self.cache) > 128:
-                self.cache.popitem(last=False)
-            return text
-        return None
+        async def execute():
+            async with self._serialize_caption(key):
+                if (not await self.meter.authorized(kind, meta)
+                        or settings != self.config.snapshot()["media"][kind]):
+                    raise ModelFailure("media_permission_denied")
+                if (cached := self.cache.get(key)) and cached[0] > now():
+                    # Only reuse the original result, not a new provider call.
+                    self.cache.move_to_end(key)
+                    progress("input_cache_hit", stage="prepare", media_type=item.kind)
+                    return cached[1]
+                if not settings["max_units"] or not all(configured_allowance(settings, day_key())):
+                    raise BudgetExceeded("媒体今日额度未开启")
+                native = self.api(kind, provider, meta) if direct else None
+                if not direct and hasattr(self.host, "has_media_provider") and not self.host.has_media_provider(kind, provider):
+                    raise ModelFailure("provider_unavailable")
+                with TemporaryDirectory(prefix="fiyu-input-") as directory:
+                    slot = self.preparation[item.kind]
+                    try:
+                        await asyncio.wait_for(slot.acquire(), timeout=15)
+                    except asyncio.TimeoutError:
+                        raise ModelFailure("media_job_busy") from None
+                    try:
+                        work_settings = dict(settings)
+                        if kind == "stt":
+                            work_settings["audio_max_seconds"] = settings["max_units"]
+                        try:
+                            prepared = await asyncio.wait_for(prepare(
+                                self.host, item.component, item.kind, work_settings, Path(directory), progress
+                            ), timeout=240 if item.kind == "video" else 120)
+                        except asyncio.TimeoutError:
+                            raise ModelFailure("media_conversion_failed") from None
+                    finally:
+                        slot.release()
+                    if not await self.meter.authorized(kind, meta):
+                        raise ModelFailure("media_permission_denied")
+
+                    async def analyze(live):
+                        if kind == "omni":
+                            model, api = native
+                            args = (model, prepared.data, prepared.mime, question, live["max_units"])
+                            if prepared.url:
+                                return await api.understand(*args, url=prepared.url)
+                            return await api.understand(*args)
+                        if native:
+                            model, api = native
+                            return await api.transcribe(model, prepared.data, prepared.mime, prepared.seconds)
+                        path = prepared.path
+                        # Some host providers infer format from file extension.
+                        suffix = ".wav" if prepared.mime == "audio/wav" else ".mp3"
+                        if path.suffix.lower() != suffix:
+                            path = Path(directory) / ("ready" + suffix)
+                            path.write_bytes(prepared.data)
+                        value = plain_reply_text(clean(await self.host.transcribe(provider, str(path)), 4000))
+                        if not value:
+                            raise ModelFailure("invalid_response")
+                        return MeteredResult(value, prepared.seconds, True)
+
+                    reserve = prepared.seconds if kind == "stt" else settings["max_units"]
+                    answer = await self.meter.run(kind, meta, reserve, analyze, before=before,
+                                                  expected=settings, backend=backend)
+                answer = plain_reply_text(clean(answer, 4000))
+                if not answer or contains_dsml(answer):
+                    raise ModelFailure("invalid_response")
+                if not await self.meter.authorized(kind, meta):
+                    return None
+                self.cache[key] = (now() + 300, answer)
+                if len(self.cache) > 128:
+                    self.cache.popitem(last=False)
+                return answer
+
+        try:
+            return await interruptible(execute(), interrupt)
+        except BudgetExceeded:
+            self.log.emit("MEDIA", "input_budget", scope=meta["scope"], task=kind, backend=backend)
+            raise
+        except Exception as exc:
+            failure = _model_failure(exc)
+            self.log.emit("MEDIA", "input_failed", "WARNING", scope=meta["scope"], task=kind,
+                          job=meta.get("job", ""), backend=backend, media_type=item.kind,
+                          **failure.log_fields())
+            raise failure from None
+
+    async def accept_transcript(self, meta, item, answer):
+        if not await self.meter.authorized("stt", meta) or item.sender != meta["uid"]:
+            return {"status": "blocked"}
+        return await self.store.call("attach_transcript", meta["scope"], item.sender,
+                                     item.message, item.ordinal, answer)
+
+    @staticmethod
+    def selected_media(state, batch, target):
+        """Only attachments from the selected speaker's current batch."""
+        eligible = {p.row["seq"] for p in batch if p.row["uid"] == target.row["uid"]
+                    and p.row["seq"] <= target.row["seq"] and not p.info["at_others"] and not p.denied}
+        return [item for item in state.media if item.message in eligible
+                and item.sender == target.row["uid"] and item.timestamp >= now() - RECENT_MEDIA_SECONDS]
 
     @staticmethod
     def related_audio(state, target, kind, media_type="auto"):
-        cutoff = now() - 45
+        cutoff = now() - RECENT_MEDIA_SECONDS
         valid = [item for item in state.media
                  if item.sender == target.row["uid"] and item.timestamp >= cutoff
                  and item.message <= target.row["seq"]
@@ -155,11 +260,15 @@ class ConversationMedia:
                 valid = [item for item in valid if item.kind == "audio"]
         return valid[-1] if valid else None
 
-    async def references(self, meta, state, target, interruption):
+    @staticmethod
+    def related_pictures(state, target):
         cutoff = now() - 45
-        candidates = [image for image in state.images if image.sender == target.row["uid"]
+        return [image for image in state.images if image.sender == target.row["uid"]
                       and image.timestamp >= cutoff and image.message <= target.row["seq"]
                       and (image.source == image.sender or image.message == target.row["seq"])]
+
+    async def references(self, meta, state, target, interruption):
+        candidates = self.related_pictures(state, target)
         profiles = await self.store.call("scope_people", meta["scope"])
         blocked = {person["uid"] for person in profiles if person["blocked"]}
         blocked.update(self.config.snapshot()["access"]["blocked_users"])
@@ -209,9 +318,21 @@ class ConversationMedia:
         text = plain_reply_text(text)
         if not text:
             return Delivery()
+        if not await self.meter.authorized("tts", meta):
+            raise ModelFailure("media_permission_denied")
+        cfg = self.config.snapshot()
+        settings = cfg["media"]["tts"]
+        provider = media_target("tts", settings)
+        direct = self.credentials.direct("tts", provider, cfg)
+        native = self.api("tts", provider, meta) if direct else None
+        if not direct and hasattr(self.host, "has_media_provider") and not self.host.has_media_provider("tts", provider):
+            raise ModelFailure("provider_unavailable")
 
         async def synthesize(live):
-            source = await self.host.synthesize(live["provider"], text)
+            if native:
+                model, api = native
+                return await api.synthesize(model, live["native_voice"], text)
+            source = await self.host.synthesize(provider, text)
             try:
                 data, mime = await asyncio.to_thread(read_media, source, AUDIO)
                 duration = await asyncio.to_thread(duration_seconds, source, data, mime)
@@ -222,7 +343,8 @@ class ConversationMedia:
                 raise ModelFailure("invalid_response") from None
             return MeteredResult((data, mime), len(text), True)
 
-        audio = await interruptible(self.meter.run("tts", meta, len(text), synthesize), interruption)
+        audio = await interruptible(self.meter.run("tts", meta, len(text), synthesize,
+            expected=settings, backend="native" if direct else "astrbot"), interruption)
         if audio is None:
             return Delivery()
         return await self.deliver("tts", meta, target, [audio], interruption)

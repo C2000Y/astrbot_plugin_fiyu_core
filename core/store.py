@@ -906,6 +906,44 @@ class Store:
             row["user_rule"] = dict(old) if old else {}
             return row
 
+    def attach_transcript(self, scope, uid, seq, ordinal, transcript):
+        """Enrich the existing sender's message, not a new synthetic chat row.
+
+        Keep the original memory/style flags; transcribing must not grant
+        additional capture rights or count as another incoming message.
+        """
+        value = clean(transcript, MAX_REPLY_CHARS)
+        if not value or type(ordinal) is not int or not 0 <= ordinal < 4:
+            return {"status": "missing"}
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT m.text,p.blocked,p.deny_keywords,p.deny_reply
+                FROM messages m JOIN people p ON p.scope=m.scope AND p.uid=m.uid
+                WHERE m.scope=? AND m.uid=? AND m.seq=? AND m.bot=0""",
+                (scope, uid, seq)).fetchone()
+            if not row:
+                return {"status": "missing"}
+            if row["blocked"]:
+                return {"status": "blocked"}
+            try:
+                keywords = json.loads(row["deny_keywords"])
+            except (ValueError, TypeError):
+                keywords = []
+            if (row["text"] == "[受限请求]" or
+                    any(normalized(k) in normalized(value) for k in keywords if k)):
+                db.execute("""UPDATE messages SET text='[受限请求]',explicit=0,memory_done=1,style_done=1
+                    WHERE scope=? AND uid=? AND seq=?""", (scope, uid, seq))
+                return {"status": "denied", "text": "[受限请求]", "reply": row["deny_reply"] or "这个我就不回答啦。"}
+            text = row["text"]
+            marker = f"[语音转写#{ordinal + 1}]"
+            if not any(line.startswith(marker + " ") for line in text.splitlines()):
+                room = MAX_REPLY_CHARS - len(text) - len(marker) - 2
+                if room > 0:
+                    text = text + "\n" + marker + " " + value[:room]
+                    db.execute("UPDATE messages SET text=? WHERE scope=? AND uid=? AND seq=?",
+                               (text, scope, uid, seq))
+            return {"status": "ok", "text": text}
+
     def context(self, scope: str, limit: int, max_seq: int | None = None) -> list[dict]:
         with self.connection() as db:
             if max_seq is None:

@@ -89,7 +89,7 @@ const calls = [];
 const bridge = {
   async apiGet(p, q) {
     if (p === "overview") return {
-      version: "0.3.3", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
+      version: "0.3.4", mode: "active", today: "2026-11-23", budgets:copy(budgets), totals: {}, usage: {}, actions: {},
       dota: {state: "部分同步成功", sources: {
         public: {state: "同步成功", date: "2026-11-23", weighted_win_rate_pct: 50.00001},
         weekly: {state: "同步失败，保留旧数据", date: "2026-11-22", reason: "选取率总和异常",
@@ -207,8 +207,8 @@ function allNodes(node,condition) {
 async function main() {
   const {ui} = context;
   await ui.renderOverview(0);
-  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.3");
-  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.3");
+  assert.equal(ids.get("brandVersion").textContent,"CHAT ENGINE · 0.3.4");
+  assert.equal(ids.get("footerVersion").textContent,"Fiyu Core v0.3.4");
   const overview = ids.get("page").textContent;
   assert.ok(overview.includes("OpenDota · 公开/段位胜率"));
   assert.ok(overview.includes("加权 50.00%"));
@@ -456,7 +456,8 @@ async function main() {
   const paths=allNodes(p,n=>n.className==="key").map(n=>n.textContent);
   assert.equal(groups.length,6);
   assert.deepEqual(paths.sort(),real[0].flatMap(g=>g.fields.flatMap(f=>
-    f.children?.length ? f.children.map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
+    f.children?.length ? f.children.filter(c=>!c.backend || c.backend===f.default.backend)
+      .map(c=>g.key+"."+f.key+"."+c.key) : [g.key+"."+f.key])).sort());
   assert.ok(paths.includes("budget.chat_daily_tokens")&&paths.includes("budget.aux_daily_tokens"));
   assert.ok(!paths.includes("budget.daily_tokens")&&!paths.includes("models.casual_provider")&&!paths.includes("models.deep_provider"));
   const categories=findNode(p,n=>n["aria-label"]==="配置模块分类");
@@ -527,6 +528,64 @@ async function main() {
   // Searching text hidden behind the help icon still finds the field.
   findNode(p,n=>n.placeholder==="搜索名称、字段、描述…").fire("input","超时后不自动重复");
   assert.ok(findNode(p,n=>n["data-field"]==="media.image.timeout_seconds"));
+
+  // The two backend slots are independent. A legacy native ASR selection
+  // resolves to the native half of the switch without silently losing it.
+  ui.state.options.tts_provider=[{id:"host-voice",label:"Host TTS"}];
+  ui.state.options.stt_host_provider=[{id:"host-asr",label:"Host ASR"}];
+  ui.state.options.stt_native_provider=[{id:"Qwen/fun-asr-flash-2026-06-15",label:"Native ASR"}];
+  ui.state.options.media_credential_provider=[{id:"Qwen/chat",label:"Qwen · 官方地址"}];
+  ui.state.configSearch="media.tts"; ui.drawConfig();
+  p=ids.get("page");
+  const mediaField = path => findNode(p,n=>n["data-field"]===path);
+  const switchBackend = (kind,name) => findNode(mediaField("media."+kind+".backend"),
+    n=>n.tag==="button"&&n.textContent===name).fire("click");
+  findNode(mediaField("media.tts.provider"),n=>n.tag==="select").fire("change","host-voice");
+  assert.ok(!mediaField("media.tts.native_voice"));
+  switchBackend("tts","插件原生");
+  assert.ok(!mediaField("media.tts.provider"));
+  findNode(mediaField("media.tts.native_provider"),n=>n.tag==="select").fire("change","Qwen/chat");
+  findNode(mediaField("media.tts.native_model"),n=>n.tag==="select").fire("change","cosyvoice-v3.5-plus");
+  findNode(mediaField("media.tts.native_voice"),n=>n.tag==="input").fire("input","designed-voice-id");
+  switchBackend("tts","AstrBot");
+  assert.equal(findNode(mediaField("media.tts.provider"),n=>n.tag==="select").value,"host-voice");
+  assert.ok(!mediaField("media.tts.native_voice"));
+  switchBackend("tts","插件原生");
+  assert.equal(findNode(mediaField("media.tts.native_voice"),n=>n.tag==="input").value,"designed-voice-id");
+  assert.equal(ui.currentConfig().media.tts.native_model,"cosyvoice-v3.5-plus");
+  assert.equal(ui.currentConfig().media.tts.provider,"host-voice");
+  assert.equal(findNode(mediaField("media.tts.backend"),n=>n.textContent==="插件原生"&&n.tag==="button")["aria-pressed"],"true");
+
+  ui.state.draft.media.stt.backend="auto";
+  ui.state.draft.media.stt.provider="Qwen/fun-asr-flash-2026-06-15";
+  ui.state.mediaStatus.items.push({kind:"stt",backend:"native",selection:"Qwen/fun-asr-flash-2026-06-15",status:"ready"});
+  ui.state.configSearch="media.stt"; ui.drawConfig(); p=ids.get("page");
+  assert.equal(findNode(mediaField("media.stt.native_provider"),n=>n.tag==="select").value,"Qwen/fun-asr-flash-2026-06-15");
+  assert.ok(!mediaField("media.stt.provider"));
+  switchBackend("stt","AstrBot");
+  assert.equal(findNode(mediaField("media.stt.provider"),n=>n.tag==="select").value,"");
+  findNode(mediaField("media.stt.provider"),n=>n.tag==="select").fire("change","host-asr");
+  switchBackend("stt","插件原生");
+  assert.equal(ui.currentConfig().media.stt.backend,"native");
+  assert.equal(ui.currentConfig().media.stt.provider,"host-asr");
+  assert.equal(ui.currentConfig().media.stt.native_provider,"Qwen/fun-asr-flash-2026-06-15");
+
+  ui.state.configSearch="media.omni"; ui.drawConfig(); p=ids.get("page");
+  const videoMax=findNode(mediaField("media.omni.video_max_mb"),n=>n.type==="number");
+  assert.equal(videoMax.value,150);
+  assert.equal(videoMax.max,300);
+  videoMax.fire("input","150");
+  findNode(mediaField("media.omni.video_resolution"),n=>n.tag==="select").fire("change","720");
+  assert.equal(ui.currentConfig().media.omni.video_max_mb,150);
+  assert.equal(ui.currentConfig().media.omni.video_resolution,720);
+  // Searching a hidden field exposes the switch, not the inactive field.
+  ui.state.draft.media.tts.backend="astrbot";
+  ui.state.configSearch="media.tts.native_voice"; ui.drawConfig(); p=ids.get("page");
+  assert.ok(mediaField("media.tts.backend"));
+  assert.ok(!mediaField("media.tts.native_voice"));
+  switchBackend("tts","插件原生");
+  assert.ok(mediaField("media.tts.native_voice"));
+
   findNode(p,n=>n.placeholder==="搜索名称、字段、描述…").fire("input","access.private_users");
   const usersField=findNode(p,n=>n["data-field"]==="access.private_users");
   assert.ok(findNode(usersField,n=>n.tag==="select").textContent.includes("小蓝 · test-a"));

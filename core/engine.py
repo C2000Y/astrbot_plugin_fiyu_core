@@ -26,10 +26,12 @@ from .research import ResearchService
 from .routing import ToolPlan, focus_text
 from .session_config import effective_config
 from .store import Store, compact_person, message_identity_refs
-from .telemetry import BalanceCheckError, BudgetExceeded, DailyLog, ModelFailure, ModelGateway
+from .telemetry import BalanceCheckError, BudgetExceeded, DailyLog, ModelFailure, ModelGateway, _model_failure
 from .tools import ToolRouter
 from .media import MediaGateway
-from .conversation_media import ConversationMedia, RecentMedia, VOICE_REQUEST, explicit_request, request_text
+from .conversation_media import (ConversationMedia, RecentMedia, RECENT_MEDIA_SECONDS, VOICE_REQUEST,
+                                 explicit_request, media_question, request_text)
+from .media_policy import media_target
 from .interaction import InteractionResponder, fallback_reply
 from .media_actions import MediaActions, media_intent, legacy_action, CANCEL_MEDIA
 from .tool_contracts import DeferredAction
@@ -243,9 +245,13 @@ class Engine:
             or info["other_poke"]
         ):
             return
+        incoming = info.get("media", ())
+        if incoming and not info["text"]:
+            info["text"] = " ".join("[语音]" if kind == "audio" else "[视频]" for kind, _ in incoming)
         if (
             not info["text"]
             and not info["images"]
+            and not incoming
             and not info["directed"]
             and not info["poke"]
         ):
@@ -321,7 +327,9 @@ class Engine:
                 state.media_clarifications[info["uid"]] = (intent.kind, now() + 180, intent.operation)
             if directed and (intent.kind or intent.inquiry):
                 self.log.emit("MEDIA", "intent_detected", scope=scope, task=intent.kind or "inquiry",
-                    status="clarify" if intent.needs_details else "inquiry" if intent.inquiry else "direct")
+                    status="clarify" if intent.needs_details else "inquiry" if intent.inquiry else "direct",
+                    platform=meta["platform"], session_kind=meta["kind"], count=len(incoming),
+                    components=info.get("media_components", []))
         explicit = bool(
             cfg["memory"]["enabled"]
             and cfg["memory"]["explicit_immediate"]
@@ -374,9 +382,23 @@ class Engine:
             senders = info.get("image_senders", [row["uid"]] * len(info["images"]))
             for component, source in zip(info["images"], senders):
                 state.images.append(RecentImage(row["seq"], row["uid"], row["ts"], component, source))
-        if not denied and any(self.media.enabled(kind, meta, cfg) for kind in ("stt", "omni")):
-            for kind, component in info.get("media", ()):
-                state.media.append(RecentMedia(row["seq"], row["uid"], row["ts"], kind, component))
+        while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
+            state.media.popleft()
+        cached = 0
+        stt_allowed = not denied and self.media.enabled("stt", meta, cfg)
+        omni_allowed = not denied and self.media.enabled("omni", meta, cfg)
+        for ordinal, (kind, component) in enumerate(incoming[:4]):
+            if omni_allowed or (kind == "audio" and stt_allowed):
+                state.media.append(RecentMedia(row["seq"], row["uid"], row["ts"], kind, component, ordinal))
+                cached += 1
+        if incoming or any(c in ("Record", "Video", "File") for c in info.get("media_components", [])):
+            self.log.emit("MEDIA", "input_received", scope=scope, stage="ingress",
+                platform=meta["platform"], session_kind=meta["kind"],
+                components=info.get("media_components", []), count=len(incoming),
+                audio_count=sum(kind == "audio" for kind, _ in incoming),
+                video_count=sum(kind == "video" for kind, _ in incoming),
+                cached=cached, directed=directed, at_others=info["at_others"],
+                stt_allowed=bool(stt_allowed), omni_allowed=bool(omni_allowed))
         info["name_hit"] = name_hit
         pending = Pending(event, row, info, persona, denied)
         if active and not denied and not info["at_others"] and self.media_jobs.cancel(
@@ -764,6 +786,18 @@ class Engine:
         turn_meta = {**meta, "solicited": direct and not target.info["at_others"],
                      "media_kind": intent.kind, "media_clarify": intent.needs_details,
                      "media_inquiry": intent.inquiry, "media_operation": intent.operation}
+        if intent.kind or intent.inquiry:
+            supported = getattr(self.host, "media_supported", lambda *_: False)
+            blocked = {p["uid"] for p in people if p["blocked"]} | set(cfg["access"]["blocked_users"])
+            image_out = supported(target.event, "image")
+            turn_meta["media_inputs"] = {
+                "generate_image": image_out,
+                "edit_image": image_out and any(pic.source not in blocked for pic in
+                    self.conversation_media.related_pictures(state, target)),
+                "transcribe_audio": self.conversation_media.related_audio(state, target, "stt") is not None,
+                "analyze_media": self.conversation_media.related_audio(state, target, "omni") is not None,
+                "speak": supported(target.event, "audio"),
+            }
         context_chars = cfg["persona"]["context_chars"]
         relevant = list(dict.fromkeys([current, *related, *(r["ref"] for r in reversed(rows[-15:]) if not r["bot"])]))
         by_ref = {p["ref"]: p for p in people}
@@ -824,12 +858,16 @@ class Engine:
                 request_data["public_research_notes"]=note
         if not vision and any(p.row["image_count"] for p in batch):
             request_data["image_notice"] = "有图片但未获取描述，勿假装看见。"
+        if target.info.get("media_input_status"):
+            request_data["media_input_status"] = target.info["media_input_status"]
+            request_data["audio_notice"] = ("有实际语音转写时按群友说的话接，识别可能有误；"
+                "未成功处理的音视频占位符不代表你听到或看到了内容。")
         if explicit:
             request_data["remember_notice"] = (
                 "本人明确要求记住；只有 remember_memory 实际保存成功后才能确认。"
             )
         if direct and (intent.kind or intent.inquiry):
-            request_data["media_capabilities"] = self.media_actions.describe(meta, cfg)
+            request_data["media_capabilities"] = self.media_actions.describe(turn_meta, cfg)
             if intent.needs_details:
                 request_data["media_notice"] = ("用户未说明要如何改图，请追问修改要求。" if intent.operation == "edit" else
                     "用户只提出绘图请求而没有具体画面；用人格自然追问，不能自行补主题或启动生成。")
@@ -1103,16 +1141,115 @@ class Engine:
             self.log.emit("MEDIA", "accounting_failed", "WARNING", scope=scope,
                           exception=type(exc).__name__)
 
-    async def _schedule_media(self, action, meta, state, target, cfg):
+    async def _schedule_media(self, action, meta, state, target, cfg, *, input_item=None, ordinary=False):
         if self._interrupted(state):
             return
         job = self.media_jobs.schedule(action, meta, state, target, cfg, self.spawn,
-                                       self._send, self._record_media_submission)
+                                       self._send, self._record_media_submission,
+                                       input_item=input_item, ordinary=ordinary)
         if job:
             state.media_clarifications.pop(meta["uid"], None)
-        else:
+        elif not ordinary:
             text = await self.interactions.render(meta, target.persona, "media_job_busy")
             await self._send(meta, state, target, text, cfg, False, model_reply=True)
+
+    async def _prepare_turn_media(self, meta, state, batch, target, cfg, rows, direct, intent):
+        """Prepare only the already-chosen speaker's actual input.
+
+        Read-air selection precedes ordinary group speech recognition. Long
+        videos run independently; automatic STT never falls through to Omni
+        on failure.
+        """
+        if target.info["at_others"] or intent.inquiry:
+            return False
+        items = self.conversation_media.selected_media(state, batch, target)
+        received = any(p.row["uid"] == target.row["uid"]
+                    and p.row["seq"] <= target.row["seq"] and not p.info["at_others"]
+                    and p.info.get("media") for p in batch)
+        if not items and not received:
+            return False
+        text = media_question(target.info, cfg)
+        status = []
+        stt = cfg["media"]["stt"]
+        omni = cfg["media"]["omni"]
+        auto_stt = self.media.enabled("stt", meta, cfg) and stt["auto_transcribe"]
+        auto_omni = self.media.enabled("omni", meta, cfg) and omni["auto_understand"]
+        videos = [i for i in items if i.kind == "video"]
+        audio = [i for i in items if i.kind == "audio"]
+        if auto_omni and intent.kind in ("", "omni") and (videos or audio and not auto_stt):
+            item = (videos or audio)[-1]
+            question = text or ("简短概述这段视频实际的画面、声音和关键信息。"
+                                if item.kind == "video" else "听清实际语音，简短自然地回应这段话。")
+            await self._schedule_media(DeferredAction("analyze_media", {
+                "question": question[:400], "media_type": item.kind,
+            }), meta, state, target, cfg, input_item=item, ordinary=not direct)
+            return True
+        if auto_stt and audio and intent.kind != "omni":
+            answers = []
+            reason = ""
+            if len(audio) > 4:
+                self.log.emit("MEDIA", "auto_input_limited", scope=meta["scope"], task="stt",
+                              count=len(audio), selected=4)
+                status.append({"media_type": "audio", "status": "部分语音未转写"})
+            for item in audio[-4:]:
+                try:
+                    self.log.emit("MEDIA", "auto_transcribe", scope=meta["scope"], task="stt",
+                                  stage="prepare", directed=direct)
+                    answer = await self.conversation_media.caption(
+                        "stt", meta, target, item, "", state.turn.event)
+                    if self._interrupted(state):
+                        return True
+                    if not answer:
+                        raise ModelFailure("media_input_missing")
+                    result = await self.conversation_media.accept_transcript(meta, item, answer)
+                    if result["status"] == "blocked":
+                        return True
+                    if result["status"] == "denied":
+                        self.log.emit("MEDIA", "transcript_denied", scope=meta["scope"], task="stt")
+                        if direct and not self._interrupted(state):
+                            await self._send(meta, state, target, result["reply"], cfg, False)
+                        return True
+                    if result["status"] != "ok":
+                        raise ModelFailure("media_input_missing")
+                    for row in rows:
+                        if row["seq"] == item.message:
+                            row["text"] = result["text"]
+                    for pending in batch:
+                        if pending.row["seq"] == item.message:
+                            pending.row["text"] = result["text"]
+                    answers.append(answer)
+                    status.append({"media_type": "audio", "status": "已转写", "message": item.message})
+                except BudgetExceeded:
+                    reason = "budget"
+                    break
+                except Exception as exc:
+                    reason = _model_failure(exc).category
+                    break
+            if reason:
+                self.log.emit("MEDIA", "auto_input_failed", scope=meta["scope"], task="stt", reason=reason)
+                status.append({"media_type": "audio", "status": "部分或全部语音识别失败"})
+            target.info["media_input_status"] = status
+            if answers:
+                # Only a solicited turn may derive explicit output intent
+                # from the real words the user spoke.
+                if direct and not text and not intent.kind:
+                    spoken = media_intent({**target.info, "original": "\n".join(answers)}, cfg)
+                    if spoken.kind in ("image", "tts") or spoken.inquiry:
+                        target.info["media_intent"] = spoken
+                return False
+        else:
+            reason = "media_permission_denied" if not items else "media_input_missing"
+            target.info["media_input_status"] = [{"status": "未获取实际音视频内容"}]
+        # Pure media input has a known failure/disabled state. Don't ask the
+        # chat model to guess the contents of an adapter placeholder.
+        if not text:
+            if direct and not self._interrupted(state):
+                notice = await self.interactions.render(meta, target.persona,
+                    reason or "media_input_missing", kind="stt" if audio else "omni",
+                    seed=target.row["seq"])
+                await self._send(meta, state, target, notice, cfg, False, model_reply=True)
+            return True
+        return False
 
     async def _respond(self,meta,state,batch,target,cfg,rows,people,direct):
         scope=meta["scope"]
@@ -1127,6 +1264,15 @@ class Engine:
         if media_request is not None and not intent.needs_details and not intent.creative and not intent.inquiry:
             await self._schedule_media(legacy_action(media_request), meta, state, target, cfg)
             return
+        if direct and not target.info["at_others"] and intent.kind == "stt" and not intent.inquiry:
+            await self._schedule_media(DeferredAction("transcribe_audio", {}), meta, state, target, cfg)
+            return
+        if await self._prepare_turn_media(meta, state, batch, target, cfg, rows, direct, intent):
+            return
+        if self._interrupted(state):
+            return
+        intent = target.info.get("media_intent") or intent
+        clarification = "edit_details" if intent.operation == "edit" else "draw_details"
         try:
             reply = await self._model_reply(
                 meta, cfg, state, batch, target, rows, people, direct
@@ -1180,7 +1326,9 @@ class Engine:
         if filtered:
             self.log.emit("PERSONA","light_filter",scope=scope)
         if (direct and reply and intent.kind == "tts" and not intent.inquiry
-                and self.media.enabled("tts", meta, cfg) and not any(marker in reply for marker in ("```", "|---"))):
+                and self.media_actions.ready("tts", meta, cfg)
+                and getattr(self.host, "media_supported", lambda *_: False)(target.event, "audio")
+                and not any(marker in reply for marker in ("```", "|---"))):
             await self._schedule_media(DeferredAction("speak", {"text": reply}), meta, state, target, cfg)
             return
         if direct and intent.needs_details and not reply:
@@ -1197,6 +1345,8 @@ class Engine:
                 self.log.clean_old, cfg["logs"]["retention_days"]
             )
             for scope, state in list(self.states.items()):
+                while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
+                    state.media.popleft()
                 if (
                     not state.pending
                     and (not state.worker or state.worker.done())
@@ -1459,7 +1609,7 @@ class Engine:
             "decision_activity": activity,
             "embedding": await self.memory.embedding_status(cfg),
             "media_budget": [{
-                "kind": kind, "provider": settings["provider"], "enabled": settings["enabled"],
+                "kind": kind, "provider": media_target(kind, settings), "enabled": settings["enabled"],
                 "daily_units": settings["daily_units"], "free_only": settings["free_only"],
             } for kind, settings in cfg["media"].items() if isinstance(settings, dict)],
 

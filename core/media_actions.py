@@ -11,10 +11,10 @@ from dataclasses import dataclass
 
 from .conversation_media import explicit_request, request_text, VOICE_REQUEST
 from .media import media_permission
-from .media_policy import MAX_UNITS, MEDIA_LABELS
+from .media_policy import MAX_UNITS, MEDIA_LABELS, configured_allowance
 from .interaction import safe_ack
 from .tool_contracts import DeferredAction
-from .util import contains_dsml, unsafe_secret
+from .util import contains_dsml, day_key, unsafe_secret
 
 
 @dataclass(frozen=True)
@@ -86,7 +86,7 @@ DEFINITIONS = {
 MEDIA_HINT = re.compile(r"画图|画画|画(?:个|只|一|张|幅|一下)|绘图|绘制|(?:生成|做|设计).*?(?:图像|图片|头像|图)|改图|修图|(?:修改|编辑).*?(?:图|照片)|语音|音频|视频|转写|转录|转文字|朗读|念给|说给.*听", re.I)
 IMAGE_HINT = re.compile(r"画图|绘图|画画|绘制|画(?:个|只|一|张|幅|一下)|^(?:(?:你|请|帮我|给我|麻烦|能不能|可以|来))*画|改图|修图|(?:生成|做|设计|编辑|修改|改|修).*?(?:图|头像|照片)", re.I)
 EDIT_HINT = re.compile(r"改图|修图|(?:编辑|修改|改|处理).*?(?:图|照片)|把.{0,16}(?:图|照片).{0,20}(?:改|换|变|调|去掉|加上)")
-CAPABILITY_QUESTION = re.compile(r"^(?:你)?(?:会不会|会|支持|有没有|有|能不能|能|可以)(?:画图|绘图|画画|绘画|图像生成|语音回复|语音识别|视频理解)(?:工具|功能)?[吗嘛呢？?！!。]*$|(?:画图|绘图|语音).{0,8}(?:贵吗|收费吗|多少钱|支持吗|用什么模型)")
+CAPABILITY_QUESTION = re.compile(r"^(?:你)?(?:会不会|会|支持|有没有|有|能不能|能|可以)(?:画图|绘图|画画|绘画|图像生成|语音回复|语音识别|语音转文字|转文字|视频理解)(?:工具|功能)?[吗嘛呢？?！!。]*$|(?:画图|绘图|语音|转文字).{0,8}(?:贵吗|收费吗|多少钱|支持吗|用什么模型)")
 FREE_CREATIVE = re.compile(r"随便|自由发挥|你(?:自己)?想画|你喜欢|你决定|你来选|自己选")
 BARE_DRAW = re.compile(r"^(?:(?:请|麻烦|拜托|帮我|给我|你|能不能|可不可以|可以|想|来|试着|赶紧|现在|一下))*"
                        r"(?:画(?:一?(?:张|幅|个|副))?(?:图|画|图片)?|绘图|绘画|生成(?:一张)?图片|来(?:一张|张)图)"
@@ -156,8 +156,25 @@ class MediaActions:
         if not meta.get("solicited") or meta.get("media_clarify") or meta.get("media_inquiry"):
             return []
         wanted = meta.get("media_kind")
+        if wanted not in MEDIA_LABELS or not self.ready(wanted, meta, cfg):
+            return []
         return [definition.spec(name) for name, definition in DEFINITIONS.items()
-                if (not wanted or definition.kind == wanted) and self.meter.enabled(definition.kind, meta, cfg)]
+                if definition.kind == wanted
+                and (not meta.get("media_operation") or meta["media_operation"] == definition.operation)
+                and self.inputs_ready(name, meta)]
+
+    def ready(self, kind, meta, cfg):
+        settings = cfg["media"][kind]
+        return (self.meter.enabled(kind, meta, cfg) and settings["max_units"]
+                and all(configured_allowance(settings, day_key())) and
+                (not self.credentials or self.credentials.describe(kind, cfg)["status"] == "ready"))
+
+    @staticmethod
+    def inputs_ready(name, meta):
+        inputs = meta.get("media_inputs")
+        # Other internal callers need not provide a live event. The actual
+        # executor still checks permissions and source media again.
+        return inputs is None or bool(inputs.get(name))
 
     def handles(self, name):
         return name in DEFINITIONS
@@ -167,8 +184,15 @@ class MediaActions:
         for kind, label in MEDIA_LABELS.items():
             if not self.meter.enabled(kind, meta, cfg):
                 result[label] = "当前会话未授权或未启用"
+            elif not cfg["media"][kind]["max_units"] or not all(configured_allowance(cfg["media"][kind], day_key())):
+                result[label] = "会话已授权，但当前媒体额度未开启"
             elif self.credentials and self.credentials.describe(kind, cfg)["status"] != "ready":
                 result[label] = "会话已授权，但 Provider 暂未配置就绪"
+            elif meta.get("media_inputs") is not None and not any(
+                    self.inputs_ready(name, meta) for name, definition in DEFINITIONS.items()
+                    if definition.kind == kind and (kind != "image" or not meta.get("media_operation")
+                        or definition.operation == meta["media_operation"])):
+                result[label] = "已授权，但本会话缺少实际输入或不支持该媒体发送"
             else:
                 result[label] = "已授权，可按明确请求调用"
         return result
@@ -179,6 +203,10 @@ class MediaActions:
             return {"error": "没有明确的本轮媒体执行请求；先询问或自然回答，不消耗额度。"}
         if not media_permission(definition.kind, meta, cfg):
             return {"error": "当前会话未授权此媒体能力。"}
+        if not self.ready(definition.kind, meta, cfg):
+            return {"error": "所选媒体 Provider 暂不可用，不能执行。"}
+        if not self.inputs_ready(name, meta):
+            return {"error": "当前请求者没有实际可用的输入媒体，或适配器不支持发送。"}
         if meta.get("media_operation") and meta["media_operation"] != definition.operation:
             return {"error": "用户请求的生成/编辑类型与工具不一致，请选择正确操作。"}
         for key in ("prompt", "question", "text"):

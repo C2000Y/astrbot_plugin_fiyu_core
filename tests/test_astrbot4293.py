@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 try:
-    from astrbot.api.message_components import At, AtAll, Image, Plain, Poke, Record, Reply, Video
+    from astrbot.api.message_components import At, AtAll, File, Image, Plain, Poke, Record, Reply, Video
     from astrbot.api.star import StarTools
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
@@ -33,8 +33,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         m = AstrBotMessage()
         m.type = typ or MessageType.GROUP_MESSAGE
         m.self_id = "bot-test"
-        m.session_id = "group-test"
-        m.group_id = "group-test"
+        m.session_id = "alice" if m.type == MessageType.FRIEND_MESSAGE else "group-test"
+        m.group_id = "" if m.type == MessageType.FRIEND_MESSAGE else "group-test"
         m.message_id = "msg-test"
         m.sender = MessageMember("alice", "Alice")
         m.message = components
@@ -101,6 +101,24 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 for h in handlers
             )
         )
+
+    async def test_official_c2c_virtual_mention_and_audio_mime_attachment(self):
+        host = AstrHost(None)
+        url = "https://multimedia.nt.qq.com.cn/fixture.wav?temporary=fixture"
+        for platform in ("qq_official", "qq_official_webhook"):
+            private = self.event([At(qq="qq_official"), Plain(""), File(name="attachment", file=url, url=url)],
+                platform=platform, typ=MessageType.FRIEND_MESSAGE,
+                raw={"attachments":[{"content_type":"audio/wav", "filename":"attachment", "url":url}]})
+            private.message_obj.self_id = "unknown_selfid"
+            info = host.info(private)
+            self.assertTrue(info["directed"])
+            self.assertEqual(info["kind"], "private")
+            self.assertFalse(info["at_others"])
+            self.assertEqual(info["mentioned_uids"], [])
+            self.assertEqual([kind for kind, _ in info["media"]], ["audio"])
+            self.assertEqual(host.media_sources(info["media"][0][1]), (url,))
+        addressed = self.event([At(qq="bot-test"), At(qq="another-user"), Plain("你好")])
+        self.assertTrue(host.info(addressed)["at_others"])
 
     async def test_actual_function_call_message_objects(self):
         calls = []

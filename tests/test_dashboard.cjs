@@ -63,6 +63,10 @@ async function main() {
         options: {
           chat_provider: [{ id: "deepseek", label: "DeepSeek flash" }],
           embedding_provider: [],
+          tts_provider: [{id:"host-voice",label:"Host TTS"}],
+          stt_host_provider: [{id:"host-asr",label:"Host ASR"}],
+          stt_native_provider: [{id:"Qwen/fun-asr-flash-2026-06-15",label:"Native ASR"}],
+          media_credential_provider: [{id:"Qwen/chat",label:"Qwen official"}],
           persona: [{ id: "肥鱼", label: "肥鱼" }],
           knowledge_bases: [{ id: "sap", name: "SAP Documents" }],
         },
@@ -154,6 +158,8 @@ async function main() {
               balance: { state: "未检查" },
             };
           if (p === "sessions") return { items: [session] };
+          if (p === "media/status") return {items:[],jobs:[],preprocessing:{ffmpeg:true,ffprobe:true,silk:true}};
+          if (p === "directory") return {sessions:[session],users:[{id:user.uid,name:user.name}]};
           if (p === "groups") return {revision:s.revision,total:1,items:[{...session,
             platform_id:"test",group_name:"测试群",group_display_name:"测试群",name_source:"platform",
             observed:true,members:2,messages:12,active_memories:1,access_state:"active",
@@ -272,6 +278,32 @@ async function main() {
     await page.getByText("memory.ordinary_days",{exact:true}).waitFor();
     assert.equal(await page.locator(".field").count(),1);
     await category.selectOption("");
+    // Real browser switch layout and field persistence, including a short
+    // embedded AstrBot viewport with the dark palette.
+    await search.fill("media.tts");
+    await page.setViewportSize({width:1050,height:450});
+    await page.emulateMedia({colorScheme:"dark"});
+    const mediaField = key => page.locator('[data-field="'+key+'"]');
+    await mediaField("media.tts.provider").locator("select").selectOption("host-voice");
+    const ttsSwitch=mediaField("media.tts.backend");
+    await ttsSwitch.getByRole("button",{name:"插件原生",exact:true}).click();
+    assert.equal(await ttsSwitch.getByRole("button",{name:"插件原生",exact:true}).getAttribute("aria-pressed"),"true");
+    assert.equal(await mediaField("media.tts.provider").count(),0);
+    await mediaField("media.tts.native_provider").locator("select").selectOption("Qwen/chat");
+    await mediaField("media.tts.native_voice").locator("input").fill("fixture-designed-voice");
+    await ttsSwitch.getByRole("button",{name:"AstrBot",exact:true}).click();
+    assert.equal(await mediaField("media.tts.provider").locator("select").inputValue(),"host-voice");
+    assert.equal(await mediaField("media.tts.native_voice").count(),0);
+    await ttsSwitch.getByRole("button",{name:"插件原生",exact:true}).click();
+    assert.equal(await mediaField("media.tts.native_voice").locator("input").inputValue(),"fixture-designed-voice");
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+    await search.fill("media.omni.video");
+    assert.equal(await mediaField("media.omni.video_max_mb").locator("input").inputValue(),"150");
+    await mediaField("media.omni.video_resolution").locator("select").selectOption("720");
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+    await page.setViewportSize({width:1280,height:900});
+    await page.emulateMedia({colorScheme:"light"});
     // Hide invalid JSON through a search filter; it must still block saving.
     await search.fill("budget.pricing");
     // Searching the field key or human description is supported; "pricing" is the actual key.
@@ -296,6 +328,9 @@ async function main() {
     await editor.waitFor();
     assert.equal(JSON.parse(await editor.inputValue()).logs.retention_days, 20);
     const valid = JSON.parse(await editor.inputValue());
+    assert.equal(valid.media.tts.provider,"host-voice");
+    assert.equal(valid.media.tts.native_voice,"fixture-designed-voice");
+    assert.equal(valid.media.omni.video_resolution,720);
     valid.access.mode = "observe";
     valid.access.allowed_groups = ["group-test"];
     await editor.fill("{broken");
