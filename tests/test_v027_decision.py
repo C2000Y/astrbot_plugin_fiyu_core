@@ -95,27 +95,29 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(private_marker, json.dumps(records, ensure_ascii=False))
         self.assertFalse(self.engine.log.list(q=private_marker)["items"])
 
-    async def test_other_mentions_are_not_targets_even_in_a_mixed_batch(self):
+    async def test_other_mentions_remain_ordinary_candidates(self):
         addressed = event("addressed", "@小周 把上一条发我", uid="bob")
         addressed.info["at_others"] = True
+        self.configure("decision", ordinary_check_probability=0)
         await self.process(addressed)
-        self.assertEqual(self.decision_logs()[0]["reason"], "talking_to_others")
+        self.assertEqual(self.decision_logs()[0]["reason"], "ordinary_sample_skipped")
         self.assertFalse(self.host.calls)
 
-        def choose_other(prompt, system, kwargs):
+        self.configure("decision", ordinary_check_probability=1)
+        def choose_silence(prompt, system, kwargs):
             payload = json.loads(prompt)
             addressed_id = payload["chat"][-1]["n"]
-            self.assertNotIn(addressed_id, payload["new_ids"])
-            return json.dumps({"reply": True, "confidence": 0.99, "target": addressed_id})
+            self.assertIn(addressed_id, payload["new_ids"])
+            self.assertEqual(payload["chat"][-1]["mention_target"], "other")
+            return json.dumps({"reply": False, "confidence": 0.99, "target": None})
 
         second = event("second-addressed", "@小周 别忘了上次的", uid="bob")
         second.info["at_others"] = True
-        self.host.responses.append(choose_other)
+        self.host.responses.append(choose_silence)
         await self.process(event("open", "刚才那波挺有意思"), second)
         self.assertEqual(len(self.host.calls), 1)
         self.assertFalse(self.host.sent)
-        error = next(row for row in self.decision_logs() if row["code"] == "model_error_silent")
-        self.assertEqual(error["error_kind"], "invalid_response")
+        self.assertEqual(self.decision_logs()[0]["reason"], "model_silent")
 
     async def test_budget_rejection_and_provider_failure_are_separate_from_silence(self):
         self.host.responses.extend([

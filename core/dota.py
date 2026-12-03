@@ -27,6 +27,7 @@ from .util import (
     entity_key,
     html_text,
     now,
+    parse_time,
     read_json,
     stamp,
 )
@@ -784,6 +785,57 @@ class DotaService:
         async with self.stats_lock:
             return await asyncio.to_thread(self._load_stats, cfg, day, source)
 
+    async def _foreground_public(self, cfg, turn_cache):
+        """Refresh only heroStats through the existing quota/cache gate.
+
+        Reuse the validated result (including a fallback) across a chat
+        turn, not the last daily snapshot as the default source.
+        """
+        if turn_cache is not None and "public" in turn_cache:
+            self.log.emit("DOTA", "foreground_stats_reused", "DEBUG", source="public")
+            return turn_cache["public"]
+        prior = await self.latest(cfg, source="public")
+        try:
+            data = await self._fetch(PUBLIC_STATS_URL, cfg)
+            # Reuse a validated roster; no unrelated Valve calls or sampling.
+            existing = {"public": prior}
+            if prior is None or prior.raw.get("roster_source") == PUBLIC_STATS_URL:
+                existing["matchups"] = await self.latest(cfg)
+            heroes, roster_source = await asyncio.to_thread(self._choose_roster, None, existing, {"public": data})
+            # If the verified roster is older than a newly added hero, accept
+            # only an API superset (never a partial response with missing IDs).
+            if isinstance(data,list):
+                ids = {h["id"] for h in heroes}
+                api_ids = {r.get("id") for r in data if isinstance(r,dict) and type(r.get("id")) is int}
+                if ids < api_ids:
+                    additions = [{"id":r["id"],"name":r["name"],"name_loc":r["localized_name"],
+                                  "name_english_loc":r["localized_name"]}
+                                 for r in data if isinstance(r,dict) and type(r.get("id")) is int and r["id"] not in ids]
+                    heroes, roster_source = [*heroes,*additions], PUBLIC_STATS_URL
+            cached = self.quota.cache.get(PUBLIC_STATS_URL)
+            observed = stamp(cached[0]-30 if cached and cached[1] is data else now())
+            validated = await asyncio.to_thread(self._new_snapshot, "public", data, heroes, roster_source, observed[:10], observed)
+            # Preserve daily history, never replace newer data with an older
+            # cached response arriving late.
+            async with self.stats_lock:
+                latest = await asyncio.to_thread(self._load_stats, cfg, validated.day, "public")
+                if latest is None or (parse_time(latest.raw.get("observed_at_china", latest.day)) or 0) <= (parse_time(observed) or 0):
+                    try:
+                        await write_stats_json(self.source_dirs["public"] / (validated.day.replace("-", "") + ".json"), validated.raw)
+                    except OSError:
+                        self.log.emit("DOTA", "foreground_stats_storage_failed", "WARNING", source="public")
+            result = (validated, "online", "")
+            self.log.emit("DOTA", "foreground_stats_ok", source="public", heroes=len(validated.index.by_id))
+        except Exception as error:
+            stage = "fetch" if isinstance(error, (HTTPFailure, aiohttp.ClientError, OSError, TimeoutError)) else "validation"
+            kind, reason, _ = self._sync_failure(error, stage)
+            fallback = await self.latest(cfg, source="public") or prior
+            result = (fallback, "snapshot_fallback", kind)
+            self.log.emit("DOTA", "foreground_stats_fallback", source="public", status=kind, reason=reason)
+        if turn_cache is not None:
+            turn_cache["public"] = result
+        return result
+
     async def _existing(self, cfg):
         def load():
             snapshots = {source: self._load_stats(cfg, source=source) for source in SOURCES}
@@ -1150,6 +1202,8 @@ class DotaService:
         min_win_rate=0,
         max_win_rate=100,
         min_abs_change=0,
+        foreground=False,
+        turn_cache=None,
     ):
         limit = max(1, min(30, int(limit)))
         if order not in ("desc", "asc", "both") or order == "both" and action != "trends":
@@ -1188,10 +1242,20 @@ class DotaService:
         else:
             source = "weekly"
             key = (rank_chunk, week if week is not None else 1)
-        s = await self.latest(cfg, observed_date or None, source)
+        query_meta = {}
+        if foreground and source == "public" and not observed_date:
+            s, query_source, failure = await self._foreground_public(cfg, turn_cache)
+            query_meta = {"query_source": query_source, "query_note":
+                "本轮在线刷新（可能复用30秒内已获取的响应）；仍为滚动统计。" if query_source == "online" else
+                "在线刷新未成功，使用最近已校验快照；注意抓取日期。"}
+            if failure:
+                query_meta["refresh_error"] = failure
+        else:
+            s = await self.latest(cfg, observed_date or None, source)
         if not s:
             reply = {
                 "source": SOURCES[source],
+                **query_meta,
                 "error": "无该来源的已校验统计快照。请在管理页同步 Dota 统计。旧 Valve 对抗快照不是英雄总体胜率。",
             }
             if observed_date:
@@ -1199,7 +1263,7 @@ class DotaService:
             if action == "compare" and (include_matchup or matchup_rank is not None):
                 reply["matchup"] = await self._matchups(cfg, hero, other, matchup_rank, mode, limit, observed_date)
             return reply
-        meta = s.meta(key)
+        meta = {**s.meta(key), **query_meta}
         if key not in s.groups:
             if source == "weekly":
                 meta["available_weeks"] = sorted(w for r, w in s.groups if r == rank_chunk)
@@ -1388,8 +1452,13 @@ class DotaService:
                 return error
             options["hero_id"] = row["id"]
         catalog=await asyncio.to_thread(self.matches.cached_item_catalog) if options.get("items") else {}
-        return self.public_samples.query(cfg,index,item_catalog={r["key"]:r for r in catalog.values()},
+        result = self.public_samples.query(cfg,index,item_catalog={r["key"]:r for r in catalog.values()},
                                          item_aliases=self.aliases["items"],**options)
+        if type(result.get("patch_id")) is int:
+            name = self.matches.cached_patch_name(result["patch_id"])
+            if name:
+                result["patch"] = name
+        return result
 
     async def catalog(self, cfg):
         async with self.catalog_lock:

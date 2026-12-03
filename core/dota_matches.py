@@ -430,6 +430,10 @@ class DotaMatches:
         result = await self._get("opendota_patch_names", PATCHES, cfg, parse, ttl=86400)
         return result["data"] if result else {}
 
+    def cached_patch_name(self, patch_id):
+        """Local samples remain offline; only reuse an already verified mapping."""
+        return (self.cache.get(PATCHES) or {}).get("data", {}).get(patch_id)
+
     @staticmethod
     def _visible_match(row, patch_names, index=None):
         result = {key: value for key, value in row.items() if key not in ("lineup", "draft")}

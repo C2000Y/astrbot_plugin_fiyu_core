@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections import OrderedDict
 
@@ -31,11 +32,12 @@ def protocol_bot_message(row):
     return row["bot"] and contains_dsml(row["text"])
 
 
-def transcript(rows, max_chars=8000, *, batch_ids=()):
+def transcript(rows, max_chars=8000, *, batch_ids=(), timing=False, addressing=None):
     """Latest whole messages first, then chronological presentation. No platform OpenID is exposed."""
     prepared = []
     used = 0
-    for row in reversed(rows):
+    for index in range(len(rows)-1, -1, -1):
+        row = rows[index]
         item = {
             "n": row["seq"],
             "time": stamp(row["ts"]),
@@ -50,6 +52,15 @@ def transcript(rows, max_chars=8000, *, batch_ids=()):
             item["directed_to_bot"] = True
         if row["seq"] in batch_ids:
             item["new"] = True
+        if addressing and row["seq"] in addressing:
+            item["mention_target"] = addressing[row["seq"]]
+        if timing and index:
+            t, prior = row.get("ts"), rows[index-1].get("ts")
+            if (type(t) in (int, float) and type(prior) in (int, float)
+                    and math.isfinite(t) and math.isfinite(prior) and 0 < prior <= t):
+                # The JSON budget includes the hint. Drop the first visible
+                # row's gap below if its predecessor wasn't visible.
+                item["gap_seconds"] = round(t-prior)
         encoded = dump(item)
         if used + len(encoded) > max_chars:
             if not prepared:
@@ -58,6 +69,8 @@ def transcript(rows, max_chars=8000, *, batch_ids=()):
             break
         used += len(encoded) + 1
         prepared.append(item)
+    if prepared:
+        prepared[-1].pop("gap_seconds", None)
     return dump(prepared[::-1])
 
 

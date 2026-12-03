@@ -367,6 +367,7 @@ class PatchConversationTests(IsolatedAsyncioTestCase):
         service=self.engine.dota
         atomic_json(service.source_dirs["public"] / "20261125.json",public_fixture("2026-11-25",shift=20))
         atomic_json(service.source_dirs["public"] / "20261124.json",public_fixture("2026-11-24"))
+        service._request=AsyncMock(side_effect=TimeoutError()) # deterministic online failure -> same historic comparison
         service.knowledge.notes=AsyncMock(return_value={"source":"fixture","published_date":"2026-11-25",
             "general":[],"hero_notes":{"1":[{"text":"测试技能调整"}]},"item_notes":{},
             "sections":{"general":False,"heroes":True,"items":False}})

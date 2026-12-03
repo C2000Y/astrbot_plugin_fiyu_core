@@ -214,7 +214,7 @@ class ReplyService:
                     self.log.emit("REPLY","item_tool_retry",scope=scope,turn_id=turn_id)
                     continue
                 if SILENT in last:
-                    if last == SILENT and turn.can_silent and not used:
+                    if last == SILENT and turn.can_silent:
                         self.log.emit("REPLY", "casual_silent", scope=meta["scope"])
                         return ""
                     return last.replace(SILENT, "").strip() or fallback
@@ -229,7 +229,7 @@ class ReplyService:
                 self.log.emit("REPLY", "tool_protocol_text_discarded", "WARNING",
                               scope=scope, turn_id=turn_id, tool_rounds=rounds,
                               tool_calls=used, chars=len(last))
-            fallback = fallback_reply(cfg, seed=turn_id)
+            fallback = fallback_reply(cfg, silent=turn.can_silent, seed=turn_id)
             results = []
             for name, arg, call_id in zip(names, args, call_ids):
                 if not is_open():

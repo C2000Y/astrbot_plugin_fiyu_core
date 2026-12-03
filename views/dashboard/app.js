@@ -655,6 +655,7 @@ function pageChange(tab, force = false) {
     state.mappingDrafts = {};
   }
   const changed = tab !== state.tab;
+  if(changed){clearPartitionTracking("list");clearPartitionTracking("modal");}
   state.tab = tab;
   state.moduleTabs[module] = tab;
   for (const e of $("nav").querySelectorAll("button[data-module]")) {
@@ -2040,16 +2041,67 @@ function configSection(group, q, refresh, navItems, prefix="") {
            nodes);
 }
 
+const partitionTracking={};
+function clearPartitionTracking(kind){
+  partitionTracking[kind]?.();delete partitionTracking[kind];
+}
+function scrollConfigTarget(node,prefix=""){
+  const rect=node?.getBoundingClientRect?.();
+  const root=prefix?$("dialogBody"):window;
+  if(rect&&prefix){
+    root.scrollTop+=rect.top-(root.getBoundingClientRect?.().top??0);
+  }else if(rect&&window.scrollBy){
+    // When jumping from the top of the page the toolbar will become sticky.
+    // Use its final height rather than its current position in normal flow.
+    const bar=page.querySelector?.(".config-controls")?.getBoundingClientRect?.();
+    window.scrollBy({top:rect.top-(bar?bar.bottom-bar.top:0),behavior:"auto"});
+  }else node?.scrollIntoView?.({block:"start"});
+}
 function drawPartitionNav(subnav,items,active,onSelect,prefix=""){
   if(!subnav)return;
+  const kind=prefix?"modal":"list";
+  clearPartitionTracking(kind);
   subnav.hidden=!items.length;
+  let selectedId=active;
+  const select=id=>{
+    if(id===selectedId)return;
+    selectedId=id;onSelect(id);
+    for(const el of subnav.children){
+      const chosen=el.getAttribute?.("data-jump-subblock")===id;
+      el.classList.toggle("active",chosen);el.setAttribute("aria-current",chosen?"true":"false");
+    }
+  };
+  const root=prefix?$("dialogBody"):window;
+  const head=id=>$(prefix+"config-subblock-"+id)?.querySelector?.(".config-subblock-head") || $(prefix+"config-subblock-"+id);
+  const baseline=()=>prefix?(root?.getBoundingClientRect?.().top??0):Math.max(0,page.querySelector?.(".config-controls")?.getBoundingClientRect?.().bottom??0);
   subnav.replaceChildren(...items.map(item=>h("button",{
     type:"button",class:"config-subnav-btn"+(active===item.id?" active":""),
-    "data-jump-subblock":item.id,onclick:()=>{
-      onSelect(item.id);
-      for(const el of subnav.children)el.className="config-subnav-btn"+((el.getAttribute?.("data-jump-subblock")||el["data-jump-subblock"])===item.id?" active":"");
-      $(prefix+"config-subblock-"+item.id)?.scrollIntoView?.({block:"start"});
+    "aria-current":active===item.id?"true":"false","data-jump-subblock":item.id,onclick:()=>{
+      select(item.id);
+      scrollConfigTarget(head(item.id),prefix);
     }},item.title)));
+  if(!items.length||!root?.addEventListener||!window.requestAnimationFrame)return;
+  let frame=0;
+  const update=()=>{
+    frame=0;
+    if(subnav.hidden || subnav.isConnected===false)return;
+    const refTop=baseline()+1;
+    const headers=items.map(item=>({id:item.id,rect:head(item.id)?.getBoundingClientRect?.()})).filter(item=>item.rect);
+    if(!headers.length)return;
+    const scroller=prefix?root:(document.scrollingElement||document.documentElement);
+    const atEnd=scroller && scroller.scrollHeight>scroller.clientHeight+2 &&
+      scroller.scrollTop+scroller.clientHeight>=scroller.scrollHeight-2;
+    const id=atEnd?headers[headers.length-1].id:headers.reduce((current,item)=>item.rect.top<=refTop?item.id:current,headers[0].id);
+    select(id);
+  };
+  const schedule=()=>{if(!frame)frame=window.requestAnimationFrame(update);};
+  root.addEventListener("scroll",schedule,{passive:true});
+  window.addEventListener?.("resize",schedule,{passive:true});
+  partitionTracking[kind]=()=>{
+    root.removeEventListener?.("scroll",schedule);window.removeEventListener?.("resize",schedule);
+    if(frame)window.cancelAnimationFrame?.(frame);frame=0;
+  };
+  schedule();
 }
 function drawFields(container, subnav = null) {
   container.replaceChildren();
@@ -2065,6 +2117,7 @@ function drawFields(container, subnav = null) {
     container.append(h("p", { class: "empty" }, "没有匹配的配置字段"));
   if (subnav) {
     if (!state.configCategory) {
+      clearPartitionTracking("list");
       state.activeSubblock="";
       subnav.replaceChildren();
       subnav.hidden=true;
@@ -2153,7 +2206,7 @@ function configSearchBox({value="",family="",onInput=()=>{},onPick,placeholder="
 function focusConfigResult(result,prefix="",container=page){
   const field=result.field?container.querySelector?.('[data-field="'+result.field+'"]'):null;
   const target=field||$(prefix+(result.block?"config-subblock-"+result.block:"config-section-"+result.section));
-  target?.scrollIntoView?.({block:"start"});
+  scrollConfigTarget(!field&&result.block?target?.querySelector?.(".config-subblock-head")||target:target,prefix);
   if(field)field.classList?.add?.("config-focus");
 }
 async function chooseConfigResult(result){
@@ -2182,7 +2235,6 @@ async function openModuleConfig(section,block="",field=""){
     const control=search.querySelector?.("input");if(control)control.value="";
     focusConfigResult(r,"modal-",container);
   }});
-  redraw();
   showDialog(family.label,[container],null,"",{wide:true,pinned:[search,nav],
     onClose:()=>{
       if(still(token)&&state.tab==="config"&&state.editMode==="flow"){
@@ -2190,6 +2242,7 @@ async function openModuleConfig(section,block="",field=""){
         drawConfig();if($("flowScroll"))$("flowScroll").scrollLeft=pos;window.scrollTo?.(0,scroll);
       }
     },cancelLabel:"关闭"});
+  redraw();
   focusConfigResult({section,block,field},"modal-",container);
 }
 async function editScenario(initialScope = "") {
@@ -2324,7 +2377,7 @@ function processingFlow(){
     ["new",500,16,210,64,"收到新消息",label(a.mode||"off"),"access","access_mode","message"],
     ["access",500,118,230,68,"接入权限检查","白名单 / 黑名单","access","access_groups","shield","decision-node"],
     ["reject",155,118,174,68,"不接管","","access","access_mode","stop","terminal-node"],
-    ["archive",500,222,260,68,"聊天记录及附件归档","保留 "+p.raw_retention_days+" 天","persona","persona_context","archive"],
+    ["archive",500,222,260,68,"聊天记录与附件索引","保留 "+p.raw_retention_days+" 天","persona","persona_context","archive"],
     ["trigger",500,326,210,64,"触发判断","","decision","decision_trigger","branch","decision-node"],
     ["direct",254,441,196,68,"明确请求","@ / 引用 / 点名 / 私聊","decision","decision_trigger","message"],
     ["ordinary",700,441,300,68,"关注窗口 / 冷却 / 动态采样","关注 "+d.continuation_seconds+" 秒 · 结束冷却 "+d.attention_cooldown_seconds+" 秒","decision","decision_limits","clock"],
@@ -2389,7 +2442,7 @@ function processingFlow(){
     toggle.setAttribute("aria-expanded",String(open));
     background.hidden=!open;
     background.replaceChildren(...(open?[
-      node("原图归档 / 缓存清理",p.raw_retention_days+" 天 · "+p.history_cache_mb+" MB","persona","persona_context","archive"),
+      node("原图异步保存 / 缓存清理",p.raw_retention_days+" 天 · "+p.history_cache_mb+" MB","persona","persona_context","archive"),
       node("表情包收藏 / 评分",yes(s.collect_enabled)+" · 每日 "+s.daily_evaluations+" 次","stickers","sticker_collect","smile"),
       node("长期记忆批处理",m.batch_messages+" 条或 "+m.flush_minutes+" 分钟","memory","memory_extract","brain"),
       node("人物认知卡",yes(m.profile_auto_enabled),"memory","memory_profile","user"),
@@ -2405,6 +2458,7 @@ function processingFlow(){
     h("div",{class:"flow-scroll",id:"flowScroll"},canvas)));
 }
 function drawConfig() {
+  clearPartitionTracking("list");
   const form = state.editMode === "form";
   const groupContainer = h("div");
   const subnav = h("div", { class: "config-subnav", "aria-label": "当前模块子区块导航" });
@@ -2498,6 +2552,7 @@ async function renderConfig(force, token) {
 
 let dialogCloseCallback=null,dialogSerial=0;
 function finishDialogClose(){
+  clearPartitionTracking("modal");
   const callback=dialogCloseCallback;dialogCloseCallback=null;
   if(callback)callback();
 }
@@ -2517,6 +2572,7 @@ function showDialog(title, fields, submit, button = "保存", options={}) {
   $("dialogBody").scrollTop=0;
   $("dialogSubmit").textContent = button;
   $("dialogSubmit").hidden = !submit;
+  const actions=$("dialogActions");if(actions)actions.hidden=!submit;
   $("dialogSubmit").disabled=false;
   $("dialogCancel").textContent=options.cancelLabel||"取消";
   $("dialogForm").onsubmit = async (e) => {

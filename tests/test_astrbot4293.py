@@ -56,6 +56,11 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
         atall = self.event([AtAll(), Plain("群友们")])
         atall.is_at_or_wake_command = True
         self.assertFalse(host.info(atall)["directed"])
+        third=self.event([Plain("肥鱼说的对吗")],raw={"mentions":[{"id":"another-user","is_you":False}]})
+        other=host.info(third)
+        self.assertTrue(other["at_others"])
+        self.assertEqual(other["mention_target"],"other")
+        self.assertFalse(other["directed"])
         quote = self.event(
             [
                 Reply(id="123", sender_id="bot-test", message_str="来自肥鱼的消息"),

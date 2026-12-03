@@ -32,6 +32,8 @@ class N {
   getAttribute(k){return this[k]??null;}
   removeAttribute(k){delete this[k];}
   addEventListener(name,fn){this.events[name]=fn;}
+  removeEventListener(name,fn){if(this.events[name]===fn)delete this.events[name];}
+  getBoundingClientRect(){return this.rect||{top:100,bottom:120};}
   setCustomValidity(msg){this.validationMessage=msg;}
   checkValidity(){return !this.validationMessage;}
   reportValidity(){return this.checkValidity();}
@@ -52,7 +54,7 @@ class N {
   }
 }
 const ids=["nav","sectionTabs","notice","page","pageTitle","pageDesc","modeText","modeDot","brandVersion","footerVersion",
-  "dialog","dialogForm","dialogTitle","dialogTop","dialogBody","dialogSubmit","dialogCancel","dialogClose"];
+  "dialog","dialogForm","dialogTitle","dialogTop","dialogBody","dialogActions","dialogSubmit","dialogCancel","dialogClose"];
 const anchors=new Map(ids.map(id=>[id,Object.assign(new N("div"),{id})]));
 const $=id=>anchors.get(id)||null;
 const doc={
@@ -111,7 +113,12 @@ const bridge={
   }
 };
 const delayed=[];
-const context=vm.createContext({document:doc,Node:N,window:{AstrBotPluginView:bridge,localStorage,scrollY:50,scrollTo(){}},
+const frameQueue=new Map(),windowEvents={};let frameSerial=0;
+const flushFrames=()=>{for(const [id,fn] of [...frameQueue]){frameQueue.delete(id);fn();}};
+const mockWindow={AstrBotPluginView:bridge,localStorage,scrollY:50,scrollTo(){},
+  addEventListener(name,fn){windowEvents[name]=fn;},removeEventListener(name,fn){if(windowEvents[name]===fn)delete windowEvents[name];},
+  requestAnimationFrame(fn){frameQueue.set(++frameSerial,fn);return frameSerial;},cancelAnimationFrame(id){frameQueue.delete(id);}};
+const context=vm.createContext({document:doc,Node:N,window:mockWindow,
   console,confirm:()=>true,setTimeout:(fn,ms)=>{
     if(holdPoll&&ms===2000){delayed.push(fn);return 1;}
     return Promise.resolve().then(fn);
@@ -132,6 +139,17 @@ async function main(){
   assert.equal(ui.state.editMode,"form");
   assert.ok(!one(p,n=>n.classList.contains("flow-canvas")));
   assert.equal(one(p,n=>n.className==="config-subnav").hidden,true);
+  const picker=one(p,n=>n["aria-label"]==="配置模块分类");picker.fire("change","access");
+  const listBlocks=all(p,n=>n.classList.contains("config-subblock"));
+  const listHeads=listBlocks.map(b=>one(b,n=>n.classList.contains("config-subblock-head")));
+  const listNav=one(p,n=>n.className==="config-subnav");
+  one(p,n=>n.className==="config-controls").rect={top:0,bottom:100};
+  listHeads.forEach((h,i)=>h.rect={top:50+i*80,bottom:70+i*80});
+  windowEvents.scroll();flushFrames();
+  assert.equal(one(listNav,n=>n.classList.contains("active"))["data-jump-subblock"],listBlocks[0]["data-subblock"]);
+  listHeads[1].rect.top=100;windowEvents.scroll();flushFrames();
+  assert.equal(one(listNav,n=>n.classList.contains("active"))["data-jump-subblock"],listBlocks[1]["data-subblock"]);
+  picker.fire("change","");assert.ok(!windowEvents.scroll,"all modules removes scroll listener");
   const global=()=>search(p,"搜索模块、分区、功能…");
   global().fire("input","budget.module_call_limits");
   const limits=field(p,"budget.module_call_limits");
@@ -166,16 +184,34 @@ async function main(){
   const flow=one(p,n=>n.classList.contains("flow-scroll"));flow.scrollLeft=141;
   await one(p,n=>n.classList.contains("flow-node")&&n.textContent.includes("关注窗口 / 冷却 / 动态采样")).fire("click");
   assert.equal($("dialog").open,true);
+  assert.equal($("dialogActions").hidden,true,"no local save callback, hide whole footer");
   assert.equal(ui.state.editMode,"flow");
   assert.ok(!top.hidden&&one(top,n=>n.className==="config-subnav"));
   assert.equal(input(body,"decision.attention_cooldown_seconds").value,33);
   assert.ok(!field(body,"memory.enabled")&&!field(body,"budget.module_call_limits"));
+  // Scroll relation is measured at each subheading, not its first field or
+  // the visual bottom of the dialog. No new form or API request is needed.
+  const blocks=all(body,n=>n.classList.contains("config-subblock"));
+  const headers=blocks.map(b=>one(b,n=>n.classList.contains("config-subblock-head")));
+  const nav=one(top,n=>n.className==="config-subnav");
+  body.rect={top:150,bottom:600};body.clientHeight=450;body.scrollHeight=2000;body.scrollTop=150;
+  headers.forEach((x,i)=>x.rect={top:100+i*80,bottom:120+i*80});
+  body.events.scroll();flushFrames();
+  assert.equal(one(nav,n=>n.classList.contains("active"))["data-jump-subblock"],blocks[0]["data-subblock"]);
+  headers[1].rect.top=150;body.events.scroll();flushFrames();
+  assert.equal(one(nav,n=>n.classList.contains("active"))["data-jump-subblock"],blocks[1]["data-subblock"]);
+  headers[1].rect.top=175;body.events.scroll();flushFrames();
+  assert.equal(one(nav,n=>n.classList.contains("active"))["data-jump-subblock"],blocks[0]["data-subblock"]);
+  body.scrollTop=1550;body.events.scroll();flushFrames();
+  assert.equal(one(nav,n=>n.classList.contains("active"))["data-jump-subblock"],blocks.at(-1)["data-subblock"]);
+  body.scrollTop=0;
   const scoped=search(top,"搜索当前模块…");
   scoped.fire("input","logs.timezone_offset");
   assert.ok(body.textContent.includes("当前模块没有匹配项"));
   scoped.fire("input","attention_cooldown_seconds");
   input(body,"decision.attention_cooldown_seconds").fire("input","44");
   ui.closeDialog();
+  assert.ok(!body.events.scroll,"modal scroll listener detached");
   assert.ok(p.textContent.includes("结束冷却 44 秒"));
   assert.equal(one(p,n=>n.classList.contains("flow-scroll")).scrollLeft,141);
   global().fire("input","模型");
@@ -188,6 +224,7 @@ async function main(){
   assert.throws(()=>ui.parseStrictJson('{"budget":{"a":1,"a":2}}'),/重复键/);
   assert.throws(()=>ui.parseStrictJson('{"a":1,"\\u0061":2}'),/重复键/);
   await button(p,"JSON 编辑").fire("click");
+  assert.equal($("dialogActions").hidden,false,"edit form restores footer");
   const editor=doc.getElementById("jsonEditor");
   assert.ok(editor&&ui.state.editMode==="flow");
   const next=JSON.parse(editor.value);next.decision.attention_cooldown_seconds=45;
@@ -211,9 +248,11 @@ async function main(){
   assert.ok(tile.textContent.includes("小蓝")&&tile.textContent.includes("2 个账号")&&tile.textContent.includes("近7天 3 次"));
   assert.ok(!one(tile,n=>n.tag==="img"));
   tile.fire("click");
+  assert.equal($("dialogActions").hidden,true);
   assert.equal($("dialogTitle").textContent,"人物档案 · 小蓝");
   assert.ok(body.textContent.includes("跨平台账号"));
   button(body,"认知卡").fire("click");
+  assert.equal($("dialogActions").hidden,false);
   const tabs=all(top,n=>n.tag==="button");
   assert.equal(tabs[0].textContent.includes("fish"),true);
   assert.ok(!tabs[0].textContent.includes("old-fish"));

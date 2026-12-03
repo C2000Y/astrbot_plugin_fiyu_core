@@ -299,13 +299,13 @@ class ToolRouter:
                     ),
                     tool(
                         "get_hero_stats",
-                        "查英雄自身胜率。未指定范围时用 OpenDota 公开比赛总体样本；指定段位用 bracket，明确 Valve 原始周分组才用 rank_chunk。切勿用对抗统计替代。",
+                        "查英雄自身胜率。未指定范围时用 OpenDota 公开比赛总体样本（未指定历史日期时前台在线刷新，失败用快照）；指定段位用 bracket，明确 Valve 原始周分组才用 rank_chunk。切勿用对抗统计替代。",
                         {"hero": HERO, **RATE_SCOPE, "observed_date": DATE},
                         ("hero",),
                     ),
                     tool(
                         "rank_hero_stats",
-                        "对全部已校验英雄筛选、排序并返回Top N。默认按胜率；也可按选取次数/获胜次数/选取占比（OpenDota），或登场及禁用率（Valve周数据）。不混用来源。",
+                        "对全部已校验英雄筛选、排序并返回Top N。默认按胜率；也可按选取次数/获胜次数/选取占比（OpenDota，前台默认在线刷新），或登场及禁用率（Valve周数据）。不混用来源。",
                         {
                             **RATE_SCOPE,
                             "limit": LIMIT,
@@ -484,7 +484,8 @@ class ToolRouter:
             "get_dota_trends": "trends",
         }
         if name in actions:
-            return await self.dota.stats(cfg["dota"], actions[name], **args)
+            return await self.dota.stats(cfg["dota"], actions[name], **args,
+                foreground=True, turn_cache=meta.get("_public_stats_turn"))
         if name == "inspect_image" and self.image_inspector:
             return await self.image_inspector(
                 meta, cfg, args["asset_ids"],

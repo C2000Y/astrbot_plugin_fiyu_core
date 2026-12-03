@@ -343,6 +343,10 @@ class Engine:
             for n in cfg["persona"]["names"]
             if n.strip()
         )
+        # Confirmed third-party addressing never upgrades a name mention or a
+        # textual quotation into a direct bot request. A real bot @ remains valid.
+        if info["at_others"] and not (info.get("directed") and info.get("direct_reason") == "at"):
+            info["directed"] = False
         if person:
             try:
                 keywords = json.loads(person["deny_keywords"])
@@ -355,7 +359,7 @@ class Engine:
         )
         if info["poke"] and not cfg["decision"]["poke_reply"]:
             directed = False
-        if cfg["decision"]["name_mode"] == "force" and name_hit:
+        if cfg["decision"]["name_mode"] == "force" and name_hit and not info["at_others"] and not directed:
             directed = True
             info["direct_reason"] = "name"
         if info["poke"] and not cfg["decision"]["poke_reply"]:
@@ -401,7 +405,7 @@ class Engine:
             cfg["memory"]["enabled"]
             and cfg["memory"]["explicit_immediate"]
             and (info["kind"] == "group" or cfg["memory"]["capture_private"] and private_whitelisted(info,cfg))
-            and (directed or name_hit)
+            and (directed or (name_hit and not info["at_others"] and self._vocative(info, cfg)))
             and REMEMBER_RE.search(info["original"])
         )
         capt = (
@@ -443,7 +447,7 @@ class Engine:
         if meta["kind"] == "group" and not denied and has_signal(row):
             state.traffic.record(time.monotonic(), row["uid"])
         await self.store.call("event_count", scope, "received")
-        if denied and not (directed or name_hit):
+        if denied and not (directed or (name_hit and not info["at_others"])):
             self.log.emit("DECISION", "user_rule_silence", scope=scope, status="local_skip")
             return
         expire_attachments(state, cfg["media"]["reference_seconds"])
@@ -488,6 +492,10 @@ class Engine:
                 stt_allowed=bool(stt_allowed), omni_allowed=bool(omni_allowed),
                 turn_id=row["seq"], asset_ids=media_ids)
         info["name_hit"] = name_hit
+        info.setdefault("mention_target", "other" if info["at_others"] else "bot" if info.get("direct_reason") == "at" and directed else "unknown")
+        self.log.emit("DECISION", "addressing", "DEBUG", scope=scope, turn_id=row["seq"],
+                      mention_target=info["mention_target"], name_hit=name_hit,
+                      mention_verified=bool(info.get("mention_verified", False)), directed=directed)
         pending = Pending(event, row, info, persona, denied)
         if active and directed and not denied and not info["at_others"]:
             intent = info.get("media_intent") or MediaIntent()
@@ -675,15 +683,29 @@ class Engine:
             and now() < state.attention_until
         )
 
+    @staticmethod
+    def _vocative(info, cfg):
+        """Compatibility for older judge responses without an intent field.
+
+        This is only an addressing hint, never a platform identity inference.
+        """
+        text = str(info.get("original") or "")
+        return any(re.search(re.escape(name) + r"(?:[，,：:、\s]+|(?:你|请|帮我|怎么|如何|能不能|查一下|说说|在吗|记住|记得|记一下))", text)
+                   for name in cfg["persona"]["names"] if name)
+
+    @staticmethod
+    def _name_candidate(cfg, pending):
+        return bool(not pending.info["at_others"] and pending.info["name_hit"]
+                    and cfg["decision"]["name_mode"] == "smart")
+
     def _solicited(self, state, cfg, pending):
         return bool(
             pending.row["directed"]
             or pending.replan_depth
             or (
-                not pending.info["at_others"]
-                and (
-                    (pending.info["name_hit"] and cfg["decision"]["name_mode"] == "smart")
-                )
+                self._name_candidate(cfg, pending)
+                and (pending.info.get("reply_intent") == "requested"
+                     or (not pending.info.get("reply_intent") and self._vocative(pending.info, cfg)))
             )
         )
 
@@ -693,7 +715,7 @@ class Engine:
         # is not itself authorization to purchase a new media output.
         intent=target.info.get("media_intent")
         return bool(direct and not target.info["at_others"] and (
-            meta["kind"]=="private" or target.row["directed"] or target.info.get("name_hit")
+            meta["kind"]=="private" or target.row["directed"]
             or target.replan_depth or intent and intent.followup))
 
     async def _safe_context(self, scope, cfg, limit, latest):
@@ -714,10 +736,8 @@ class Engine:
                 (p for p in reversed(direct) if not p.info["poke"]), direct[-1]
             )
             return selected, ("supplement" if selected.replan_depth else selected.info["direct_reason"])
-        candidates = [p for p in batch if not p.info["at_others"]]
-        if not candidates:
-            return None, "talking_to_others"
-        named = [p for p in candidates if p.info["name_hit"] and d["name_mode"] == "smart"]
+        candidates = list(batch)
+        named = [p for p in candidates if self._name_candidate(cfg, p)]
         continuation = any(self._continuation(state, cfg, p) for p in candidates)
         if not named and not d["enabled"]:
             return None, "read_air_disabled"
@@ -758,10 +778,15 @@ class Engine:
                 rows[-d["decision_messages"] :],
                 d["decision_chars"],
                 batch_ids=[p.row["seq"] for p in batch],
+                timing=True,
+                addressing={p.row["seq"]: p.info.get("mention_target", "unknown") for p in batch},
             )
         )
         visible_ids = {message["n"] for message in chat}
-        targets = {p.row["seq"]: p for p in candidates if p.row["seq"] in visible_ids}
+        # A name elsewhere in the batch can't waive the sampling gate for
+        # a separately addressed third-party message.
+        targets = {p.row["seq"]: p for p in candidates if p.row["seq"] in visible_ids
+                   and (ordinary or continuation or not p.info["at_others"])}
         if not targets:
             return None, "no_visible_candidate"
         payload = {
@@ -817,6 +842,13 @@ class Engine:
                 getattr(resp, "completion_text", ""), targets, d["confidence_threshold"],
             )
             target = targets.get(judgment.target)
+            intent = judgment.intent
+            if target:
+                if target.info["at_others"] and intent == "requested":
+                    intent = "joining"
+                if not intent:
+                    intent = "requested" if self._name_candidate(cfg,target) and self._vocative(target.info,cfg) else "joining"
+                target.info["reply_intent"] = intent
             self.log.emit(
                 "DECISION",
                 "model_decision",
@@ -827,6 +859,7 @@ class Engine:
                 confidence=judgment.confidence,
                 turn_id=judgment.target,
                 mode="attention" if continuation else "sampled" if ordinary else "named",
+                intent=intent,
                 input=in_tokens, output=out_tokens, estimated=not bool(in_tokens + out_tokens),
             )
             if not target:
@@ -1055,10 +1088,14 @@ class Engine:
         sticker_turn=sticker_requested(prompt_text)
         focus = focus_text(prompt_text, rows, target.row, ids)
         scene,detail=scene_for(prompt_text,target.scene,target.detail)
+        requested = bool(direct or (target.info.get("reply_intent") == "requested" and not target.info["at_others"]))
+        reply_intent = "requested" if requested else "correction" if target.info.get("reply_intent") == "correction" or scene == "correction" else "joining"
         # An elliptical lookup can inherit the subject from a nearby speaker.
         focus_scene, focus_detail = scene_for(focus)
         if scene in ("casual","banter","question") and focus != prompt_text and focus_scene in ("game","technical"):
-            scene,detail=focus_scene,focus_detail
+            scene=focus_scene
+        if not requested:
+            detail="short"
         target.scene,target.detail=scene,detail
         social=cfg["social"]
         recent_bot=await self.store.call("recent_bot_messages",meta["scope"],social["phrase_window"])
@@ -1092,7 +1129,7 @@ class Engine:
             p.row["explicit"] and p.row["ref"] == current for p in batch
         )
         pending_task = target.info.get("pending_media_task")
-        turn_meta = {**meta, "solicited": allow_media_actions and not sticker_turn and self._media_solicited(meta,target,direct),
+        turn_meta = {**meta, "_public_stats_turn": {}, "solicited": allow_media_actions and not sticker_turn and self._media_solicited(meta,target,direct),
                      "trusted_private": meta["kind"]=="private" and not guest,
                      "available_image_assets": [a["asset_id"] for a in recent_assets if a["type"] == "image"],
                      "media_kind": intent.kind if allow_media_actions else "",
@@ -1162,17 +1199,19 @@ class Engine:
             "session_type": meta["kind"],
             "target_message": target.row["seq"],
             "target_text": prompt_text,
+            "reply_intent": reply_intent,
             "current_speaker": current,
             "participants": known[:15],
             "chat": json.loads(
-                transcript(rows, context_chars, batch_ids=ids)
+                transcript(rows, context_chars, batch_ids=ids, timing=True,
+                           addressing={p.row["seq"]: p.info.get("mention_target", "unknown") for p in batch})
             ),
             "related_memories": mem,
             "style_examples": style,
             "image_descriptions": vision,
         }
         if social["enabled"]:
-            request_data["behavior"]=behavior(social,scene,detail,energy_value(state,social),interested(social,prompt_text),cooldown)
+            request_data["behavior"]=behavior(social,scene,detail,energy_value(state,social),interested(social,prompt_text),cooldown, engagement=reply_intent)
         if negatives:
             request_data["style_counterexamples"] = negatives
         if target.replan_depth:
@@ -1235,8 +1274,7 @@ class Engine:
                 request_data["reviewed_speaker_profile"] = profile
         can_silent = bool(
             social["enabled"] and social["casual_silence"]
-            and meta["kind"] == "group" and not direct and not explicit
-            and not plan.ask and scene in ("casual", "banter")
+            and meta["kind"] == "group" and not requested and not explicit
         )
         target.info["sticker_choices"]={}
         if allow_media_actions and not intent.kind and not intent.inquiry and not media_observations and not guest:
@@ -1260,17 +1298,29 @@ class Engine:
                 "未在本轮加载不等于不会；需要时可发现已授权工具。"
                 "媒体任务必须由本人明确提出；缺主题或素材可通过 plan_media 保存等待，"
                 "等待状态不是已开始或已完成，只有执行器返回的真实结果才能确认。")
+        sys += ("\n以当前连续话题为主；gap_seconds 是可见消息间隔的辅助线索，不是换题硬阈值。"
+                "长间隔后缺乏语义连接不要强行拼接旧话题，明确引用或延续时仍可使用前文。"
+                "time 仅在语境相关时自然体现时段，不主动报时或机械提醒睡觉。"
+                "双方已知的前文不必复述，只补充本轮新增、缺失或需要纠正的部分。"
+                "调用工具只是查证，最终按用户需求选择必要事实，不把工具结果写成完整报告。")
+        if reply_intent != "requested":
+            sys += ("\n本轮是主动参与群聊，不是明确要求完整解答。通常一条短消息、一两句即可，"
+                    "纠错只指出实际需要修正之处，不重述旧答案。"
+                    "如果当前片段缺乏上下文，不自行猜旧主题。")
+        else:
+            sys += ("\n本轮正常响应实际邀请；一般问题先直接说重点，" 
+                    "只有确实需要或被要求细节时才展开，不刻意凑句数或重复总结。")
         if meta["kind"] == "private":
             sys += "\n当前是私聊一对一对话，直接跟对方交流，不要说「发群里」「群里」或称对方为「群友」。"
         if social["enabled"]:
-            sys += "\n" + style_rules(social, scene, detail, session_type=meta["kind"])
+            sys += "\n" + style_rules(social, scene, detail, session_type=meta["kind"], engagement=reply_intent)
         reply_settings = cfg["reply"]
         if reply_settings["split_enabled"] and reply_settings["split_on_newline"] and reply_settings["max_parts"] > 1:
             sys += "\n闲聊中想另发一条时换行，一条能说清就直接发。列表和代码正常排版。"
         if negatives:
             sys += "\nstyle_counterexamples 中 avoid 是不推荐的表达，prefer 仅为方向参考；不要照抄。"
         if can_silent:
-            sys += "\n本轮仅普通闲聊，若不适合接话，可只输出 " + SILENT + "（不要附加任何文字）；查询过工具后仍需作答。"
+            sys += "\n本轮无明确请求，若不适合接话或查证后没有新增有价值的信息，可只输出 " + SILENT + "（不要附加任何文字）；有必要的纠错应清楚说出。"
         if target.info["sticker_choices"]:
             sys += ("\n可选 sticker_candidates 只表示当前会话许可使用的表情包描述，先正常回答。"
                     "仅轻松接梗、表达情绪或明确索要时，确实适合才在完整自然回复最后独立附一个 [[FIYU_STICKER:候选的id]]。"
@@ -1385,7 +1435,7 @@ class Engine:
                               sent=sent, remaining=len(parts) - sent)
             if sent:
                 t = now()
-                if not ordinary or (t >= state.attention_until and not target.info.get("attention_candidate")):
+                if not ordinary or (not target.info["at_others"] and t >= state.attention_until and not target.info.get("attention_candidate")):
                     state.attention_until = t + cfg["decision"]["continuation_seconds"]
                 elif ordinary and target.info.get("attention_candidate"):
                     state.attention_replies += 1
@@ -1438,7 +1488,7 @@ class Engine:
                     if answer:
                         await self._send(own,state,last,answer,cfg,False)
                 return
-        potential_direct = any(self._solicited(state, cfg, p) for p in batch)
+        potential_direct = any(self._solicited(state, cfg, p) or self._name_candidate(cfg,p) for p in batch)
         limit = self._limits(state, cfg, potential_direct)
         if limit:
             self.log.emit("DECISION", limit, scope=scope, status="local_skip")

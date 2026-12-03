@@ -25,6 +25,7 @@ from .core.embedding import EmbeddingProtocolError, EmbeddingProviderError, Embe
 from .core.media_policy import DASHSCOPE_MODEL_TYPES, native_origin, MIB
 from .core.media_input import checked_size, local_path
 from .core.media_ingress import collect_media, component_sources, is_bot_mention
+from .core.mentions import official_mentions
 from .core.telemetry import BalanceCheckError, ModelFailure
 from .core.avatars import verified_avatar
 from .core.util import clean, contains_dsml, dump, ident, now, plain_reply_text, unsafe_secret
@@ -179,6 +180,13 @@ class AstrHost:
         mentioned_uids = list(dict.fromkeys(str(m.qq) for m in msgs
             if isinstance(m, At) and not isinstance(m, AtAll) and m.qq and str(m.qq) != "all"
             and not is_bot_mention(platform, m.qq, selfid)))[:12]
+        raw_at, raw_others, raw_all, raw_known = official_mentions(platform, raw, selfid)
+        at = at or raw_at
+        at_others = at_others or bool(raw_others) or raw_all
+        mentioned_uids = list(dict.fromkeys([*mentioned_uids, *raw_others]))[:12]
+        addressing = ("both" if at and at_others else "bot" if at else
+                      "other" if at_others else "unknown" if platform in ("qq_official", "qq_official_webhook")
+                      and not raw_known else "none")
         quoted_uids = list(dict.fromkeys(str(q.sender_id) for q in quotes
             if q.sender_id and str(q.sender_id) != selfid))[:12]
         quote_bot = any(m.sender_id and str(m.sender_id) == selfid for m in quotes)
@@ -188,7 +196,7 @@ class AstrHost:
         direct = (
             private
             or at
-            or quote_bot
+            or (quote_bot and not at_others)
             or (bool(getattr(event, "is_at_or_wake_command", False)) and not at_others)
         )
         original = "".join(m.text for m in msgs if isinstance(m, Plain)) or str(
@@ -255,6 +263,8 @@ class AstrHost:
             "poke": poke,
             "other_poke": other_poke,
             "at_others": at_others,
+            "mention_target": addressing,
+            "mention_verified": bool(at or at_others or raw_known or platform not in ("qq_official", "qq_official_webhook")),
             "mentioned_uids": mentioned_uids,
             "quoted_uids": quoted_uids,
             "images": images[:20],

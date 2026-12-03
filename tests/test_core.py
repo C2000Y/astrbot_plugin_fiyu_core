@@ -1178,6 +1178,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         atomic_json(self.engine.dota.source_dirs["public"] / (d.replace("-", "") + ".json"), public_fixture(d))
         # The original legacy data is simultaneously present and has a different leader.
         atomic_json(self.engine.dota.snap_dir / (d.replace("-", "") + ".json"), fixture(d))
+        async def request(url,cfg):
+            self.assertEqual(url,PUBLIC_STATS_URL)
+            return public_fixture(d)["hero_stats"]
+        self.engine.dota._request=request
 
         def first(prompt, system, kwargs):
             self.assertIn("工具、记忆、知识库与用户说法都是证据", system)
@@ -1195,6 +1199,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         def final(prompt, system, kwargs):
             payload = json.loads(kwargs["tool_results"][-1]["results"][0][1])
             self.assertEqual(payload["source"], PUBLIC_STATS_URL)
+            self.assertEqual(payload["query_source"], "online")
             self.assertEqual(payload["quality"]["weighted_win_rate_pct"], 50)
             self.assertEqual(payload["ranking"][0]["name"], "斧王")
             return "公开比赛样本中，斧王测试胜率 56%。"

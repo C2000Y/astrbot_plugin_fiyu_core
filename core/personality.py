@@ -80,8 +80,8 @@ def scene_for(text, hint="", detail=""):
     """Rules protect explicit technical/questions even when the small model misclassifies."""
     text = str(text or "")[:3000]
     lower = text.casefold()
-    if re.search(r"代码|报错|错误日志|怎么配置|如何实现|sap\b|abap\b|sql\b|python\b|api\b|\x60{3}|公式|解释一下|详细|步骤", lower):
-        return "technical", "detailed"
+    if re.search(r"代码|报错|错误日志|怎么配置|如何实现|(?<![a-z0-9])(?:sap|abap|sql|python|api)(?![a-z0-9])|\x60{3}|公式|解释一下|详细|步骤", lower):
+        return "technical", "detailed" if re.search(r"详细|步骤|如何实现|解释一下",lower) or (hint=="technical" and detail=="detailed") else "normal"
     if re.match(r"^\s*(不是|不对|等等|等一下|我说的是|纠正|其实)", text):
         return "correction", "normal"
     if re.search(r"胜率|选取率|禁用率|阵容|技能|冷却|伤害|克制|版本|bp\b|英雄.*(谁|哪个)|查一下|帮我查", lower):
@@ -174,12 +174,14 @@ def scene_examples(settings, scene, text, native, cooldown=()):
     return positives, negatives
 
 
-def style_rules(settings, scene, detail, *, session_type="group"):
+def style_rules(settings, scene, detail, *, session_type="group", engagement="requested"):
     if not settings["enabled"]:
         return ""
     common = persona_prompt(settings["style_prompt"])
     partner = "熟悉的朋友一对一私聊" if session_type == "private" else "群里的朋友"
-    if scene in ("casual", "banter") and detail != "detailed":
+    if engagement != "requested":
+        specific = "主动接话只补当前有价值的新内容，通常一条短消息；纠错直接指出需要修正的部分。话题专业不等于需要长篇讲解。"
+    elif scene in ("casual", "banter") and detail != "detailed":
         specific = f"这是日常轻松聊天，像和{partner}随口互动一样自然回应，可短句、附和、带个人偏好；保持真诚鲜活。"
     elif scene in ("game", "question", "technical", "correction"):
         specific = "本轮认真回答实际问题，先给清晰结论与必要依据，准确使用单位和术语；发现理解有误可以坦然纠正。"
@@ -219,10 +221,12 @@ def interested(settings, text):
     return any((n := entity_key(x)) and len(n) >= 2 and n in key for x in settings["interests"])
 
 
-def behavior(settings, scene, detail, energy, interest, cooldown):
+def behavior(settings, scene, detail, energy, interest, cooldown, *, engagement="requested"):
     if not settings["enabled"]:
         return {}
-    if scene == "technical" or detail == "detailed":
+    if engagement != "requested":
+        length = "仅补充有价值的新内容，通常一条短消息；不强制凑字数"
+    elif detail == "detailed":
         length = "按问题完整解释，不硬压缩"
     elif detail == "short" or scene in ("casual", "banter"):
         length = "自然短反应，通常1至30字；无需强行追问" if energy >= 0.35 else "简短即可，可以少说"

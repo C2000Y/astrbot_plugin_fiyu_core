@@ -966,6 +966,7 @@ dialog::backdrop {
   border-top:1px solid var(--line);
   gap: 8px;
 }
+.dialog-actions[hidden],.button[hidden] {display:none;}
 .form-line {
   margin: 12px 0;
 }
