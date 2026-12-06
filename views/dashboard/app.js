@@ -167,7 +167,7 @@ const configFamilies = [
   { key: "persona", label: "人格与表达", sections: ["persona", "social"] },
   { key: "conversation", label: "对话与回复", sections: ["decision", "reply", "interrupt", "sessions"] },
   { key: "memory", label: "记忆与学习", sections: ["memory", "habits", "learning", "research"] },
-  { key: "knowledge", label: "知识与工具", sections: ["tools", "dota"] },
+  { key: "knowledge", label: "知识与工具", sections: ["tools", "web", "dota"] },
   { key: "stickers", label: "表情包", sections: ["stickers"] },
   { key: "system", label: "模型、预算与日志", sections: ["models", "budget", "billing", "logs", "media"] },
 ];
@@ -268,10 +268,15 @@ const configSubblocks = {
                "dedupe_days", "note_days", "recall_count", "recall_chars"] },
   ],
   tools: [
-    { id: "tools_general", title: "工具调度与网页搜索", desc: "控制按场景加载工具与复用 AstrBot 原生网页搜索缓存",
+    { id: "tools_general", title: "工具调度与网页搜索", desc: "控制按场景加载工具、启用公开联网与缓存",
       fields: ["contextual_tools", "web_enabled", "web_cache_minutes"] },
     { id: "tools_kb", title: "文档知识库映射", desc: "为各会话绑定独立的 AstrBot 文档知识库及检索片段数",
       fields: ["kb_enabled", "kb_bindings", "kb_top_k"] },
+  ],
+  web: [
+    {id:"web_sources",title:"联网供应商、配额与密钥来源",desc:"独立开关、额度、超时及密钥复用；真实密钥仅在外部数据维护",fields:["providers","quota_refresh_minutes"]},
+    {id:"web_routes",title:"搜索 / 网页读取优先级",desc:"按场景排序、增删；成功停止，失败有界降级",fields:["routes","legacy_native"]},
+    {id:"web_behavior",title:"等待提示、网络限制与内容清洗",desc:"前台实际请求上限；控制正文、评论及B站图文视觉",fields:["ack_enabled","max_attempts","total_timeout_seconds","body_chars","max_comments","bili_images_enabled","bili_max_images"]},
   ],
   dota: [
     { id: "dota_quota", title: "OpenDota 配额与高分抽样", desc: "所有 OpenDota 请求共用配额；后台每小时目标10场，遇429或缺字段保留缓存并暂停。",
@@ -981,6 +986,11 @@ function mediaTotal(r){
 async function renderExternal(token){
   const s=await get("external_data");
   if(!still(token))return;
+  const webSessions=await refreshSessions().catch(()=>[]);
+  const webScope=webSessions.some(g=>g.scope===state.webProfileScope)?state.webProfileScope:"";
+  state.webProfileScope=webScope;
+  const webStatus=webScope?await get("web/status",{scope:webScope}):s.web;
+  if(!still(token))return;
   const dotaEnabled=s.dota?.state!=="已关闭";
   const actions = s.actions || {};
   const actionRunning = (key) => activeAction(key,actions);
@@ -1081,15 +1091,179 @@ async function renderExternal(token){
     h("p",{class:"help"},"统计、版本资料和公开样本独立校验；常规排位样本按最新已验证补丁统计，Turbo/非排位及未经核验的旧记录排除。列表和回补共用持久接口额度。")
   );
   page.replaceChildren(
+    webExternalPanel(webStatus,webScope,webSessions),
     external,
     panel("外部数据任务",table(["任务","状态","结果","完成时间"],
       Object.entries(actions).filter(([key])=>key.startsWith("dota_")).map(([key,val])=>[
         label(key),statusPill(val.state),h("div",{class:"action-result"},JSON.stringify(val.result||val.exception||val.started||{},null,2)),val.finished||"—"]))),
-    panel("预留数据来源",h("div",{class:"grid-two"},
-      card("Reddit","未接入","后续讨论内容阅读范围与更新规则"),
-      card("哔哩哔哩","未接入","后续讨论 API、视频内容理解及授权")),
-      h("p",{class:"help"},"本页只管理已接入的独立外部数据。")));
+    panel("公开页面解析",h("div",{class:"grid-two"},
+      card("Reddit","按需搜索与读取","正文、评论清洗；不推断评论树关系"),
+      card("哔哩哔哩","视频 / 动态 / 图文","基础信息与深度读取分开，按需观察正文图片")),
+      h("p",{class:"help"},"仅合法公开内容；未取得的字幕、图片或评论不当作已观看。")));
   followRunningActions(actions,token,key=>key.startsWith("dota_"));
+}
+const webProviderNames={tinyfish:"TinyFish",tavily:"Tavily",exa:"Exa",firecrawl:"Firecrawl",baidu:"百度",bilibili:"B 站基础 API"};
+const webRouteNames={search:"通用搜索",reddit_search:"Reddit 搜索",read:"通用网页读取",reddit_read:"Reddit 正文 / 评论",
+  bili_basic:"B 站视频基础",bili_deep:"B 站视频深度",bili_opus:"B 站图文 / 专栏"};
+const webStatusNames={success:"取得有效结果",ok:"已返回",partial:"部分内容",empty:"空结果",disabled:"已关闭",missing_key:"未配置密钥",
+  cooldown:"冷却中",local_limit:"本地限流",quota_threshold:"低于额度阈值",timeout:"超时",connection:"连接失败",
+  rate_limited:"服务端限流",authentication:"鉴权失败",forbidden:"服务拒绝",exhausted:"额度耗尽",origin_restricted:"来源受限",
+  quota_unavailable:"额度查询失败",invalid_response:"响应异常",upstream_error:"上游异常",unconfirmed:"上次状态未确认",
+  not_found:"内容未找到",access_changed:"会话取消或授权变化",turn_limit:"本轮达到请求上限",
+  redirect_unavailable:"短链无法解析",oversize:"响应超限",cancelled:"已取消",
+  saved:"密钥已保存",cleared:"独立密钥已清除",complete:"刷新完成",busy_or_disabled:"进行中或未启用"};
+function webStatusText(v){return webStatusNames[v]||v||"尚未请求";}
+function webExternalPanel(web,scope,sessions){
+  if(!web)return panel("联网查询",h("p",{class:"help"},"暂无联网供应商状态。"));
+  const groups=Array.isArray(sessions)?sessions:(state.sessions||[]);
+  const buttons={};
+  const busyKey=id=>"web:"+scope+":"+id;
+  const actionButton=(p,title,handler,cls="small")=>{
+    const b=btn(title,handler,cls);
+    (buttons[p.id]||=[]).push([b,title]);
+    if(state.asyncBusy[busyKey(p.id)])b.disabled=true;
+    return b;
+  };
+  async function action(provider,body){
+    const key=busyKey(provider);
+    if(state.asyncBusy[key])return;
+    state.asyncBusy[key]=true;
+    for(const [b,title] of buttons[provider]||[]){b.disabled=true;b.textContent=title+"（进行中）";}
+    try {
+      const r=await post("web/action",{provider,scope,...body});
+      const note=(r.result?.results||[]).map(x=>webProviderNames[x.provider]+"："+webStatusText(x.status)).join("；");
+      if(state.tab==="external"&&(state.webProfileScope||"")===scope){
+        delete state.asyncBusy[key];
+        await pageChange("external");
+        notice(note||webStatusText(r.result?.status),"success");
+      }
+    } finally {
+      delete state.asyncBusy[key];
+      for(const [b,title] of buttons[provider]||[]){b.disabled=false;b.textContent=title;}
+    }
+  }
+  function credential(p){
+    const secret=input("",()=>{},"输入新密钥（不回显旧值）","password");
+    secret.autocomplete="new-password";
+    showDialog(p.label+" · 独立 API Key",[
+      h("p",{class:"help"},"单独保存在插件数据目录，不进入配置JSON、预设、日志和模型上下文。自动来源优先使用宿主已配置的密钥；若要强制独立密钥，请在配置中心选择本地。"),
+      line("新密钥",secret)
+    ],async()=>{if(!secret.value.trim())throw Error("请输入密钥");await action(p.id,{action:"set_key",key:secret.value.trim()});secret.value="";},"保存独立密钥",{onClose:()=>{secret.value="";}});
+  }
+  function windows(w){
+    return ["minute","hour","day"].map((k,i)=>{
+      const x=w?.[k];return x?h("div",{class:"help"},["分钟","小时","24小时"][i]+": "+fmt(x.used)+" / "+(x.limit==null?"不限":fmt(x.limit))):null;
+    });
+  }
+  function quota(q){
+    if(!q)return h("span",{class:"muted"},"未知");
+    const basis={provider_snapshot:"服务端快照 / 本地扣除已知用量",manual:"人工维护总量",manual_percent:"人工维护百分比",local_free_windows:"本地免费窗口估算",unknown:"未知"};
+    return h("div",{},q.remaining_percent==null?badge("未知"):badge(Number(q.remaining_percent).toFixed(1)+"%",q.remaining_percent<5?"warn":"good"),
+      h("div",{class:"help"},basis[q.source]||"未知"),
+      q.source==="provider_snapshot"?h("div",{class:"help"},"快照 "+fmt(q.remaining)+" / "+fmt(q.total)+" "+(q.unit||"credits"),
+        q.last_success?h("div",{},"更新 "+dt(q.last_success)):null,
+        q.stale?h("div",{class:"amber"},"快照可能已过期 / 刷新失败"):null,
+        q.unknown_cost_requests? h("div",{},"另有 "+fmt(q.unknown_cost_requests)+" 次费用未知"):null):null,
+      q.source==="manual"?h("small",{class:"help"},fmt(q.remaining)+" / "+fmt(q.total)+"（需手动更新）"):null,
+      q.last_status&&q.last_status!=="ok"?h("div",{class:"help"},webStatusText(q.last_status)):null);
+  }
+  const source={public:"无需密钥",astrbot:"AstrBot 原生配置",local:"独立密钥",missing:"未配置"};
+  return panel("联网查询 · 供应商状态",
+    h("div",{class:"toolbar"},statusPill(web.enabled?"已启用":"已关闭"),
+      selected(scope,[["","默认 AstrBot 配置"],...groups.map(g=>[g.scope,sessionLabel(g)])],v=>{state.webProfileScope=v;pageChange("external");}),
+      btn("搜索与额度配置",()=>goToConfig("web","web_sources"),"small"),btn("场景顺序",()=>goToConfig("web","web_routes"),"small")),
+    h("p",{class:"help"},"免费窗口与服务端实际账户额度分别显示；未知不等于零。失败按场景顺序切换，不重试已发送请求。密钥不回显，本地统计在重启后保留。"),
+    web.credential_error?h("p",{class:"warning"},web.credential_error):null,
+    table(["供应商","凭据 / 状态","本地滚动请求","剩余额度","最近请求 / 已知费用","操作"],(web.providers||[]).map(p=>[
+      h("div",{},h("strong",{},p.label||webProviderNames[p.id]),h("small",{class:"help"},p.enabled?"已启用":"已关闭")),
+      h("div",{},source[p.credential_source]||"未知",h("div",{},statusPill(p.skip_reason?webStatusText(p.skip_reason):"可调用")),p.cooldown_until?h("small",{class:"help"},"至 "+dt(p.cooldown_until)):null),
+      h("div",{},p.id==="tinyfish"?h("strong",{},"搜索"):null,...windows(p.windows),
+        p.fetch?h("div",{},h("strong",{},"读取"),...windows(p.fetch.windows)):null),
+      h("div",{},quota(p.quota),p.fetch?h("div",{class:"help"},"读取：",quota(p.fetch.quota)):null),
+      h("div",{},p.last_request?h("div",{},webStatusText(p.last_request.status)+" · "+fmt(p.last_request.elapsed_ms)+"ms",
+        h("div",{class:"help"},dt(p.last_request.ts))):"尚无请求",
+        (p.costs_24h||[]).map(c=>h("small",{class:"help"},"24小时已知 "+c.total+" "+c.unit))),
+      h("div",{class:"actions"},
+        p.id!=="bilibili"?actionButton(p,"独立密钥",()=>credential(p)):null,
+        p.has_local_key?actionButton(p,"清除",()=>safe(async()=>{if(confirm("清除 "+p.label+" 的独立密钥？宿主配置不受影响。"))await action(p.id,{action:"clear_key"});}),"small danger"):null,
+        p.auto_quota?actionButton(p,"刷新额度",()=>safe(()=>action(p.id,{action:"refresh"}))):null,
+        p.configured&&p.enabled?actionButton(p,"测试查询",()=>safe(async()=>{if(confirm("发起一次真实公开查询（计入对应供应商额度，可能收费）？"))await action(p.id,{action:"probe"});})):null)
+    ])),
+    h("p",{class:"help"},web.legacy_available?"已检测到旧原生搜索供应商；仅未配置受管密钥时才走兼容路径。":"本页状态对应当前所选 AstrBot 配置。独立密钥对所有授权配置可用。"));
+}
+function webProviderEditor(f,value,update,refresh){
+  const current=clone(value||f.default);
+  const set=(id,key,v)=>{
+    current[id]={...current[id],[key]:v};
+    update(clone(current));
+  };
+  const num=(id,key,title,min,max,step=1)=>{
+    const path="web.providers."+id+"."+key;
+    const ctl=h("input",{type:"number",value:current[id][key],min,max,step,
+      oninput:e=>{
+        const v=Number(e.target.value);
+        if(e.target.value===""||!Number.isFinite(v)||v<min||v>max||step===1&&!Number.isInteger(v)){
+          state.invalidJson[path]="数值无效";e.target.setCustomValidity("请输入有效范围内的数字");
+        }else{
+          delete state.invalidJson[path];e.target.setCustomValidity("");set(id,key,v);
+        }
+      }});
+    return line(title,ctl);
+  };
+  const rows=Object.keys(f.default).map(id=>{
+    current[id]={...f.default[id],...current[id]};
+    const p=current[id],tiny=id==="tinyfish",base=id==="bilibili";
+    const quotaChoices=[["unknown","未知 / 只看本地限额"],
+      ...(["tavily","firecrawl"].includes(id)?[["auto","自动查询服务端额度"]]:[]),
+      ["manual","人工维护总量与剩余"],["percent","人工维护剩余百分比"]];
+    return h("details",{class:"web-provider-config",open:tiny?"":undefined},
+      h("summary",{},h("strong",{},webProviderNames[id]),h("span",{class:"help"},base?"公开基础信息":p.enabled?"已启用":"已关闭")),
+      h("div",{class:"web-provider-fields"},
+        check("启用此供应商",p.enabled,v=>set(id,"enabled",v)),
+        base?h("small",{class:"help"},"只调用公开视频基础接口及合法短链 / 正文图片"):
+          line("密钥来源",selected(p.credential_source,[["auto","自动：AstrBot优先"],["astrbot","只使用 AstrBot"],["local","只使用独立密钥"]],v=>set(id,"credential_source",v))),
+        !base?line("额度来源",selected(p.quota_mode,quotaChoices,v=>set(id,"quota_mode",v))):null,
+        !base?num(id,"minimum_remaining_percent","最低剩余百分比",0,100,.1):null,
+        !base?num(id,"manual_total","手动总额度（仅手动模式）",0,1e9,.01):null,
+        !base?num(id,"manual_remaining","手动剩余额度",0,1e9,.01):null,
+        !base?num(id,"manual_percent","手动剩余百分比",0,100,.1):null,
+        num(id,"timeout_seconds","单次超时（秒）",2,60),
+        num(id,"max_results","搜索返回上限",1,10),
+        num(id,"cooldown_seconds","失败冷却（秒）",10,86400),
+        num(id,"minute_limit",tiny?"搜索 / 分钟":"每分钟请求",0,100000),
+        num(id,"hour_limit",tiny?"搜索 / 小时":"每小时请求",0,100000),
+        num(id,"day_limit",tiny?"搜索 / 24小时":"每24小时请求",0,100000),
+        tiny?num(id,"read_minute_limit","读取 / 分钟",0,100000):null,
+        tiny?num(id,"read_hour_limit","读取 / 小时",0,100000):null,
+        tiny?num(id,"read_day_limit","读取 / 24小时",0,100000):null),
+      tiny?h("p",{class:"help"},"免费窗口：搜索 30/min、500/h；读取 150/min、1000/24h。更高值仍受此保守上限限制；不使用付费代理/Agent。"):
+        h("p",{class:"help"},"0 表示不设该本地请求窗口上限；服务端仍可限额。人工额度需自己维护。"));
+  });
+  return h("div",{},h("p",{class:"help"},"独立密钥在学习中心 → 外部数据维护，配置草稿不会保存或回显密钥。搜索与读取合计限流，TinyFish 例外（两个独立窗口）。"),rows);
+}
+function webRouteEditor(f,value,update,refresh){
+  const routes=clone(value||f.default),box=h("div",{class:"web-route-list"});
+  const change=(key,list)=>{routes[key]=list;update(clone(routes));draw();};
+  function draw(){
+    box.replaceChildren(...Object.entries(f.default).map(([key,allowed])=>{
+      const route=routes[key]||[];
+      const add=selected("",[["","添加供应商"],...allowed.filter(id=>!route.includes(id)).map(id=>[id,webProviderNames[id]])]);
+      return h("div",{class:"web-route"},h("div",{class:"toolbar"},h("strong",{},webRouteNames[key]||key),
+        add,btn("添加",()=>{if(add.value&&!route.includes(add.value))change(key,[...route,add.value]);},"small")),
+        route.length?route.map((id,i)=>{
+          const move=(delta)=>{
+            const items=route.slice(),j=i+delta;
+            if(j>=0&&j<items.length){[items[i],items[j]]=[items[j],items[i]];change(key,items);}
+          };
+          const up=btn("↑",()=>move(-1),"small"),down=btn("↓",()=>move(1),"small");
+          up.title="提高 "+webProviderNames[id]+" 优先级";down.title="降低 "+webProviderNames[id]+" 优先级";
+          up.disabled=i===0;down.disabled=i===route.length-1;
+          return h("div",{class:"web-route-item"},badge(String(i+1)),h("span",{class:"grow"},webProviderNames[id]),up,down,
+            btn("移除",()=>change(key,route.filter(x=>x!==id)),"small danger"));
+        }):h("p",{class:"help"},"此场景无供应商（不发请求）。"));
+    }));
+  }
+  draw();return box;
 }
 function markDirty() {
   state.dirty = true;
@@ -1722,6 +1896,8 @@ function fieldControl(group, f, parent = null, refresh = drawConfig) {
     return e;
   }
   if(f.widget==="billing_accounts")return billingEditor(val,update,path);
+  if(f.widget==="web_providers")return webProviderEditor(f,val,update,refresh);
+  if(f.widget==="web_routes")return webRouteEditor(f,val,update,refresh);
   if(group.key==="budget"&&f.key==="module_call_limits")return moduleLimitsControl(f,val,update,path);
   if(["pricing","embedding_limits","rank_labels","skill_aliases","skill_slots","examples","negative_examples"].includes(f.key)&&!parent)
     return keyedRowsEditor(path,val,update,f.key);
@@ -1866,7 +2042,7 @@ function helpTip(description) {
 }
 function fieldRow(group, f, parent = null, refresh) {
   const path = fieldPath(group, f, parent);
-  const wide = ["kb_bindings","group_labels","relay_groups","billing_accounts"].includes(f.widget)||
+  const wide = ["kb_bindings","group_labels","relay_groups","billing_accounts","web_providers","web_routes"].includes(f.widget)||
     ["pricing","embedding_limits","skill_aliases","skill_slots","examples","negative_examples"].includes(f.key);
   return h("div", {class:"field" + (wide ? " wide" : ""), "data-field": path},
     h("div", {},
@@ -3680,7 +3856,9 @@ async function renderLearning(token) {
     r.meaning,
     h("div", {}, r.example),
     h("div",{},`${Number(r.confidence).toFixed(2)} · ${r.count} 次`,
-      h("small",{class:"help"},r.verified_batches?`学习价值 ${Number(r.learning_value).toFixed(2)} · 独立证据 ${r.verified_batches} 批`:"旧版 / 手动记录")),
+      h("small",{class:"help"},r.verified_batches?`学习价值 ${Number(r.learning_value).toFixed(2)} · 独立证据 ${r.verified_batches} 批`:"旧版 / 手动记录"),
+      r.evidence_kind?h("small",{class:"help",title:r.learning_reason||""},({group_specific:"群特有含义",recurring_meme:"重复群梗",distinctive_pattern:"独特句式",domain_ambiguous:"领域消歧"})[r.evidence_kind]||r.evidence_kind,
+        r.verified_v2_batches?" · 新规则 "+r.verified_v2_batches+" 批":""):null),
     badge(
       r.status,
       r.status === "approved"
@@ -3709,7 +3887,7 @@ async function renderLearning(token) {
       h(
         "p",
         { class: "help" },
-        "优先学习群独有含义与重复群梗；置信度和学习价值独立。新记录需真实证据，自动审批需独立批次支持。已审核的旧记录保留。",
+        "通用缩写、公开游戏别称不因出现就收录。单次必须是真实释义；其余需不同上下文的实质线索，自动审批还需独立批次。已审核旧记录保留。",
       ),
       h(
         "div",
@@ -3990,6 +4168,7 @@ async function renderLogs(token) {
         "LEARNING",
         "TOKEN",
         "TOOL",
+        "WEB",
         "VISION",
         "MEDIA",
         "DOTA",
@@ -4159,6 +4338,11 @@ async function renderStickers(token){
         h("p",{},"标签："+(x.tags||[]).join("、")),
         h("p",{class:"help"},"来源："+scopeName(x.scope)+" · "+x.persona),
         h("p",{},"评分理由："+x.reason),
+        x.rating?.dimensions?table(["维度","得分"],[["反应 / 回复",x.rating.dimensions.reaction+" / 30"],
+          ["复用性",x.rating.dimensions.reuse+" / 30"],["梗或情绪",x.rating.dimensions.humor+" / 20"],
+          ["清晰度",x.rating.dimensions.clarity+" / 10"],["人格群偏好",x.rating.dimensions.preference+" / 10"]]):null,
+        x.rating?.scenarios?.length?h("div",{},h("strong",{},"适用场景"),h("ul",{},x.rating.scenarios.map(v=>h("li",{},v)))):null,
+        !x.rating?.dimensions?h("p",{class:"help"},"旧版或手动评分，未提供五维结果。可按需重新评分，锁定状态不变。"):null,
         h("small",{class:"help"},"评分版本："+x.version+" · "+dt(x.scored)+" · 收录 "+dt(x.created))],null);
     });
   }
@@ -4203,7 +4387,8 @@ async function renderStickers(token){
         h("div",{class:"help"},(x.tags||[]).join(" · ")||"无标签"),
         h("div",{class:"help"},scopeName(x.scope)+" · "+x.persona),
         h("div",{class:"help"},dt(x.created)+" · "+(Number(x.size||0)/1024).toFixed(1)+" KB"),
-        h("div",{class:"toolbar"},x.locked?badge("锁定","warn"):null,statusPill(x.available&&x.authorized&&x.suitable?"可用":"不可用/待确认")),
+        h("div",{class:"toolbar"},x.locked?badge("锁定","warn"):null,statusPill(x.available&&x.authorized&&x.suitable?"可用":"不可用/待确认"),
+          badge(x.rating?.dimensions?"评分 v2":x.version==="manual"?"手动":"旧版评分")),
         h("p",{class:"sticker-reason",title:x.reason},x.reason||"无评分说明"),
         h("div",{class:"actions"},btn(x.locked?"解锁":"锁定",()=>safe(()=>action(x,x.locked?"unlock":"lock")),"small"),rescore,
           btn("删除",()=>remove(x),"small danger"))));

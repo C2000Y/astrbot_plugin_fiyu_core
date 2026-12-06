@@ -14,6 +14,7 @@ from .clock import Clock, parse_offset, offset_label
 from .billing import BillingError, validate_accounts, legacy_account
 from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
+from .web_config import ROUTES as WEB_ROUTES, provider_defaults, validate_web
 from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
 
 
@@ -792,7 +793,7 @@ SCHEMA = [
                 False,
                 "默认人工审核；自动批准仍需独立批次证据及高学习价值。",
             ),
-            field("strictness", "表达学习严格程度", "strict", "严格仅收录群独有含义与反复出现的梗；标准允许有辨识度的领域简称；宽松仍排除通用词。", choices=["strict", "standard", "relaxed"]),
+            field("strictness", "表达学习严格程度", "strict", "所有档均排除通用词与单条未释义用法；严格要求更充分的本群消歧证据，单条仅限真实释义。", choices=["strict", "standard", "relaxed"]),
             field("max_new_per_batch", "每批新增候选上限", 3, "无合格表达时不新增。", low=1, high=12),
             field("min_evidence_batches", "自动批准最少独立证据批数", 2, "重复证据不自动改写人工批准/拒绝的记录。", low=2, high=10),
             field(
@@ -850,18 +851,35 @@ SCHEMA = [
             ),
             field(
                 "web_enabled",
-                "复用 AstrBot 原生网页搜索",
+                "启用公开联网查询",
                 True,
-                "在 AstrBot 当前配置文件开启、配置搜索服务，由肥鱼按需调用。不会接入系统 Shell、任意 URL 抓取或其他高权限工具。",
+                "前台按需查询公开资料。联网供应商、顺序、额度在联网查询区配置；不使用登录态或高权限工具。",
             ),
             field(
                 "web_cache_minutes",
-                "公开搜索缓存（分钟）",
+                "公开搜索与网页读取缓存（分钟）",
                 15,
                 "同作用域同关键词短时复用。0=关闭缓存。",
                 low=0,
                 high=120,
             ),
+        ],
+    },
+    {
+        "key": "web",
+        "label": "联网查询",
+        "fields": [
+            field("providers", "供应商与额度", provider_defaults(), "各自启用、密钥来源、剩余额度阈值、限流及超时。密钥在外部数据页单独维护。", widget="web_providers"),
+            field("routes", "场景优先级", WEB_ROUTES, "按实际场景独立排列；从上到下顺序尝试，充分即停止，移除即禁用该场景的供应商。", widget="web_routes"),
+            field("legacy_native", "兼容旧版 AstrBot 原生搜索", True, "只在未配置任何受管搜索密钥、旧原生供应商不属于五家适配时使用；受管链失败不切换到原生。"),
+            field("ack_enabled", "明确求助时联网前提前应答", True, "仅在首次实际联网前提示一次，缓存命中及普通接话不发；不调用模型生成提示。"),
+            field("max_attempts", "每轮实际联网请求上限", 5, "搜索、读取、合法短链跳转及图片读取共享上限；不重试已发出的失败请求。", low=1, high=12),
+            field("total_timeout_seconds", "每轮联网总耗时上限（秒）", 42, "包含各供应商尝试与等待提示，累计计时，不按供应商重新计时。", low=5, high=120),
+            field("quota_refresh_minutes", "自动额度刷新间隔（分钟）", 60, "支持真实额度接口的供应商在后台检查；失败保留上次值。0 仅手动。", low=0, high=1440),
+            field("body_chars", "每篇网页正文字符上限", 6500, "网页工具只返回经过清洗的公开内容，另受工具结果总长度限制。", low=500, high=18000),
+            field("max_comments", "最多可辨识评论数", 10, "只返回可取得的评论，不能视作完整评论区。", low=0, high=30),
+            field("bili_images_enabled", "B 站正文图片按需视觉理解", False, "仅从已读取正文中选少量真实公开图片，复用视觉模型及预算；不自动下载所有图片。"),
+            field("bili_max_images", "每轮 B 站图片观察上限", 2, "不包括头像、推荐视频、广告等。", low=1, high=4),
         ],
     },
     {
@@ -1614,6 +1632,7 @@ def validate(raw: Any) -> dict:
                     raise ConfigError(f"会话覆盖 {section}.{key} 无效")
     try:
         cfg["logs"]["timezone_offset"] = offset_label(parse_offset(cfg["logs"]["timezone_offset"]))
+        validate_web(cfg["web"])
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     if len(dump(cfg)) > 200000:

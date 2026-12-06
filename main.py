@@ -116,6 +116,8 @@ class FiyuCore(Star):
         endpoints = {
             "overview": (self.api_overview, "GET"),
             "external_data": (self.api_external_data, "GET"),
+            "web/status": (self.api_web_status, "GET"),
+            "web/action": (self.api_web_action, "POST"),
             "config": (self.api_config, "GET"),
             "config/defaults": (self.api_defaults, "GET"),
             "config/validate": (self.api_validate_config, "POST"),
@@ -201,6 +203,58 @@ class FiyuCore(Star):
         if not self.ready():
             return fail("插件未就绪",503)
         return json_response(await self.engine.external_data())
+
+    async def _web_profile(self,scope):
+        if not scope:
+            return None
+        session=await self.engine.store.call("get_session",scope)
+        if not session:
+            raise ValueError("会话不存在")
+        return session["umo"]
+
+    async def api_web_status(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            umo=await self._web_profile(self.q("scope"))
+            return json_response(await asyncio.to_thread(self.engine.web.status,self.engine.config.snapshot(),umo))
+        except ValueError as exc:
+            return fail(exc)
+
+    async def api_web_action(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        from .core.web_config import PROVIDERS
+        try:
+            body=await self.body()
+            action=body.get("action")
+            provider=body.get("provider")
+            scope=body.get("scope","")
+            if not isinstance(scope,str) or len(scope)>100:
+                return fail("会话参数无效")
+            if provider not in PROVIDERS:
+                return fail("未知联网供应商")
+            umo=await self._web_profile(scope)
+            service=self.engine.web
+            cfg=self.engine.config.snapshot()
+            if action in ("set_key","clear_key"):
+                value=body.get("key") if action=="set_key" else ""
+                if action=="set_key" and (not isinstance(value,str) or not value.strip()):
+                    return fail("请输入非空密钥")
+                await asyncio.to_thread(service.credentials.set,provider,value)
+                result={"status":"saved" if value else "cleared"}
+            elif action=="refresh":
+                result=await service.refresh(cfg,provider=provider,umo=umo,force=True)
+            elif action=="probe":
+                result=await service.probe(cfg,provider,umo)
+            else:
+                return fail("未知联网管理操作")
+            return json_response({"ok":True,"result":result,
+                "web":await asyncio.to_thread(service.status,self.engine.config.snapshot(),umo)})
+        except (ValueError,TypeError):
+            return fail("联网管理参数无效或独立密钥文件存在问题")
+        except OSError:
+            return fail("联网管理保存失败，请检查数据目录权限",500)
 
     async def api_presets(self):
         if not self.ready():

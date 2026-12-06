@@ -52,6 +52,8 @@ from .tool_contracts import DeferredAction
 from .media_jobs import MediaJobs
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
+from .web import WebService, WebTurn
+from .web_content import links_from_text, kind_for, public_url
 from .util import (
     clean,
     contains_dsml,
@@ -102,6 +104,7 @@ class TurnControl:
     replan_depth: int = 0
     action: str = ""
     event: asyncio.Event = field(default_factory=asyncio.Event)
+    web_turn: WebTurn | None = None
 
 
 @dataclass
@@ -109,6 +112,7 @@ class SessionState:
     pending: deque = field(default_factory=deque)
     images: deque = field(default_factory=lambda: deque(maxlen=50))
     media: deque = field(default_factory=lambda: deque(maxlen=12))
+    web_links: deque = field(default_factory=lambda: deque(maxlen=40))
     worker: asyncio.Task | None = None
     last_arrival: float = 0
     last_reply: float = 0
@@ -159,9 +163,10 @@ class Engine:
         self._dota = None
         self.research = ResearchService(self.store,self.config,self.log,self.gateway,self._get_dota)
         self.relay = RelayService(self.store,self.config,self.log,self.gateway,self.host)
+        self.web = WebService(root,host,self.store,self.config,self.log,self.gateway)
         self.tools = ToolRouter(
             host, self.store, self.memory, self._get_dota, self.log, self.config, self.research,
-            actions=self.media_actions, image_inspector=self._inspect_images,
+            actions=self.media_actions, image_inspector=self._inspect_images,web=self.web,
         )
         self.reply_service = ReplyService(
             host, self.store, self.config, self.gateway, self.tools, self.log,
@@ -444,6 +449,14 @@ class Engine:
             return
         if row.get("blocked"):
             return
+        if not denied and cfg["tools"]["web_enabled"] and trusted_features(meta,cfg):
+            # Only safe canonical references, kept in the same session's bounded
+            # recent index. The ordinary transcript still redacts URLs.
+            supplied=info.get("web_links")
+            if supplied is None:
+                supplied=links_from_text(info.get("original",""))
+            for url in list(dict.fromkeys(u for raw in supplied if (u:=public_url(raw))))[:8]:
+                state.web_links.append({"message":row["seq"],"uid":row["uid"],"ts":row["ts"],"url":url})
         if meta["kind"] == "group" and not denied and has_signal(row):
             state.traffic.record(time.monotonic(), row["uid"])
         await self.store.call("event_count", scope, "received")
@@ -639,6 +652,8 @@ class Engine:
             turn.event.set()
             pending.replan_depth=turn.replan_depth+1
             pending.replan_parent=turn.seq
+            if turn.web_turn is not None:
+                pending.info["_web_turn"]=turn.web_turn
             self.log.emit("INTERRUPT","supplement",scope=pending.row["scope"])
             return "supplement"
         return ""
@@ -1106,6 +1121,17 @@ class Engine:
         deny = {p["ref"] for p in people if p["blocked"] or p["uid"] in cfg["access"]["blocked_users"]}
         related = list(dict.fromkeys(ref for values in links.values() for ref in values if ref not in deny))
         guest = not trusted_features(meta,cfg)
+        blocked_uids={p["uid"] for p in people if p["blocked"]}|set(cfg["access"]["blocked_users"])
+        visible_ids={r["seq"] for r in rows}|set(ids)
+        share_index=[]
+        if not guest and cfg["tools"]["web_enabled"]:
+            for entry in state.web_links:
+                if (entry["uid"] not in blocked_uids and entry["message"] in visible_ids
+                    and entry["message"]<=target.row["seq"] and
+                    (entry["message"] in ids or 0<=target.row["ts"]-entry["ts"]<=180)):
+                    if not any(s["url"]==entry["url"] for s in share_index):
+                        share_index.append({"message":entry["message"],"url":entry["url"],"kind":kind_for(entry["url"])})
+            share_index=share_index[-8:]
         mem = "" if guest else await self.memory.auto_context(meta, cfg, current, prompt_text, related_refs=related)
         style = "" if guest else await self.memory.style_context(
             meta["scope"], cfg, focus[-1000:], cooldown, scene=scene
@@ -1140,6 +1166,22 @@ class Engine:
                      "media_followup": intent.followup if allow_media_actions else False,
                      "media_user_text": request_text(target.info, cfg),
                      "media_pending_request": pending_task.request if pending_task else ""}
+        if not guest and cfg["tools"]["web_enabled"]:
+            turn_meta["_web_turn"]=target.info.setdefault("_web_turn",WebTurn())
+            if state.turn:
+                state.turn.web_turn=turn_meta["_web_turn"]
+            turn_meta["_web_live"]=lambda: self.running and not self._interrupted(state)
+            turn_meta["_web_stop_event"]=state.turn.event if state.turn else None
+            turn_meta["shared_links"]=[s["url"] for s in share_index]
+            if requested and not sticker_turn:
+                async def web_ack():
+                    recent=[str(r["text"]) for r in recent_bot[-8:]]
+                    choices=["我查一下","我去看看","等我确认下","等等，我找一下","我看看资料"]
+                    choices=[s for s in choices if not any(p.casefold() in s.casefold() for p in cooldown)
+                             and s not in recent]
+                    if choices:
+                        await self._send(meta,state,target,choices[0],cfg,False,status_ack=True)
+                turn_meta["_web_before_request"]=web_ack
         if direct or intent.kind or intent.inquiry:
             supported = getattr(self.host, "media_supported", lambda *_: False)
             blocked = {p["uid"] for p in people if p["blocked"]} | set(cfg["access"]["blocked_users"])
@@ -1210,6 +1252,9 @@ class Engine:
             "style_examples": style,
             "image_descriptions": vision,
         }
+        if share_index:
+            request_data["shared_links"]=share_index
+            request_data["web_notice"]="分享索引中的 URL 尚未读取。只有当前问题确实需要了解其内容时调用 read_web；不要凭链接假装看过。"
         if social["enabled"]:
             request_data["behavior"]=behavior(social,scene,detail,energy_value(state,social),interested(social,prompt_text),cooldown, engagement=reply_intent)
         if negatives:
@@ -1258,6 +1303,8 @@ class Engine:
         specs = self.tools.specs(turn_meta, cfg, explicit)
         aliases = self.dota.aliases if cfg["dota"]["enabled"] else {}
         plan = ToolPlan(specs, cfg, focus, prompt_text, scene, direct, aliases)
+        if share_index and "web" in plan.available:
+            plan.selected.add("web")
         if "media" in plan.available and (intent.kind or direct and any(s["name"]=="plan_media" for s in specs)):
             plan.selected.add("media")
         request_data["available_tool_categories"] = [plan.labels.get(g, g) for g in sorted(plan.available)]
@@ -1333,12 +1380,13 @@ class Engine:
         )
         return await self.reply_service.run(turn, lambda: self.running and not self._interrupted(state))
 
-    async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False, interruption=None):
+    async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False, interruption=None, status_ack=False):
         r = cfg["reply"]
         signal = interruption if interruption is not None else (state.turn.event if state.turn else None)
         def cancelled():
             return bool(signal and signal.is_set())
-        target.info["reply_complete"]=False
+        if not status_ack:
+            target.info["reply_complete"]=False
         content = plain_reply_text(extract_choice(text,())[0] if model_reply else text)
         if model_reply and contains_dsml(content):
             self.log.emit("REPLY", "tool_protocol_blocked_at_send", "WARNING",
@@ -1423,7 +1471,8 @@ class Engine:
                           part=i + 1, exception=type(exc).__name__)
         finally:
             sent = len(accepted)
-            target.info["reply_complete"]=bool(sent==len(parts) and status=="complete")
+            if not status_ack:
+                target.info["reply_complete"]=bool(sent==len(parts) and status=="complete")
             self.log.emit("REPLY", "submitted_to_adapter" if sent else "submission_stopped",
                           scope=scope, turn_id=turn_id, planned=len(parts), parts=sent,
                           part_chars=[len(p) for p in parts], status=status,
@@ -1433,7 +1482,9 @@ class Engine:
             if status == "interrupted":
                 self.log.emit("INTERRUPT", "unsent_cancelled", scope=scope, turn_id=turn_id,
                               sent=sent, remaining=len(parts) - sent)
-            if sent:
+            if sent and status_ack:
+                self.log.emit("WEB","ack_submitted",scope=scope,turn_id=turn_id,parts=sent)
+            if sent and not status_ack:
                 t = now()
                 if not ordinary or (not target.info["at_others"] and t >= state.attention_until and not target.info.get("attention_candidate")):
                     state.attention_until = t + cfg["decision"]["continuation_seconds"]
@@ -2154,6 +2205,10 @@ class Engine:
                         self.start_action("dota_public_collect", automatic=True)
                     if self.balance_due(cfg):
                         self.start_action("balance_check", automatic=True)
+                    if (cfg["tools"]["web_enabled"] and cfg["web"]["quota_refresh_minutes"]
+                        and not self.web.refresh_lock.locked() and not self.gateway.waiting_foreground
+                        and not any(s.pending or (s.worker and not s.worker.done()) for s in self.states.values())):
+                        self.spawn(self.web.refresh(cfg),"web_quota")
             except Exception as e:
                 self.log.emit(
                     "CORE", "external_loop_error", "WARNING", exception=type(e).__name__
@@ -2269,7 +2324,8 @@ class Engine:
             "dota_knowledge":await self.dota.knowledge.status() if d["enabled"] else {"state":"已关闭"},
             "dota_samples":await self.dota.matches.status() if d["enabled"] else [],
             "dota_public":self.dota.public_samples.status(d) if d["enabled"] else {},
-            "opendota_quota":await asyncio.to_thread(self.dota.quota.status,d) if d["enabled"] else {}}
+            "opendota_quota":await asyncio.to_thread(self.dota.quota.status,d) if d["enabled"] else {},
+            "web":await asyncio.to_thread(self.web.status,cfg)}
 
     @engine_clock
     async def overview(self,include_external=True):

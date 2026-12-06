@@ -1196,6 +1196,17 @@ dialog::backdrop {
 .billing-account-status > small {grid-column:1/-1;}
 .billing-overview {margin-bottom:12px;}
 .queue-details {margin:8px 0;}
+.web-provider-config {border:1px solid var(--border,#34465a);border-radius:8px;padding:10px;margin:8px 0;}
+.web-provider-config summary {cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.web-provider-config summary::before {content:"▸";color:var(--muted,#9caec6);}
+.web-provider-config[open] summary::before {content:"▾";}
+.web-provider-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:9px;margin:12px 0;}
+.web-provider-fields input,.web-provider-fields select {max-width:100%;min-width:0;}
+.web-route-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:10px;}
+.web-route {border:1px solid var(--border,#34465a);border-radius:8px;padding:10px;min-width:0;}
+.web-route .toolbar {flex-wrap:wrap;}
+.web-route-item {display:flex;align-items:center;gap:5px;margin:5px 0;padding:6px;background:rgba(128,155,190,.06);border-radius:6px;}
+.web-route-item .grow {flex:1;min-width:70px;}
 .timezone-notice {color:var(--warn);margin:4px 0;}
 .json-editor {min-height:210px;max-height:60vh;}
 .module-config-body .config-subblock:first-child {margin-top:6px;}

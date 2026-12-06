@@ -119,6 +119,12 @@ CREATE TABLE IF NOT EXISTS style_evidence_messages (
  style_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
  PRIMARY KEY(style_id,message_id), FOREIGN KEY(style_id) REFERENCES styles(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS style_verified_v2 (
+ style_id INTEGER NOT NULL, signature TEXT NOT NULL, reason TEXT NOT NULL,
+ explicit_definition INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(style_id,signature),
+ FOREIGN KEY(style_id,signature) REFERENCES style_batch_evidence(style_id,signature) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS style_versions (
  version_id INTEGER PRIMARY KEY AUTOINCREMENT, style_id INTEGER NOT NULL,
  saved REAL NOT NULL, snapshot TEXT NOT NULL,
@@ -2005,6 +2011,14 @@ class Store:
                 # Legacy/manual import keeps previously documented semantics.
                 status = "approved" if auto and min_batches is None and s["confidence"] >= 0.92 else "pending"
                 norm = entity_key(s["pattern"])
+                if min_batches is not None:
+                    sources=sorted(set(s.get("source_ids",[])) & set(ids))
+                    if not sources:
+                        continue
+                    verified=db.execute("SELECT seq FROM messages WHERE scope=? AND bot=0 AND seq IN ("+
+                        ",".join("?" for _ in sources)+")",(scope,*sources)).fetchall()
+                    if len(verified)!=len(sources):
+                        continue
                 old = db.execute("SELECT * FROM styles WHERE scope=? AND kind=? AND norm=?",
                                  (scope,s["kind"],norm)).fetchone()
                 db.execute(
@@ -2035,18 +2049,21 @@ class Store:
                     continue
                 # STYLE-01: Repeated identical message text must not accumulate duplicate batches.
                 src_texts = [
-                    entity_key(r[0]) for r in db.execute(
+                    re.sub(r"\d+","#",entity_key(r[0]))[:1200] for r in db.execute(
                         "SELECT text FROM messages WHERE seq IN (" + ",".join("?" for _ in sources) + ")",
                         sources,
                     )
                 ]
                 prev_texts = {
-                    entity_key(r[0]) for r in db.execute(
+                    re.sub(r"\d+","#",entity_key(r[0]))[:1200] for r in db.execute(
                         "SELECT m.text FROM style_evidence_messages e JOIN messages m ON m.seq=e.message_id WHERE e.style_id=?",
                         (item["id"],),
                     )
                 }
-                if src_texts and all(t in prev_texts for t in src_texts if t):
+                from difflib import SequenceMatcher
+                if src_texts and all(t in prev_texts or any(len(t)>=7 and len(old)>=7 and
+                    SequenceMatcher(None,t,old,autojunk=False).ratio()>=.90 for old in prev_texts)
+                    for t in src_texts if t):
                     continue
                 signature = hashlib.sha256(dump(sources).encode()).hexdigest()
                 inserted = db.execute("""INSERT OR IGNORE INTO style_batch_evidence
@@ -2055,11 +2072,16 @@ class Store:
                 if inserted:
                     db.executemany("INSERT INTO style_evidence_messages VALUES(?,?)",
                                    ((item["id"],seq) for seq in sources))
+                    if s.get("verified_version")==2:
+                        db.execute("INSERT OR IGNORE INTO style_verified_v2 VALUES(?,?,?,?)",
+                            (item["id"],signature,clean(s.get("learning_reason"),240),int(bool(s.get("explicit_definition")))))
                 if inserted and old:
                     db.execute("UPDATE styles SET count=count+1,updated=? WHERE id=?", (now(),item["id"]))
                 # Require independent supporting batches and consistent meaning;
                 # don't overwrite an administrator's rejection or approval.
-                evidence = db.execute("SELECT * FROM style_batch_evidence WHERE style_id=?", (item["id"],)).fetchall()
+                evidence = db.execute("""SELECT e.* FROM style_batch_evidence e
+                    JOIN style_verified_v2 v ON v.style_id=e.style_id AND v.signature=e.signature
+                    WHERE e.style_id=?""", (item["id"],)).fetchall()
                 if (auto and item["status"]=="pending" and len(evidence)>=min_batches
                     and all(e["confidence"]>=0.92 and e["value"]>=0.85 and normalized(e["meaning"])==normalized(item["meaning"]) for e in evidence)):
                     db.execute("UPDATE styles SET status='approved',revision=revision+1 WHERE id=? AND status='pending'", (item["id"],))
@@ -2084,7 +2106,10 @@ class Store:
                 for r in db.execute(
                     """SELECT styles.*,
                     (SELECT MAX(e.value) FROM style_batch_evidence e WHERE e.style_id=styles.id) learning_value,
-                    (SELECT COUNT(*) FROM style_batch_evidence e WHERE e.style_id=styles.id) verified_batches FROM styles"""
+                    (SELECT COUNT(*) FROM style_batch_evidence e WHERE e.style_id=styles.id) verified_batches,
+                    (SELECT COUNT(*) FROM style_verified_v2 v WHERE v.style_id=styles.id) verified_v2_batches,
+                    (SELECT v.reason FROM style_verified_v2 v WHERE v.style_id=styles.id ORDER BY v.rowid DESC LIMIT 1) learning_reason,
+                    (SELECT e.evidence_kind FROM style_batch_evidence e WHERE e.style_id=styles.id ORDER BY e.rowid DESC LIMIT 1) evidence_kind FROM styles"""
                     + where
                     + " ORDER BY updated DESC LIMIT ? OFFSET ?",
                     (*args, limit, offset),

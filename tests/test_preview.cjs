@@ -13,13 +13,17 @@ const ctx=vm.createContext({window,document,localStorage:{getItem:k=>storage.get
 vm.runInContext(script,ctx);
 (async()=>{
   const bridge=window.AstrBotPluginView;
-  const c=await bridge.apiGet("config");assert.equal(c.version,"0.3.10");
+  const c=await bridge.apiGet("config");assert.equal(c.version,"0.3.11");
   c.config.decision.attention_cooldown_seconds=44;
   const saved=await bridge.apiPost("config/save",{revision:c.revision,config:c.config});
   assert.equal(saved.config.decision.attention_cooldown_seconds,44);
   await bridge.apiPost("ui/preferences",{key:"config_view",value:"flow"});
   assert.equal((await bridge.apiGet("config")).ui_preferences.config_view,"flow");
   assert.ok((await bridge.apiGet("users/identities")).items.length>0);
+  const web=await bridge.apiGet("external_data");
+  assert.equal(web.web.providers.length,6);
+  assert.equal(web.web.providers[0].id,"tinyfish");
+  await assert.rejects(bridge.apiPost("web/action",{provider:"tinyfish",action:"set_key",key:"synthetic"}),/离线预览不会接收密钥/);
   await assert.rejects(bridge.apiPost("relay/send",{}),/离线预览不会执行/);
   console.log("Standalone preview embeds production assets and uses isolated mock data only.");
 })().catch(e=>{console.error(e);process.exitCode=1;});

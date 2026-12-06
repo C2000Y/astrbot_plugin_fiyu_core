@@ -155,7 +155,9 @@ class Engine038Tests(IsolatedAsyncioTestCase):
         self.host.image_file=AsyncMock(return_value=str(path))
         await self.engine.history.capture_image(self.host,m["scope"],pic,self.engine.config.snapshot())
         path.unlink()
-        self.host.responses.append(json.dumps(rating(90)))
+        self.host.responses.append(json.dumps(dict(rating(90),purpose="reaction",
+            dimensions={"reaction":28,"reuse":28,"humor":18,"clarity":8,"preference":8},
+            scenarios=["朋友说了个笑话后用笑哭的反应回复"])))
         await self.engine.stickers.collect_one(m,pic,{"system":"喜欢可爱"})
         await self.engine.stickers.collect_one(m,pic,{"system":"喜欢可爱"})
         self.assertEqual(len(self.host.calls),1)

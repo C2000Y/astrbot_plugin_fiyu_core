@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 
 import jsonschema
 
@@ -13,7 +12,8 @@ from .chat_history import ChatHistory
 from .vision import image_irrelevant
 from .opendota_quota import request_scope
 from .tool_contracts import DeferredAction
-from .util import clean, dump, now, unsafe_secret
+from .util import clean, dump, unsafe_secret
+from .web_content import fit_web_payload
 
 
 def prop(desc, kind="string", **kwargs):
@@ -75,7 +75,7 @@ OFFSET = prop("从第几条继续（从0开始，使用上次返回的 next_offs
 
 
 class ToolRouter:
-    def __init__(self, host, store, memory, dota, log, config, research=None, actions=None, image_inspector=None):
+    def __init__(self, host, store, memory, dota, log, config, research=None, actions=None, image_inspector=None, web=None):
         self.host, self.store, self.memory, self._dota, self.log, self.config = (
             host,
             store,
@@ -84,7 +84,7 @@ class ToolRouter:
             log,
             config,
         )
-        self.web_cache = OrderedDict()
+        self.web = web
         self.research = research
         self.actions = actions
         self.image_inspector = image_inspector
@@ -363,15 +363,25 @@ class ToolRouter:
                     ),
                 ]
             )
-        if cfg["tools"]["web_enabled"]:
+        if cfg["tools"]["web_enabled"] and self.web:
             specs.append(
                 tool(
                     "search_web",
-                    "按需搜索公开网页或近期信息。禁止向公开搜索服务提交聊天隐私、用户 ID、密钥、非公开业务信息。",
-                    {"query": QUERY},
+                    "按需搜索公开网页或近期信息。由已配置的供应商有界降级。优先使用足够的摘要；需要全文才读网页。禁止提交聊天隐私、用户ID、密钥、非公开业务信息。",
+                    {"query": QUERY, "site": prop("auto=自动，reddit=仅 Reddit，general=通用", enum=["auto","reddit","general"])},
                     ("query",),
                 )
             )
+            specs.append(tool("read_web",
+                "读取当前会话实际分享或本轮 search_web 返回的公开 URL/BV。B站视频默认基础信息；确需置顶评论、普通评论用 comments/full，图文用 full/images。未获取的视频、字幕和评论不得猜测。禁止登录、内网、带凭据的链接。",
+                {"url":prop("已分享/搜索结果的 URL 或已分享的 BV 号",maxLength=2048,minLength=1),
+                 "mode":prop("auto=自动；basic=基础；body=正文；comments=评论；images=正文图片列表；full=尽可能完整",
+                     enum=["auto","basic","body","comments","images","full"])},("url",)))
+            if cfg["web"]["bili_images_enabled"] and cfg["reply"]["image_enabled"] and cfg["models"]["vision_provider"]:
+                specs.append(tool("inspect_web_images",
+                    "仅在确需看 B 站图文画面时观察 read_web 实际取得的正文图片编号。不能传 URL、头像、推荐或任意文件；视觉模型按真实读取的图片描述。",
+                    {"image_ids":{"type":"array","items":{"type":"string","pattern":"^webimg-[a-f0-9]{16}$"},
+                        "minItems":1,"maxItems":cfg["web"]["bili_max_images"],"uniqueItems":True}},("image_ids",)))
         available_images = meta.get("available_image_assets") or ()
         if (self.image_inspector and (available_images or cfg["persona"]["history_enabled"]) and cfg["reply"]["image_enabled"]
                 and cfg["models"]["vision_provider"] and not image_irrelevant(meta.get("media_user_text", ""))):
@@ -493,20 +503,11 @@ class ToolRouter:
                 focus=args.get("focus", ""),
             )
         if name == "search_web":
-            query = args["query"].strip()
-            if unsafe_secret(query):
-                return {"error": "拒绝将敏感标识提供给搜索服务"}
-            key = (meta["scope"], query.casefold())
-            ttl = cfg["tools"]["web_cache_minutes"] * 60
-            old = self.web_cache.get(key)
-            if ttl and old and now() - old[0] < ttl:
-                return old[1]
-            data = await self.host.web_search(event, query)
-            if ttl:
-                self.web_cache[key] = (now(), data)
-                while len(self.web_cache) > 100:
-                    self.web_cache.popitem(last=False)
-            return data
+            return await self.web.search(meta,cfg,event,args["query"],args.get("site","auto"))
+        if name == "read_web":
+            return await self.web.read(meta,cfg,args["url"],args.get("mode","auto"))
+        if name == "inspect_web_images":
+            return await self.web.inspect_images(meta,cfg,args["image_ids"])
         return {"error": "该工具不可用"}
 
     async def expand(self, plan, ready, args, meta, current, batch):
@@ -565,14 +566,19 @@ class ToolRouter:
                     return await self._call(name, args, meta, live, event, current, batch)
             data = await asyncio.wait_for(
                 invoke(),
-                timeout=6 * live["dota"]["network_timeout"] + 8
+                timeout=live["web"]["total_timeout_seconds"]+5 + (
+                    live["models"]["vision_timeout_seconds"] if name=="inspect_web_images" else 0)
+                if name in ("search_web","read_web","inspect_web_images")
+                else 6 * live["dota"]["network_timeout"] + 8
                 if name in ("query_dota_patch", "query_dota_pro_matches", "query_dota_item_builds")
                 else 2 * live["dota"]["network_timeout"] + 8
                 if name in ("query_dota_hero", "query_dota_item", "search_dota_mechanics")
                 else 32,
             )
             maximum = cfg["reply"]["tool_result_chars"]
-            if name == "search_chat_history" and isinstance(data, dict):
+            if name in ("search_web","read_web","inspect_web_images") and isinstance(data,dict):
+                result=dump(fit_web_payload(data,maximum))
+            elif name == "search_chat_history" and isinstance(data, dict):
                 # Keep complete JSON and the cursor for any rows omitted by the result budget.
                 while len(dump(data)) > maximum and data.get("messages"):
                     removed = data["messages"].pop(0)

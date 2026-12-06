@@ -88,6 +88,13 @@ const bridge={
     if(p==="sessions")return {items:[session]};
     if(p==="users/identities")return {items:[copy(person)],ui_preferences:{...prefs},instance_id:"instance-fixture"};
     if(p==="memories")return {items:[]};
+    if(p==="external_data"||p==="web/status"){
+      const web={enabled:true,providers:[{id:"tinyfish",label:"TinyFish",enabled:true,configured:true,
+        credential_source:"local",has_local_key:true,windows:{minute:{used:1,limit:30},hour:{used:10,limit:500}},
+        quota:{source:"local_free_windows",remaining_percent:96.7},fetch:{windows:{day:{used:2,limit:1000}},
+          quota:{source:"local_free_windows",remaining_percent:99.8}}}]};
+      return p==="external_data"?{dota:{state:"已关闭"},actions:{},web}:web;
+    }
     if(p==="overview")return {version:"0.3.9",mode:"active",today:"2026-12-03",totals:{},usage:{tokens:500},
       chat_history:{days:7,assets:1,bytes:3,cap_mb:512,records:[{scope:"scope",kind:"group",records:18,oldest:1796140000}]},
       billing_accounts:[{id:"one",name:"测试余额",enabled:true,state:status==="done"?"正常":"未检查",
@@ -287,6 +294,27 @@ async function main(){
   assert.match(css,/#dialogBody\s*\{[^}]*overflow:auto/);
   assert.match(css,/#dialogTop\s*\{[^}]*flex:0 0 auto/);
   assert.match(css,/\.memory-filter-row\s*\{[^}]*2fr\)[^}]*1fr\)[^}]*1fr\)/);
+  // v0.3.11: the same real schema and draft back both web editors.
+  await ui.pageChange("config");
+  ui.state.editMode="form";ui.state.configCategory="knowledge";ui.state.configSearch="";ui.state.activeSubblock="";ui.drawConfig();
+  const routes=field(p,"web.routes"), general=one(routes,n=>n.className==="web-route"&&n.textContent.includes("通用搜索"));
+  assert.ok(general&&field(p,"web.providers"));
+  const firstRoute=one(general,n=>n.className==="web-route-item");
+  assert.ok(firstRoute.textContent.includes("TinyFish"));
+  button(firstRoute,"↓").fire("click");
+  assert.equal(ui.state.draft.web.routes.search[0],"tavily");
+  assert.equal(ui.currentConfig().web.routes.search[1],"tinyfish");
+  ui.state.editMode="flow";ui.drawConfig();
+  await one(p,n=>n.classList.contains("flow-node")&&n.textContent.includes("知识查询")).fire("click");
+  assert.ok(field(body,"web.routes"));
+  const modalRoute=one(field(body,"web.routes"),n=>n.className==="web-route-item");
+  assert.ok(modalRoute.textContent.includes("Tavily"));
+  ui.closeDialog();
+  ui.state.dirty=false;
+  await ui.pageChange("external");
+  assert.ok(p.textContent.includes("TinyFish")&&p.textContent.includes("本地免费窗口估算"));
+  assert.ok(p.textContent.includes("独立密钥")&&p.textContent.includes("读取"));
   console.log("v0.3.9 dashboard: structured validation, lazy flow and modal draft, prefs, scoped suggestions, JSON, active persona, cards, archive stats and async task terminal states passed.");
+  console.log("v0.3.11 dashboard: web route ordering, form/flow draft and quota/source view passed.");
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

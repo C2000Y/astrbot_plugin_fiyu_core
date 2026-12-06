@@ -28,6 +28,7 @@ from .core.media_ingress import collect_media, component_sources, is_bot_mention
 from .core.mentions import official_mentions
 from .core.telemetry import BalanceCheckError, ModelFailure
 from .core.avatars import verified_avatar
+from .core.web_content import card_links, links_from_text
 from .core.util import clean, contains_dsml, dump, ident, now, plain_reply_text, unsafe_secret
 
 
@@ -203,6 +204,17 @@ class AstrHost:
             event.message_str or ""
         )
         text = str(event.message_str or "").strip()
+        share_links = []
+        for component in msgs[:24]:
+            if isinstance(component, Plain):
+                share_links.extend(links_from_text(component.text))
+            else:
+                share_links.extend(card_links(component))
+        if not msgs:
+            share_links.extend(links_from_text(original))
+        share_links = list(dict.fromkeys(share_links))[:8]
+        if share_links and not text:
+            text = "[分享链接]"
         for q in quotes[:2]:
             qt = clean(getattr(q, "message_str", None) or getattr(q, "text", None), 500)
             if qt:
@@ -250,6 +262,7 @@ class AstrHost:
             "ext_id": ext_id,
             "text": text.strip(),
             "original": original.strip(),
+            "web_links": share_links,
             "directed": direct,
             "direct_reason": "poke"
             if poke
@@ -508,6 +521,26 @@ class AstrHost:
                 for x in result["results"]
             ]
         }
+
+    def web_credentials(self, umo=None):
+        """Reuse configured credentials for this actual AstrBot profile.
+
+        The values remain internal to the service adapter; the Dashboard
+        receives only configured/source flags, never these keys.
+        """
+        p = self.context.get_config(umo=umo).get("provider_settings", {})
+        return {
+            "tavily": p.get("websearch_tavily_key", []),
+            "firecrawl": p.get("websearch_firecrawl_key", []),
+            "exa": p.get("websearch_exa_key", []),
+            "baidu": p.get("websearch_baidu_app_builder_key", ""),
+        }
+
+    def web_legacy_provider(self, umo=None):
+        p = self.context.get_config(umo=umo).get("provider_settings", {})
+        selected=p.get("websearch_provider")
+        return selected if p.get("web_search") and selected in SEARCH_TOOLS and selected not in (
+            "tavily","firecrawl","exa","baidu_ai_search") else ""
 
     async def web_search(self, event, query):
         from astrbot.core.astr_agent_context import (
