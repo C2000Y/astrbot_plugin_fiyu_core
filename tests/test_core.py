@@ -1531,8 +1531,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.host.responses.extend([
             tool_response("one", ("search_knowledge", {"source": "dota", "query": "远古野"}),
                           ("search_dota_mechanics", {"kind": "hero_ability", "damage_type": "physical"})),
-            tool_response("two", ("search_web", {"query": "test-a"}), ("search_web", {"query": "test-b"})),
-            tool_response("three", ("search_web", {"query": "test-c"}), ("search_web", {"query": "test-d"})),
+            tool_response("two", ("search_knowledge", {"source":"dota","query": "test-a"}),
+                          ("search_knowledge", {"source":"dota","query": "test-b"})),
+            tool_response("three", ("search_knowledge", {"source":"dota","query": "test-c"}),
+                          ("search_knowledge", {"source":"dota","query": "test-d"})),
             RAW_DSML,
             "查了几种资料，暂时没核实到准确金币数。",
         ])
@@ -1541,7 +1543,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                                              location="alice", kind="private"))
             await self.idle()
         self.assertEqual([name for name, _ in executed],
-                         ["search_knowledge", "search_dota_mechanics"] + ["search_web"] * 4)
+                         ["search_knowledge", "search_dota_mechanics"] + ["search_knowledge"] * 4)
         self.assertEqual(len(self.host.calls), 5)
         self.assertTrue(all(c["tools"] for c in self.host.calls[:3]))
         self.assertEqual([c["tools"] for c in self.host.calls[3:]], [[], []])
@@ -1577,7 +1579,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.host.calls), 3)
         self.assertEqual(self.host.calls[0]["tools"], self.host.calls[1]["tools"])
         self.assertIn(TOOL_RETRY_RULES, self.host.calls[1]["system"])
-        self.assertEqual([text for _, text in self.host.sent], ["我查一下","查到了测试资料。"])
+        self.assertEqual([text for _, text in self.host.sent], ["查到了测试资料。"])
         self.assertFalse(any(contains_dsml(r["text"]) for r in self.engine.store.recent_bot_messages(metadata()["scope"])))
 
     async def test_only_one_protocol_recovery_for_whole_turn(self):
@@ -1593,9 +1595,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.web_calls, ["public fixture query"])
         self.assertEqual(len(self.host.calls), 3)
         self.assertEqual(self.host.calls[-1]["tools"], [])
-        self.assertEqual(len(self.host.sent), 2)
-        self.assertEqual(self.host.sent[0][1],"我查一下")
-        self.assertIn(self.host.sent[1][1], self.engine.config.snapshot()["reply"]["failure_replies"])
+        self.assertEqual(len(self.host.sent), 1)
+        self.assertIn(self.host.sent[0][1], self.engine.config.snapshot()["reply"]["failure_replies"])
         errors = [r for r in self.engine.log.recent if r["code"] == "tool_protocol_error"]
         self.assertEqual([r["retry"] for r in errors], [True, False])
 
@@ -1636,7 +1637,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         await self.idle()
         self.assertEqual(len(self.host.calls), 2)
         self.assertEqual(self.host.web_calls, ["actual structured request"])
-        self.assertEqual([text for _, text in self.host.sent], ["我查一下","返回了测试资料。"])
+        self.assertEqual([text for _, text in self.host.sent], ["返回了测试资料。"])
         self.assertTrue(any(r["code"] == "tool_protocol_text_discarded" for r in self.engine.log.recent))
 
     async def test_protocol_recovery_obeys_module_budget(self):

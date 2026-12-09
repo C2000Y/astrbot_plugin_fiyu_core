@@ -31,6 +31,7 @@
   const web=()=>({enabled:config.tools.web_enabled,routes:config.web.routes,profile:"default",providers:
     Object.entries(config.web.providers).map(([id,p])=>({
       id,label:providerNames[id],enabled:p.enabled,configured:id!=="baidu",
+      connection:!p.enabled?"disabled":id==="baidu"?"untested":"connected",requests_24h:28,average_ms:800,
       credential_source:id==="bilibili"?"public":id==="tinyfish"?"local":id==="baidu"?"missing":"astrbot",
       has_local_key:id==="tinyfish",auto_quota:["tavily","firecrawl"].includes(id)&&p.quota_mode==="auto",
       skip_reason:!p.enabled?"disabled":id==="baidu"?"missing_key":"",
@@ -75,11 +76,20 @@
       if(body.revision!==String(revision))throw Error("模拟配置版本冲突");
       config=copy(body.config);revision++;return dto();
     }
+    if(path==="web/provider/save"){
+      if(body.revision!==String(revision))throw Error("模拟配置版本冲突");
+      const provider=config.web.providers[body.provider];
+      if(!provider)throw Error("未知供应商");
+      Object.assign(provider,body.changes);revision++;
+      return {ok:true,provider:copy(provider),revision:String(revision),backups:[]};
+    }
     if(path==="action"&&body.name==="balance_check"){
       action={id:"preview-balance",name:"balance_check",state:"running"};return {ok:true,accepted:true,action:copy(action)};
     }
     if(path==="web/action"&&body.action==="refresh")
       return {ok:true,result:{status:"complete",results:[{provider:body.provider,status:"ok"}]},web:web()};
+    if(path==="web/action"&&body.action==="probe")
+      return {ok:true,result:{status:"success"},web:web()};
     if(path==="web/action")throw Error("离线预览不会接收密钥或发起真实联网请求。");
     throw Error("离线预览不会执行此操作："+path);
   };

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -20,7 +21,7 @@ import aiohttp
 
 from .access import allowed, trusted_features
 from .util import atomic_json, clean, dump, now, read_json, stamp, unsafe_secret
-from .web_config import AUTO_QUOTA, LABELS, PROVIDERS, limits_for
+from .web_config import AUTO_QUOTA, EXA_TYPES, LABELS, PROVIDERS, limits_for, valid_quota_url
 from .web_content import (BLOCKED_PAGE, bili_link, cost_fields, image_url, kind_for, links_from_text,
                           missing_fields, normalize_read, normalize_search, plain,
                           public_url, sufficient)
@@ -133,9 +134,12 @@ def provider_request(provider, operation, value, key, limit=6):
             return "GET","https://api.tavily.com/usage",auth,None,None
     if provider=="exa":
         auth={"x-api-key":key}
-        if operation=="search":
+        if operation=="search" or operation.startswith("search:"):
+            search_type=operation.partition(":")[2] or "auto"
+            if search_type not in EXA_TYPES:
+                raise WebFailure("unsupported")
             return "POST","https://api.exa.ai/search",auth,None,{"query":value,
-                "type":"auto","numResults":limit,"contents":{"highlights":True}}
+                "type":search_type,"numResults":limit,"contents":{"highlights":True}}
         if operation=="read":
             return "POST","https://api.exa.ai/contents",auth,None,{"urls":[url],"text":True}
     if provider=="firecrawl":
@@ -197,9 +201,17 @@ class WebTransport:
                 raise WebFailure("unsupported")
             method,url,headers,params,body="GET",value,{},None,None
         elif operation=="image":
-            if not image_url(value) or image_url(value)!=value:
+            original=image_url(value)
+            if not original or value not in (original, original+"@1024w.webp"):
                 raise WebFailure("unsupported")
             method,url,headers,params,body="GET",value,{},None,None
+        elif operation=="quota_custom":
+            url,auth=value
+            if not valid_quota_url(provider,url):
+                raise WebFailure("unsupported")
+            api_key=auth=="api_key" or auth=="native" and provider in ("exa","tinyfish")
+            headers={"X-API-Key":key} if api_key else {"Authorization":"Bearer "+key}
+            method,params,body="GET",None,None
         else:
             method,url,headers,params,body=provider_request(provider,operation,value,key,limit)
         resolver=PublicResolver()
@@ -220,7 +232,7 @@ class WebTransport:
                     if not known_public:
                         await asyncio.wait_for(resolver.resolve(origin.hostname,443),min(3,timeout))
                 async with session.request(method,url,headers={"Accept":"application/json",
-                        "User-Agent":"Fiyu-Core/0.3.11",**headers},params=params,json=body,
+                        "User-Agent":"Fiyu-Core/0.3.12",**headers},params=params,json=body,
                         allow_redirects=False) as response:
                     status=response.status
                     if operation=="redirect":
@@ -282,6 +294,33 @@ def actual_balance(provider,payload):
     raise WebFailure("quota_unavailable")
 
 
+def custom_balance(settings,payload):
+    def count(field):
+        path=settings[field]
+        if not path:
+            return None
+        node=payload
+        for part in path.split("."):
+            node=node.get(part) if isinstance(node,dict) else None
+        if type(node) not in (int,float) or not 0<=node<=10**12 or int(node)!=node:
+            raise WebFailure("quota_unavailable")
+        return int(node)
+    total=count("quota_total_path")
+    used=count("quota_used_path")
+    remaining=count("quota_remaining_path")
+    if total is None or used is None and remaining is None:
+        raise WebFailure("quota_unavailable")
+    if remaining is None:
+        remaining=max(0,total-used)
+    return {"total":total,"remaining":remaining,"unit":"requests","basis":"供应商实际次数"}
+
+
+def quota_account(account,p):
+    if p.get("quota_url"):
+        return fingerprint(account,dump({k:v for k,v in p.items() if k.startswith("quota_") and k!="quota_interval"}))
+    return account
+
+
 class WebLedger:
     """Small persistent request counters; neither searches nor keys are stored."""
     def __init__(self,root):
@@ -298,6 +337,10 @@ class WebLedger:
                 CREATE TABLE IF NOT EXISTS web_balances(
                     provider TEXT,account TEXT,payload TEXT,last_success REAL NOT NULL,
                     last_attempt REAL NOT NULL,status TEXT NOT NULL,
+                    PRIMARY KEY(provider,account));
+                CREATE TABLE IF NOT EXISTS web_manual_counts(
+                    provider TEXT NOT NULL,account TEXT NOT NULL,settings TEXT NOT NULL,
+                    period_start REAL NOT NULL,remaining REAL NOT NULL,used INTEGER NOT NULL,
                     PRIMARY KEY(provider,account));
             """)
             # Prior in-flight requests were possibly charged; count them, but
@@ -324,17 +367,38 @@ class WebLedger:
                 "remaining_percent":max(0,round((limit-used)*100/limit,2)) if limit else None}
         return windows
 
+    def _manual_balance(self,db,provider,account,p,ts):
+        total=p["manual_total"]
+        initial=min(total,p["manual_remaining"])
+        period=p.get("manual_reset_days",0)*86400
+        signature=dump([float(total),float(initial),period])
+        row=db.execute("SELECT * FROM web_manual_counts WHERE provider=? AND account=?",
+                       (provider,account)).fetchone()
+        if not row or row["settings"]!=signature:
+            start,base,used=ts,initial,0
+        elif period and ts>=row["period_start"]+period:
+            start=row["period_start"]+int((ts-row["period_start"])//period)*period
+            base,used=total,0
+        else:
+            return row["remaining"],row["used"],row["period_start"]+period if period else None
+        db.execute("INSERT OR REPLACE INTO web_manual_counts VALUES(?,?,?,?,?,?)",
+                   (provider,account,signature,start,base,used))
+        return base,used,start+period if period else None
+
     def _balance(self,db,provider,account,p,refresh,windows,ts):
         mode=p["quota_mode"]
         result={"source":"unknown","remaining_percent":None}
         if mode=="manual":
-            total=p["manual_total"]; remaining=p["manual_remaining"]
+            total=p["manual_total"]
+            base,used,reset_at=self._manual_balance(db,provider,account,p,ts)
+            remaining=max(0,base-used)
             result={"source":"manual","total":total,"remaining":remaining,
-                    "remaining_percent":max(0,min(100,remaining*100/total))}
+                    "remaining_percent":max(0,min(100,remaining*100/total)),
+                    "used":used,"reset_at":reset_at,"unit":"requests","estimated":True}
         elif mode=="percent":
             result={"source":"manual_percent","remaining_percent":p["manual_percent"]}
-        elif mode=="auto" and provider in AUTO_QUOTA:
-            row=db.execute("SELECT * FROM web_balances WHERE provider=? AND account=?",(provider,account)).fetchone()
+        elif mode=="auto":
+            row=db.execute("SELECT * FROM web_balances WHERE provider=? AND account=?",(provider,quota_account(account,p))).fetchone()
             if row:
                 result.update(last_attempt=row["last_attempt"],last_status=row["status"])
                 if row["last_success"]:
@@ -346,6 +410,9 @@ class WebLedger:
                         count(CASE WHEN units IS NULL THEN 1 END) FROM web_requests
                         WHERE provider=? AND account=? AND ts>? AND operation IN ('search','read')""",
                         (provider,account,row["last_success"])).fetchone()
+                    if value["unit"]=="requests":
+                        post=db.execute("""SELECT count(*),0 FROM web_requests WHERE provider=? AND account=?
+                            AND ts>=? AND operation IN ('search','read')""",(provider,account,row["last_success"])).fetchone()
                     estimated=max(0,remaining-post[0])
                     def percentage(pool):
                         left=max(0,pool["remaining"]-post[0])
@@ -353,8 +420,10 @@ class WebLedger:
                     pct=min(percentage(pool) for pool in value.get("limits",[value]))
                     result.update(value,source="provider_snapshot",last_success=row["last_success"],
                         estimated_remaining=estimated,remaining_percent=round(pct,2),
-                        since_snapshot_credits=post[0],unknown_cost_requests=post[1],
-                        stale=bool(row["status"]!="ok" or (refresh and ts-row["last_success"]>refresh*120)))
+                        since_snapshot_credits=post[0] if value["unit"]=="credits" else 0,
+                        since_snapshot_requests=post[0] if value["unit"]=="requests" else 0,
+                        unknown_cost_requests=post[1],
+                        stale=bool(row["status"]!="ok" or (refresh and ts-row["last_success"]>(p.get("quota_interval",refresh)*120))))
         local=[v["remaining_percent"] for v in windows.values() if v["remaining_percent"] is not None]
         if provider=="tinyfish" and local:
             local_pct=min(local)
@@ -364,11 +433,9 @@ class WebLedger:
                 result["local_free_remaining_percent"]=local_pct
         return result
 
-    def _state(self,db,provider,account,p,operation,refresh,ts):
+    def _state(self,db,provider,account,p,operation,refresh,ts,*,activity=False):
         windows=self._windows(db,provider,account,p,operation,ts)
         quota=self._balance(db,provider,account,p,refresh,windows,ts)
-        last=db.execute("""SELECT status,ts,elapsed_ms,operation,units,unit FROM web_requests
-            WHERE provider=? AND account=? AND operation!='quota' ORDER BY id DESC LIMIT 1""",(provider,account)).fetchone()
         until=db.execute("SELECT coalesce(max(cooldown_until),0) FROM web_requests WHERE provider=? AND account=? AND ts>?",
             (provider,account,ts-86400*2)).fetchone()[0]
         reason=""
@@ -383,15 +450,32 @@ class WebLedger:
             reason="quota_threshold"
         elif quota.get("local_free_remaining_percent",100)<p["minimum_remaining_percent"]:
             reason="quota_threshold"
+        result={"windows":windows,"quota":quota,"cooldown_until":until if until>ts else None,
+                "skip_reason":reason}
+        if not activity:
+            return result
+        last=db.execute("""SELECT status,ts,elapsed_ms,operation,units,unit FROM web_requests
+            WHERE provider=? AND account=? AND operation!='quota' AND status!='pending'
+            ORDER BY id DESC LIMIT 1""",(provider,account)).fetchone()
         costs=[{"unit":row[0],"total":round(row[1],6)} for row in db.execute(
             """SELECT unit,sum(units) FROM web_requests WHERE provider=? AND account=?
                 AND ts>? AND units IS NOT NULL AND unit!='' GROUP BY unit""",(provider,account,ts-86400))]
-        return {"windows":windows,"quota":quota,"cooldown_until":until if until>ts else None,
-            "last_request":dict(last) if last else None,"costs_24h":costs,"skip_reason":reason}
+        connection="disabled" if not p["enabled"] else "untested"
+        if p["enabled"] and last and ts-last["ts"]<=86400:
+            if last["status"] in ("success","ok","partial","empty","origin_restricted"):
+                connection="connected"
+            elif last["status"] not in ("pending","cancelled","unconfirmed","access_changed"):
+                connection="failed"
+        count,average=db.execute("""SELECT count(*),avg(elapsed_ms) FROM web_requests
+            WHERE provider=? AND account=? AND ts>=? AND operation!='quota' AND status!='pending'""",
+            (provider,account,ts-86400)).fetchone()
+        return {**result,
+            "connection":connection,"requests_24h":count,"average_ms":round(average) if average is not None else None,
+            "last_request":dict(last) if last else None,"costs_24h":costs}
 
     def status(self,provider,account,p,operation,refresh):
         with self.lock,self.db() as db:
-            return self._state(db,provider,account,p,operation,refresh,now())
+            return self._state(db,provider,account,p,operation,refresh,now(),activity=True)
 
     def reserve(self,provider,account,p,operation,refresh):
         ts=now()
@@ -402,6 +486,9 @@ class WebLedger:
                 return None,state["skip_reason"]
             ident=db.execute("INSERT INTO web_requests(provider,account,operation,ts,status) VALUES(?,?,?,?,?)",
                 (provider,account,operation,ts,"pending")).lastrowid
+            if p["quota_mode"]=="manual" and operation in ("search","read"):
+                db.execute("UPDATE web_manual_counts SET used=used+1 WHERE provider=? AND account=?",
+                           (provider,account))
             return ident,""
 
     def finish(self,ident,status,elapsed,units=None,unit="",cooldown=0):
@@ -415,6 +502,11 @@ class WebLedger:
 
     def cancel_reservation(self,ident):
         with self.lock,self.db() as db:
+            row=db.execute("SELECT * FROM web_requests WHERE id=? AND status='pending'",(ident,)).fetchone()
+            if row and row["operation"] in ("search","read"):
+                db.execute("""UPDATE web_manual_counts SET used=max(0,used-1)
+                    WHERE provider=? AND account=? AND period_start<=?""",
+                    (row["provider"],row["account"],row["ts"]))
             db.execute("DELETE FROM web_requests WHERE id=? AND status='pending'",(ident,))
 
     def refresh_due(self,provider,account,minutes,force=False):
@@ -440,6 +532,14 @@ class WebTurn:
     attempts:int=0
     started:float=0
     ack_sent:bool=False
+    ack_task:asyncio.Task|None=None
+    first_request:float=0
+    query_depth:int=0
+    limits:dict=field(default_factory=dict)
+    searches:int=0
+    reads:int=0
+    helper_calls:int=0
+    reserve_read:bool=False
     links:set[str]=field(default_factory=set)
     images:dict=field(default_factory=dict)
     image_observations:dict=field(default_factory=dict)
@@ -449,7 +549,12 @@ class WebTurn:
     lock:asyncio.Lock=field(default_factory=asyncio.Lock)
 
     def remaining(self,settings):
-        return max(0,settings["total_timeout_seconds"]-(time.monotonic()-self.started if self.started else 0))
+        maximum=min(settings["total_timeout_seconds"],self.limits.get("seconds",120))
+        return max(0,maximum-(time.monotonic()-self.started if self.started else 0))
+
+    def remaining_requests(self,settings,operation=None):
+        limit=min(settings["max_attempts"],self.limits.get("requests",12))
+        return limit-self.attempts-int(operation=="search" and self.reserve_read)
 
 
 class WebService:
@@ -492,7 +597,8 @@ class WebService:
 
     def _cache_key(self,meta,cfg,keys,scene,value,mode):
         settings=cfg["web"]
-        version=fingerprint("config",dump([settings["routes"][scene],settings["providers"],
+        routes=settings["routes"] if scene=="read_coverage" else settings["routes"][scene]
+        version=fingerprint("config",dump([routes,settings["providers"],
                           settings["body_chars"],settings["max_comments"],
                           {p:fingerprint(p,k)+s for p,(k,s) in keys.items()}]))
         return meta["scope"],scene,value,mode,version
@@ -519,15 +625,49 @@ class WebService:
             return False
         if not state.started:
             state.started=time.monotonic()
-        if not state.ack_sent:
+        callback=meta.get("_web_before_request")
+        if callback and not state.ack_sent and cfg["web"]["ack_enabled"]:
             state.ack_sent=True
-            callback=meta.get("_web_before_request")
-            if callback and self.config.snapshot()["web"]["ack_enabled"]:
-                try:
-                    await asyncio.wait_for(callback(),min(4,max(.1,state.remaining(cfg["web"]))))
-                except asyncio.TimeoutError:
-                    pass
+            try:
+                await asyncio.wait_for(callback(),min(4,max(.1,state.remaining(cfg["web"]))))
+            except asyncio.TimeoutError:
+                pass
         return await self.authorized(meta)
+
+    @asynccontextmanager
+    async def query(self,meta):
+        state=self.turn(meta)
+        state.query_depth+=1
+        try:
+            yield state
+        finally:
+            state.query_depth-=1
+            if state.query_depth==0 and state.ack_task:
+                state.ack_task.cancel()
+                await asyncio.gather(state.ack_task,return_exceptions=True)
+                state.ack_task=None
+
+    def _start_wait_notice(self,meta,state,cfg):
+        if not state.first_request:
+            state.first_request=time.monotonic()
+        callback=meta.get("_web_wait_notice")
+        if (not callback or not state.query_depth or state.ack_sent or state.ack_task
+                or not cfg["web"]["ack_enabled"] or not cfg["web"]["ack_texts"]):
+            return
+
+        async def notify():
+            await asyncio.sleep(max(0,cfg["web"]["ack_seconds"]-(time.monotonic()-state.first_request)))
+            if await self.authorized(meta) and self.config.snapshot()["web"]["ack_enabled"]:
+                state.ack_sent=True
+                await asyncio.wait_for(callback(),4)
+
+        state.ack_task=asyncio.create_task(notify())
+
+    def _request(self,provider,operation,value,key,timeout,p,limit=None):
+        actual=operation
+        if provider=="exa" and operation=="search" and p.get("search_type","auto")!="auto":
+            actual="search:"+p["search_type"]
+        return self.transport.request(provider,actual,value,key,timeout,limit or p["max_results"])
 
     @staticmethod
     async def _wait_request(coro,timeout,stop):
@@ -555,7 +695,7 @@ class WebService:
         state.last_request_id=None
         if not await self.authorized(meta):
             return None,"access_changed"
-        if state.attempts>=settings["max_attempts"] or state.remaining(settings)<=.2:
+        if state.remaining_requests(settings,operation)<=0 or state.remaining(settings)<=.2:
             return None,"turn_limit"
         if provider=="legacy":
             if not settings["legacy_native"] or operation!="search":
@@ -593,17 +733,18 @@ class WebService:
                 status="disabled"
                 return None,status
             remaining=state.remaining(current["web"])
-            if remaining<=.1 or state.attempts>=current["web"]["max_attempts"]:
+            if remaining<=.1 or state.remaining_requests(current["web"],operation)<=0:
                 status="turn_limit"
                 return None,status
             state.attempts+=1
             sent=True
+            self._start_wait_notice(meta,state,current)
             state.last_request_id=ident
             timeout=min(remaining,p["timeout_seconds"])
             if provider=="legacy":
                 request=self.host.web_search(event,value)
             else:
-                request=self.transport.request(provider,operation,value,key,timeout,p["max_results"])
+                request=self._request(provider,operation,value,key,timeout,p)
             payload=await self._wait_request(request,timeout,meta.get("_web_stop_event"))
             if not await self.authorized(meta):
                 status="access_changed"
@@ -664,7 +805,12 @@ class WebService:
                 return {"error":"会话已停用"}
             memo=("search",query.casefold(),site)
             if memo not in state.memo:
-                state.memo[memo]=await self._search(meta,cfg,event,query,site,state)
+                prior=state.searches
+                result=await self._search(meta,cfg,event,query,site,state)
+                if any(x.get("status")=="access_changed" for x in result.get("attempts",[])):
+                    state.searches=prior
+                    return result
+                state.memo[memo]=result
             return copy.deepcopy(state.memo[memo])
 
     async def _search(self,meta,cfg,event,query,site,state):
@@ -679,6 +825,9 @@ class WebService:
             state.links.update(cached.get("links",[]))
             self.log.emit("WEB","cache_hit",scope=meta["scope"],task="search")
             return cached
+        if state.searches>=state.limits.get("searches",12):
+            return {"error":"本轮搜索上限已到","results":[]}
+        state.searches+=1
         path=settings["routes"][scene]
         traces=[]
         if reddit and "site:reddit.com" not in query.lower():
@@ -786,7 +935,12 @@ class WebService:
                 return {"error":"会话已停用"}
             memo=("read",canonical,mode)
             if memo not in state.memo:
-                state.memo[memo]=await self._read(meta,cfg,canonical,mode,state)
+                prior=state.reads
+                result=await self._read(meta,cfg,canonical,mode,state)
+                if any(x.get("status")=="access_changed" for x in result.get("attempts",[])):
+                    state.reads=prior
+                    return result
+                state.memo[memo]=result
             return copy.deepcopy(state.memo[memo])
 
     async def _read(self,meta,cfg,url,mode,state):
@@ -821,14 +975,24 @@ class WebService:
         scene=("bili_basic" if mode=="basic" else "bili_deep") if kind=="bili_video" else (
             "bili_opus" if kind in ("bili_opus","bili_article") else "reddit_read" if kind=="reddit" else "read")
         key=self._cache_key(meta,cfg,keys,scene,url,mode)
-        if cached:=self._cached(key,cfg):
+        coverage_key=self._cache_key(meta,cfg,keys,"read_coverage",url,"fields")
+        broader=self._cached(coverage_key,cfg)
+        cached=next((entry for entry in (self._cached(key,cfg),broader)
+                     if entry and sufficient(entry.get("page"),mode)),None)
+        if cached:
+            cached["status"]="ok"
+            cached["missing_fields"]=[]
             cached["source_url"]=source
             if cached.get("page",{}).get("url"):
                 state.links.add(cached["page"]["url"])
             self._expose_images(cached,state)
             self.log.emit("WEB","cache_hit",scope=meta["scope"],task="read")
             return cached
+        if state.reads>=state.limits.get("reads",12):
+            return {"error":"本轮页面读取上限已到","source_url":source}
+        state.reads+=1
         page={}
+        blocked=False
         for provider in settings["routes"][scene]:
             payload,reason=await self._attempt(provider,"read",url,keys[provider][0],meta,state,cfg,scene=scene)
             current=normalize_read(provider,payload,url,settings["body_chars"],settings["max_comments"]) if isinstance(payload,dict) else {}
@@ -847,6 +1011,10 @@ class WebService:
                           count=len(current.get("comments",[])))
             if sufficient(page,mode) or blocked or self._stop_reason(reason):
                 break
+        if blocked:
+            self.cache.pop(coverage_key,None)
+            self.cache.pop(key,None)
+            return {"error":"来源限制访问","attempts":traces,"source_url":source}
         if not page:
             return {"error":"未能取得所需公开页面内容，请勿假称已查到","attempts":traces,"source_url":source}
         coverage=[]
@@ -866,6 +1034,8 @@ class WebService:
             "note":"仅返回实际取得的公开资料，评论不代表作者观点或完整评论区。"}
         state.links.add(page["url"])
         self._save(key,cfg,result)
+        if not any(x["status"]=="origin_restricted" for x in traces):
+            self._save(coverage_key,cfg,result)
         self._expose_images(result,state)
         return result
 
@@ -908,7 +1078,10 @@ class WebService:
                         result.append({"id":ident,"description":prior[1],"cached":True})
                         continue
                     state.image_count+=1
-                    data,status=await self._attempt("bilibili","image",state.images[ident],"",meta,state,live)
+                    original=state.images[ident]
+                    data,status=await self._attempt("bilibili","image",original+"@1024w.webp","",meta,state,live)
+                    if status in ("not_found","invalid_image","unsupported","empty"):
+                        data,status=await self._attempt("bilibili","image",original,"",meta,state,live)
                     if not isinstance(data,bytes):
                         result.append({"id":ident,"error":status});continue
                     try:
@@ -963,11 +1136,12 @@ class WebService:
             item={"id":provider,"label":LABELS[provider],"enabled":p["enabled"],
                 "credential_source":source,"configured":source!="missing",
                 "has_local_key":bool(self.credentials.values.get(provider)),
-                "auto_quota":provider in AUTO_QUOTA and p["quota_mode"]=="auto",**state}
+                "auto_quota":p["quota_mode"]=="auto",**state}
             if provider=="tinyfish":
                 item["fetch"]=self.ledger.status(provider,account,p,"read",settings["quota_refresh_minutes"])
             if source=="missing":
                 item["skip_reason"]="missing_key" if p["enabled"] else "disabled"
+                item["connection"]="untested" if p["enabled"] else "disabled"
             rows.append(item)
         return {"enabled":cfg["tools"]["web_enabled"],"providers":rows,
                 "credential_error":self.credentials.error,"routes":settings["routes"],
@@ -985,23 +1159,27 @@ class WebService:
             umos=[umo] if force else [None,*[k for k,t in self.recent_umos.items() if now()-t<86400]]
             for origin in umos:
                 keys=self.credentials.all(settings,origin)
-                for name in sorted(AUTO_QUOTA):
-                    p=settings["providers"][name]; key,_=keys[name]; account=fingerprint(name,key)
+                for name,p in settings["providers"].items():
+                    key,_=keys[name]; account=quota_account(fingerprint(name,key),p)
                     if (provider and name!=provider or not p["enabled"] or p["quota_mode"]!="auto"
                             or not key or (name,account) in seen):
                         continue
                     seen.add((name,account))
-                    if len(results)>=8 or not self.ledger.refresh_due(name,account,settings["quota_refresh_minutes"],force):
+                    if len(results)>=8 or not self.ledger.refresh_due(name,account,p.get("quota_interval",settings["quota_refresh_minutes"]),force):
                         continue
                     live=self.config.snapshot()
                     if (not live["tools"]["web_enabled"] or not live["web"]["providers"][name]["enabled"]
                             or live["web"]["providers"][name]["quota_mode"]!="auto"
+                            or live["web"]["providers"][name]!=p
                             or self.credentials.all(live["web"],origin)[name][0]!=key):
                         continue
                     started=now();status="ok";value=None
                     try:
-                        raw=await asyncio.wait_for(self.transport.request(name,"quota","",key,min(10,p["timeout_seconds"])),min(10,p["timeout_seconds"]))
-                        value=actual_balance(name,raw)
+                        timeout=min(10,p["timeout_seconds"])
+                        operation="quota_custom" if p.get("quota_url") else "quota"
+                        params=(p["quota_url"],p["quota_auth"]) if operation=="quota_custom" else ""
+                        raw=await asyncio.wait_for(self.transport.request(name,operation,params,key,timeout),timeout)
+                        value=custom_balance(p,raw) if params else actual_balance(name,raw)
                     except Exception as exc:
                         status=exc.reason if isinstance(exc,WebFailure) else "quota_unavailable"
                     self.ledger.balance_update(name,account,value,status,started)
@@ -1030,9 +1208,9 @@ class WebService:
             return {"status":reason}
         t=time.monotonic(); status="unconfirmed"; units=None; unit=""; cooldown=0; count=0
         try:
-            payload=await asyncio.wait_for(self.transport.request(provider,operation,
+            payload=await asyncio.wait_for(self._request(provider,operation,
                 url if provider=="bilibili" else "Dota 2 official patch notes",
-                key,p["timeout_seconds"],1),p["timeout_seconds"])
+                key,p["timeout_seconds"],p,1),p["timeout_seconds"])
             units,unit=cost_fields(provider,payload)
             count=int(bool(normalize_read(provider,payload,url,500,0))) if provider=="bilibili" else len(normalize_search(provider,payload,1))
             status="success" if count else "empty"

@@ -14,7 +14,7 @@ from .clock import Clock, parse_offset, offset_label
 from .billing import BillingError, validate_accounts, legacy_account
 from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
-from .web_config import ROUTES as WEB_ROUTES, provider_defaults, validate_web
+from .web_config import QUERY_FIELD_LIMITS, QUERY_LIMITS, ROUTES as WEB_ROUTES, provider_defaults, validate_web
 from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
 
 
@@ -219,6 +219,9 @@ SCHEMA = [
                 "留空跟随主聊天模型。",
                 widget="chat_provider",
             ),
+            field("web_query_provider", "查询辅助模型 Provider ID", "",
+                  "独立用于模糊查询规划与证据复核，使用辅助预算。留空不调用辅助模型，仍可规则查询。",
+                  widget="chat_provider"),
             field(
                 "style_provider",
                 "表达学习模型 Provider ID",
@@ -872,7 +875,14 @@ SCHEMA = [
             field("providers", "供应商与额度", provider_defaults(), "各自启用、密钥来源、剩余额度阈值、限流及超时。密钥在外部数据页单独维护。", widget="web_providers"),
             field("routes", "场景优先级", WEB_ROUTES, "按实际场景独立排列；从上到下顺序尝试，充分即停止，移除即禁用该场景的供应商。", widget="web_routes"),
             field("legacy_native", "兼容旧版 AstrBot 原生搜索", True, "只在未配置任何受管搜索密钥、旧原生供应商不属于五家适配时使用；受管链失败不切换到原生。"),
-            field("ack_enabled", "明确求助时联网前提前应答", True, "仅在首次实际联网前提示一次，缓存命中及普通接话不发；不调用模型生成提示。"),
+            field("ack_enabled", "较慢查询发送等待提示", True, "明确求助且已实际联网，持续超过阈值时提示一次。"),
+            field("ack_seconds", "等待提示阈值（秒）", 5, "从首次实际外部请求计时。0 表示立即，查询不等待提示。", low=0, high=60),
+            field("ack_texts", "等待提示文本", ["我查一下","我去看看","等我确认下","等等，我找一下","我看看资料"],
+                  "每行一条，最多20条，每条最多80字。随机选择，优先避开最近用过的短句。留空停发。", widget="lines"),
+            field("query_limits", "查询档位上限", QUERY_LIMITS,
+                  "快速、标准和深度，共享全局实际请求与耗时上限。", widget="web_query_limits")
+            | {"limits": QUERY_FIELD_LIMITS},
+            field("query_helper_calls", "每轮查询辅助调用上限", 2, "用于规划及必要时复核；0 表示关闭辅助调用。", low=0, high=3),
             field("max_attempts", "每轮实际联网请求上限", 5, "搜索、读取、合法短链跳转及图片读取共享上限；不重试已发出的失败请求。", low=1, high=12),
             field("total_timeout_seconds", "每轮联网总耗时上限（秒）", 42, "包含各供应商尝试与等待提示，累计计时，不按供应商重新计时。", low=5, high=120),
             field("quota_refresh_minutes", "自动额度刷新间隔（分钟）", 60, "支持真实额度接口的供应商在后台检查；失败保留上次值。0 仅手动。", low=0, high=1440),
@@ -1126,6 +1136,7 @@ SCHEMA = [
                 "每日各模块调用上限",
                 {
                     "decision": 0,
+                    "web_query": 0,
                     "reply": 0,
                     "memory": 0,
                     "style": 0,
@@ -1748,3 +1759,22 @@ class ConfigStore:
         if backup not in self.backups():
             raise ConfigError("配置备份不存在")
         return self.save(read_config_json(self.backup_dir / backup), expected)
+
+    def save_web_provider(self, provider, changes, expected):
+        with self.lock:
+            fields=self.data["web"]["providers"]
+            if (not isinstance(provider,str) or provider not in fields or not isinstance(changes,dict)
+                    or not changes or set(changes)-set(fields[provider])):
+                raise ConfigError("供应商局部配置无效")
+            candidate=self.snapshot()
+            candidate["web"]["providers"][provider].update(changes)
+            p=candidate["web"]["providers"][provider]
+            if p["quota_mode"]=="manual" and (
+                    {"manual_total","manual_remaining","quota_mode"} & set(changes)):
+                total,remaining=p["manual_total"],p["manual_remaining"]
+                if (type(total) not in (int,float) or type(remaining) not in (int,float)
+                        or not (0<=remaining<=total<=10**9) or total%1 or remaining%1):
+                    raise ConfigError("手动额度须为整数次数，剩余次数不能超过总次数")
+            result=self.save(candidate,expected)
+            return {"revision":result["revision"],"backups":result["backups"],
+                    "provider":result["config"]["web"]["providers"][provider]}

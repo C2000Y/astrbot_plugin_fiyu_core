@@ -3,11 +3,40 @@ from __future__ import annotations
 
 import copy
 import math
+import re
+from urllib.parse import urlsplit
 
 PROVIDERS = ("tinyfish", "tavily", "exa", "firecrawl", "baidu", "bilibili")
 LABELS = {"tinyfish": "TinyFish", "tavily": "Tavily", "exa": "Exa",
           "firecrawl": "Firecrawl", "baidu": "百度", "bilibili": "B 站基础 API"}
 AUTO_QUOTA = {"tavily", "firecrawl"}
+QUOTA_HOSTS = {
+    "tinyfish": {"api.search.tinyfish.ai", "api.fetch.tinyfish.ai"},
+    "exa": {"api.exa.ai"}, "baidu": {"qianfan.baidubce.com"},
+}
+EXA_TYPES = ("auto", "lite", "deep-lite", "deep")
+QUERY_LIMITS = {
+    "quick": {"searches": 1, "reads": 1, "requests": 3, "seconds": 25, "evidence_tokens": 1500},
+    "standard": {"searches": 2, "reads": 2, "requests": 5, "seconds": 60, "evidence_tokens": 3000},
+    "deep": {"searches": 4, "reads": 4, "requests": 8, "seconds": 90, "evidence_tokens": 6000},
+}
+QUERY_FIELD_LIMITS = {
+    "searches": (1, 8), "reads": (1, 8), "requests": (1, 12),
+    "seconds": (5, 120), "evidence_tokens": (400, 12000),
+}
+
+
+def valid_quota_url(name, value):
+    if not isinstance(value, str) or len(value) > 300:
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme == "https" and url.netloc in QUOTA_HOSTS.get(name, ())
+                and not url.query and not url.fragment
+                and bool(re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/?", url.path))
+                and value == url.geturl())
+    except ValueError:
+        return False
 ROUTES = {
     "search": ["tinyfish", "tavily", "exa", "firecrawl", "baidu"],
     "reddit_search": ["tinyfish", "tavily", "firecrawl", "exa", "baidu"],
@@ -34,7 +63,13 @@ def provider_defaults():
             "minute_limit": 10, "hour_limit": 100, "day_limit": 150,
             "read_minute_limit": 10, "read_hour_limit": 100, "read_day_limit": 150,
             "max_results": 6, "cooldown_seconds": 120,
+            "manual_reset_days": 0,
         }
+        if name in QUOTA_HOSTS:
+            result[name].update(quota_url="", quota_auth="native", quota_total_path="",
+                                quota_used_path="", quota_remaining_path="", quota_interval=60)
+        if name == "exa":
+            result[name]["search_type"] = "auto"
     # Search and fetch have separate free windows. Zero is an unset local
     # window (not zero remaining); these two documented free ceilings remain
     # enforced even when an administrator supplies higher limits.
@@ -70,8 +105,21 @@ def validate_web(settings):
             elif key == "credential_source":
                 valid = val in ("auto", "astrbot", "local")
             elif key == "quota_mode":
-                choices = ("unknown", "manual", "percent") + (("auto",) if name in AUTO_QUOTA else ())
+                choices = ("unknown", "manual", "percent") + (("auto",) if name in AUTO_QUOTA or name in QUOTA_HOSTS else ())
                 valid = val in choices
+            elif key == "search_type":
+                valid = val in EXA_TYPES
+            elif key == "quota_url":
+                valid = val == "" or valid_quota_url(name, val)
+            elif key == "quota_auth":
+                valid = val in ("native", "bearer", "api_key")
+            elif key.endswith("_path"):
+                valid = isinstance(val, str) and len(val) <= 120 and (not val or bool(
+                    re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,7}", val)))
+            elif key == "quota_interval":
+                valid = type(val) is int and 1 <= val <= 1440
+            elif key == "manual_reset_days":
+                valid = type(val) is int and 0 <= val <= 90
             elif key in ("manual_total", "manual_remaining", "manual_percent", "minimum_remaining_percent"):
                 cap = 100 if "percent" in key else 10**9
                 valid = type(val) in (int, float) and 0 <= val <= cap and math.isfinite(val)
@@ -87,7 +135,26 @@ def validate_web(settings):
                 raise ValueError("联网配置值无效：" + name + "." + key)
         if p["quota_mode"] == "manual" and p["manual_total"] <= 0:
             raise ValueError("手动总额度须大于零：" + name)
+        if p["quota_mode"] == "auto" and name in QUOTA_HOSTS and not (
+                p["quota_url"] and p["quota_total_path"]
+                and (p["quota_used_path"] or p["quota_remaining_path"])):
+            raise ValueError("自定义额度需 HTTPS 地址、总次数和已用或剩余次数字段：" + name)
         defaults[name] = p
+    tiers = settings["query_limits"]
+    limits = QUERY_FIELD_LIMITS
+    if set(tiers) - set(QUERY_LIMITS):
+        raise ValueError("查询档位无效")
+    rules = copy.deepcopy(QUERY_LIMITS)
+    for name, fields in tiers.items():
+        if (not isinstance(fields, dict) or any(key not in limits or type(val) is not int
+                or not limits[key][0] <= val <= limits[key][1] for key, val in fields.items())):
+            raise ValueError("查询档位上限无效：" + name)
+        rules[name].update(fields)
+    settings["query_limits"] = rules
+    texts = settings["ack_texts"]
+    if len(texts) > 20 or any(not isinstance(s, str) or not 1 <= len(s.strip()) <= 80 for s in texts):
+        raise ValueError("等待提示需为最多20条、每条1–80字的文本")
+    settings["ack_texts"] = list(dict.fromkeys(s.strip() for s in texts))
     settings["providers"] = defaults
     configured = settings["routes"]
     if set(configured) - set(ROUTES):

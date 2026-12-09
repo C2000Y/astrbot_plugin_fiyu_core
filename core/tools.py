@@ -502,12 +502,13 @@ class ToolRouter:
                 mode=args.get("mode", "normal"),
                 focus=args.get("focus", ""),
             )
-        if name == "search_web":
-            return await self.web.search(meta,cfg,event,args["query"],args.get("site","auto"))
-        if name == "read_web":
-            return await self.web.read(meta,cfg,args["url"],args.get("mode","auto"))
-        if name == "inspect_web_images":
-            return await self.web.inspect_images(meta,cfg,args["image_ids"])
+        if name in ("search_web","read_web","inspect_web_images"):
+            async with self.web.query(meta):
+                if name == "search_web":
+                    return await self.web.search(meta,cfg,event,args["query"],args.get("site","auto"))
+                if name == "read_web":
+                    return await self.web.read(meta,cfg,args["url"],args.get("mode","auto"))
+                return await self.web.inspect_images(meta,cfg,args["image_ids"])
         return {"error": "该工具不可用"}
 
     async def expand(self, plan, ready, args, meta, current, batch):
@@ -577,7 +578,10 @@ class ToolRouter:
             )
             maximum = cfg["reply"]["tool_result_chars"]
             if name in ("search_web","read_web","inspect_web_images") and isinstance(data,dict):
-                result=dump(fit_web_payload(data,maximum))
+                from .web_query import evidence
+                tokens=self.web.turn(meta).limits.get("evidence_tokens")
+                data=fit_web_payload(data,maximum)
+                result=dump(evidence(data,tokens) if tokens else data)
             elif name == "search_chat_history" and isinstance(data, dict):
                 # Keep complete JSON and the cursor for any rows omitted by the result budget.
                 while len(dump(data)) > maximum and data.get("messages"):

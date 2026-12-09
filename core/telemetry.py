@@ -329,6 +329,7 @@ class ModelGateway:
             "vision": "vision_provider",
             "vision_observe": "vision_provider",
             "ocr": "ocr_provider",
+            "web_query": "web_query_provider",
         }.get(module)
         if strict_provider:
             provider = m.get(strict_provider)

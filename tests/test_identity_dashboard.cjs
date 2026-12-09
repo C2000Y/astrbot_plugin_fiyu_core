@@ -392,6 +392,7 @@ async function main() {
   ui.state.draft={memory:{enabled:true,ordinary_days:7},habits:{enabled:true},models:{memory_provider:"mock"},
     social:{style_prompt:"自然",negative_examples:[]},dota:{knowledge_auto_sync:true,skill_aliases:{}}};
   const draft=copy(ui.state.draft);
+  ui.state.configCategory="";
   ui.drawConfig();
   let p=ids.get("page");
   const picker=findNode(p,n=>n.tag==="select"&&n.textContent.includes("全部模块"));

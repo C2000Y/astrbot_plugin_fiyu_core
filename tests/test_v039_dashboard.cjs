@@ -46,7 +46,7 @@ class N {
   querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
   scrollIntoView(){this.scrolled=true;}
   showModal(){this.open=true;}
-  close(){this.open=false;}
+  close(){this.open=false;this.fire("close");}
   fire(k,v,extra={}){
     if(k==="change"&&this.type==="checkbox")this.checked=v;
     else if(v!==undefined)this.value=v;
@@ -58,6 +58,7 @@ const ids=["nav","sectionTabs","notice","page","pageTitle","pageDesc","modeText"
 const anchors=new Map(ids.map(id=>[id,Object.assign(new N("div"),{id})]));
 const $=id=>anchors.get(id)||null;
 const doc={
+  body:new N("body"),
   documentElement:{clientWidth:1200,clientHeight:800},
   getElementById(id){return $(id)||one($("page"),n=>n.id===id)||one($("dialogTop"),n=>n.id===id)||one($("dialogBody"),n=>n.id===id)||null;},
   createElement:tag=>new N(tag),createElementNS:(_,tag)=>new N(tag),createTextNode:text=>new N("#text",String(text)),
@@ -115,6 +116,11 @@ const bridge={
     if(p==="ui/preferences"){prefs[b.key]=b.value;return {ok:true};}
     if(p==="config/validate")return {config:copy(b.config)};
     if(p==="config/save"){Object.assign(config,copy(b.config));revision="r2";return configDto();}
+    if(p==="web/provider/save"){
+      assert.equal(b.revision,revision);
+      Object.assign(config.web.providers[b.provider],copy(b.changes));
+      revision="rp";return {ok:true,provider:copy(config.web.providers[b.provider]),revision,backups:[]};
+    }
     if(p==="action"){busy=true;status="running";checks=0;return {ok:true,accepted:true,action:{id:"action-one",state:"running"}};}
     return {ok:true};
   }
@@ -145,7 +151,8 @@ async function main(){
   await ui.pageChange("config");
   assert.equal(ui.state.editMode,"form");
   assert.ok(!one(p,n=>n.classList.contains("flow-canvas")));
-  assert.equal(one(p,n=>n.className==="config-subnav").hidden,true);
+  assert.equal(ui.state.configCategory,"conversation");
+  assert.equal(one(p,n=>n.className==="config-subnav").hidden,false);
   const picker=one(p,n=>n["aria-label"]==="配置模块分类");picker.fire("change","access");
   const listBlocks=all(p,n=>n.classList.contains("config-subblock"));
   const listHeads=listBlocks.map(b=>one(b,n=>n.classList.contains("config-subblock-head")));
@@ -299,14 +306,42 @@ async function main(){
   ui.state.editMode="form";ui.state.configCategory="knowledge";ui.state.configSearch="";ui.state.activeSubblock="";ui.drawConfig();
   const routes=field(p,"web.routes"), general=one(routes,n=>n.className==="web-route"&&n.textContent.includes("通用搜索"));
   assert.ok(general&&field(p,"web.providers"));
+  const ack=one(field(p,"web.ack_texts"),n=>n.tag==="textarea");
+  assert.ok(ack);
+  ack.fire("input","我看看\n稍等一下");
+  assert.deepEqual(copy(ui.currentConfig().web.ack_texts),["我看看","稍等一下"]);
+  const tier=one(field(p,"web.query_limits"),n=>n["aria-label"]==="快速 · 总请求数");
+  assert.ok(tier);
+  tier.fire("input","13");
+  assert.throws(()=>ui.currentConfig(),/web.query_limits.quick.requests/);
+  tier.fire("input","4");
+  assert.equal(ui.currentConfig().web.query_limits.quick.requests,4);
+  assert.equal(ui.currentConfig().web.query_limits.standard.requests,raw[1].web.query_limits.standard.requests);
+  assert.deepEqual(copy(ui.currentConfig().web.routes),raw[1].web.routes);
   const firstRoute=one(general,n=>n.className==="web-route-item");
   assert.ok(firstRoute.textContent.includes("TinyFish"));
   button(firstRoute,"↓").fire("click");
   assert.equal(ui.state.draft.web.routes.search[0],"tavily");
   assert.equal(ui.currentConfig().web.routes.search[1],"tinyfish");
+  assert.ok(!one(doc.body,n=>n.tag==="dialog"));
+  button(field(p,"web.providers"),"配置 Exa").fire("click");
+  let provider=one(doc.body,n=>n.tag==="dialog");
+  assert.ok(provider.open&&provider.textContent.includes("Exa · 3/6"));
+  const typePicker=one(provider,n=>n.tag==="select"&&n.textContent.includes("deep-lite"));
+  typePicker.fire("change","lite");
+  await button(provider,"保存当前供应商").fire("click");
+  assert.equal(config.web.providers.exa.search_type,"lite");
+  assert.equal(config.web.routes.search[0],"tinyfish");
+  assert.equal(ui.state.draft.web.routes.search[0],"tavily");
+  button(provider,"下一个 ›").fire("click");
+  assert.ok(provider.textContent.includes("Firecrawl · 4/6")&&!provider.textContent.includes("Exa 搜索类型"));
+  button(provider,"返回总览").fire("click");
+  assert.ok(!one(doc.body,n=>n.tag==="dialog"));
   ui.state.editMode="flow";ui.drawConfig();
   await one(p,n=>n.classList.contains("flow-node")&&n.textContent.includes("知识查询")).fire("click");
   assert.ok(field(body,"web.routes"));
+  assert.ok(one(field(body,"web.ack_texts"),n=>n.tag==="textarea"));
+  assert.ok(one(field(body,"web.query_limits"),n=>n["aria-label"]==="快速 · 总请求数"));
   const modalRoute=one(field(body,"web.routes"),n=>n.className==="web-route-item");
   assert.ok(modalRoute.textContent.includes("Tavily"));
   ui.closeDialog();
@@ -316,5 +351,6 @@ async function main(){
   assert.ok(p.textContent.includes("独立密钥")&&p.textContent.includes("读取"));
   console.log("v0.3.9 dashboard: structured validation, lazy flow and modal draft, prefs, scoped suggestions, JSON, active persona, cards, archive stats and async task terminal states passed.");
   console.log("v0.3.11 dashboard: web route ordering, form/flow draft and quota/source view passed.");
+  console.log("v0.3.12 dashboard: one provider form at a time, local save and unrelated draft preservation passed.");
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

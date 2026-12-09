@@ -111,6 +111,9 @@ def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
         wanted.add("knowledge")
     if ask and re.search(r"核实|真的假的|数据不对|不可能|查证", text):
         wanted.add("web")
+    if ask and re.search(r"\breddit\b|红迪", text, re.I):
+        wanted -= {"dota_info", "dota_stats"}
+        wanted.add("web")
     # A specific unresolved lookup must not get stuck behind only a memory tool.
     uncertain = not wanted and (ask or direct and bool(REQUEST.search(text)))
     return wanted, ask, uncertain
@@ -152,7 +155,7 @@ class ToolPlan:
                 self.selected.add("vision_read")
         self.can_expand = self.enabled and can_expand
         self.ask = ask
-        self.item_lookup = bool(direct and dota_lookup_intent(focus,text,aliases) and
+        self.item_lookup = bool(direct and "dota_stats" in self.selected and dota_lookup_intent(focus,text,aliases) and
                                 "dota_stats" in self.available)
 
     def visible(self):

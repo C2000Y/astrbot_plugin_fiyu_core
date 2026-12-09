@@ -10,7 +10,7 @@ from .media_actions import DEFINITIONS
 from .tool_contracts import DeferredAction
 from .access import allowed, private_whitelisted
 from .personality import SILENT
-from .routing import ToolPlan, domain_rules
+from .routing import GROUPS, ToolPlan, domain_rules
 from .telemetry import BudgetExceeded
 from .util import contains_dsml, dump, now
 
@@ -90,6 +90,7 @@ class ReplyService:
         media_recovery = False
         item_recovery = False
         force_summary = False
+        web_used = bool(meta.get("_web_main_used"))
         scope, turn_id = meta["scope"], turn.turn_id
         fallback = fallback_reply(cfg, silent=turn.can_silent, seed=turn_id)
         def still_authorized(live):
@@ -111,6 +112,8 @@ class ReplyService:
                     return ""
             ready = []
             plan.restrict(self.tools.specs(meta, live, turn.explicit))
+            if web_used:
+                plan.restrict([spec for spec in plan.specs if spec["name"] not in GROUPS["web"]])
             if not force_summary and rounds < max_rounds and used < max_calls:
                 ready = plan.ready(rounds + 1 < max_rounds and used + 1 < max_calls)
             if media_recovery:
@@ -234,7 +237,10 @@ class ReplyService:
             for name, arg, call_id in zip(names, args, call_ids):
                 if not is_open():
                     return ""
-                if used >= max_calls:
+                is_web=name in GROUPS["web"]
+                if is_web and web_used:
+                    result=dump({"error":"本轮联网补查已完成，请依据已获资料回答。"})
+                elif used >= max_calls:
                     result = dump({"error": "本轮工具预算已用完，请依据已知结果回答。"})
                 else:
                     used += 1
@@ -253,6 +259,9 @@ class ReplyService:
                     elif name == "open_tools":
                         result = await self.tools.expand(plan, ready, arg, meta, turn.current, turn.batch_rows)
                     else:
+                        if is_web and any(spec["name"]==name for spec in ready):
+                            web_used=True
+                            meta["_web_main_used"]=True
                         self.log.emit("TOOL","executing","DEBUG",scope=scope,tool=name,turn_id=turn_id)
                         result = await self.tools.execute(
                             ready,
@@ -272,4 +281,6 @@ class ReplyService:
                 results.append((call_id, result))
             tool_results.append(self.host.tool_result(resp, results))
             rounds += 1
+            if web_used and any(name in GROUPS["web"] for name in names):
+                force_summary=True
         return fallback

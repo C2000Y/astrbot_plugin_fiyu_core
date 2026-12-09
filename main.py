@@ -117,6 +117,7 @@ class FiyuCore(Star):
             "overview": (self.api_overview, "GET"),
             "external_data": (self.api_external_data, "GET"),
             "web/status": (self.api_web_status, "GET"),
+            "web/provider/save": (self.api_save_web_provider, "POST"),
             "web/action": (self.api_web_action, "POST"),
             "config": (self.api_config, "GET"),
             "config/defaults": (self.api_defaults, "GET"),
@@ -220,6 +221,20 @@ class FiyuCore(Star):
             return json_response(await asyncio.to_thread(self.engine.web.status,self.engine.config.snapshot(),umo))
         except ValueError as exc:
             return fail(exc)
+
+    async def api_save_web_provider(self):
+        if not self.ready():
+            return fail("插件未就绪",503)
+        try:
+            body=await self.body()
+            saved=await asyncio.to_thread(self.engine.config.save_web_provider,
+                body.get("provider"),body.get("changes"),body.get("revision"))
+            self.engine.log.emit("CONFIG","web_provider_saved",provider=body["provider"])
+            return json_response({"ok":True,**saved})
+        except (ValueError,TypeError) as exc:
+            return fail(exc)
+        except OSError:
+            return fail("配置写入失败，请检查磁盘和权限",500)
 
     async def api_web_action(self):
         if not self.ready():

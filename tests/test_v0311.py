@@ -5,11 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase, TestCase
 
-from astrbot_plugin_fiyu_core.core.config import ConfigError,defaults,validate
+from astrbot_plugin_fiyu_core.core.config import ConfigError,ConfigStore,defaults,validate
 from astrbot_plugin_fiyu_core.core.memory import normalize_styles,style_pattern_match
 from astrbot_plugin_fiyu_core.core.stickers import StickerLibrary,score_response
 from astrbot_plugin_fiyu_core.core.util import dump,now
-from astrbot_plugin_fiyu_core.core.web import PublicResolver,WebFailure,WebLedger,actual_balance,fingerprint,provider_request
+from astrbot_plugin_fiyu_core.core.web import PublicResolver,WebFailure,WebLedger,actual_balance,custom_balance,fingerprint,provider_request
 from astrbot_plugin_fiyu_core.core.web_config import ROUTES,limits_for
 from astrbot_plugin_fiyu_core.core.web_content import (
     card_links,fit_web_payload,kind_for,links_from_text,normalize_read,normalize_search,public_url)
@@ -170,6 +170,39 @@ class ConfigAndParsingTests(TestCase):
 
 
 class LedgerTests(TestCase):
+    def test_manual_counts_persist_and_unsent_reservation_is_released(self):
+        with TemporaryDirectory() as folder:
+            root=Path(folder)
+            p=defaults()["web"]["providers"]["exa"]
+            p.update(quota_mode="manual",manual_total=30,manual_remaining=12)
+            ledger=WebLedger(root)
+            ident,reason=ledger.reserve("exa","account",p,"search",60)
+            self.assertEqual(reason,"")
+            ledger.finish(ident,"success",800)
+            ledger=WebLedger(root)
+            status=ledger.status("exa","account",p,"search",60)
+            self.assertEqual((status["connection"],status["quota"]["remaining"]),("connected",11))
+            ident,_=ledger.reserve("exa","account",p,"read",60)
+            ledger.cancel_reservation(ident)
+            self.assertEqual(ledger.status("exa","account",p,"search",60)["quota"]["remaining"],11)
+
+    def test_provider_local_save_and_custom_quota_validation(self):
+        with TemporaryDirectory() as folder:
+            store=ConfigStore(Path(folder))
+            before=store.snapshot()
+            revision=store.revision()
+            data={"quota_mode":"auto","quota_url":"https://api.exa.ai/usage",
+                  "quota_total_path":"data.total","quota_used_path":"data.used","search_type":"lite"}
+            result=store.save_web_provider("exa",data,revision)
+            self.assertEqual(custom_balance(result["provider"],{"data":{"total":100,"used":3}})["remaining"],97)
+            self.assertEqual(provider_request("exa","search:lite","patch","dummy")[4]["type"],"lite")
+            self.assertEqual(store.snapshot()["web"]["providers"]["tinyfish"],before["web"]["providers"]["tinyfish"])
+            self.assertEqual(store.snapshot()["web"]["routes"],before["web"]["routes"])
+            with self.assertRaises(ConfigError):
+                store.save_web_provider("exa",{"quota_url":"https://api.exa.ai.evil.example/usage"},result["revision"])
+            with self.assertRaises(ConfigError):
+                store.save_web_provider("tinyfish",{"enabled":False},revision)
+
     def test_tinyfish_separate_free_limits_restart(self):
         with TemporaryDirectory() as path:
             root=Path(path);p=defaults()["web"]["providers"]["tinyfish"]
@@ -476,15 +509,16 @@ class WebRoutingTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(t.calls),2)
         self.assertIn("error",await service.inspect_images(m,cfg,["webimg-0000000000000000"]))
 
-    async def test_engine_share_single_ack_no_extra_model(self):
+    async def test_engine_share_prefetch_single_model_and_no_fast_ack(self):
         service,t=self.prepare()
         t.responses[("bilibili","read")]=[video_result()]
         bv=VIDEO.split("/")[-2]
-        self.host.responses.extend([tool_response("read",("read_web",{"url":bv})), "这是测试视频的简介。"])
+        self.host.responses.append("这是测试视频的简介。")
         await self.engine.on_event(event("web-video","肥鱼帮我看看 "+bv,direct=True))
         await self.idle()
-        self.assertEqual(len(self.host.calls),2)
-        self.assertEqual([text for _,text in self.host.sent],["我查一下","这是测试视频的简介。"])
+        self.assertEqual(len(self.host.calls),1)
+        self.assertIn("公开测试视频",self.host.calls[0]["prompt"])
+        self.assertEqual([text for _,text in self.host.sent],["这是测试视频的简介。"])
         self.assertEqual(len(t.calls),1)
 
     async def test_engine_cached_search_has_no_ack(self):
@@ -498,8 +532,44 @@ class WebRoutingTests(IsolatedAsyncioTestCase):
         self.assertEqual([text for _,text in self.host.sent],["找到资料了。"])
         self.assertEqual(len(t.calls),1)
 
+    async def test_reddit_comments_prefetch_reserves_read_and_reuses_coverage(self):
+        service,t=self.prepare("tinyfish","tavily")
+        self.update("web",max_attempts=2)
+        md="r/demo\n2d ago\nu/poster\n# 版本讨论\nDiscussion\n实际帖子正文。\n# Comments Section\nalice\n2d ago\n真实测试评论。"
+        t.responses[("tinyfish","search")]=[search_result(REDDIT)]
+        t.responses[("tinyfish","read")]=[{"results":[{"url":REDDIT,"title":"版本讨论","text":md}]}]
+        self.host.responses.append("大家的评价不一样。")
+        await self.engine.on_event(event("web-reddit","肥鱼帮我查 Reddit 上 Dota 7.42a 的评论",direct=True))
+        await self.idle()
+        self.assertEqual([op for _,op,_ in t.calls],["search","read"])
+        self.assertEqual(len(self.host.calls),1)
+        self.assertIn("真实测试评论",self.host.calls[0]["prompt"])
+        m=metadata()
+        m["shared_links"]=[REDDIT]
+        result=await service.read(m,self.engine.config.snapshot(),REDDIT,"body")
+        self.assertTrue(result["cache_hit"])
+        self.assertEqual(len(t.calls),2)
+
+    async def test_query_helper_configured_and_ordinary_chat_skips_it(self):
+        service,t=self.prepare("tinyfish")
+        self.update("models",web_query_provider="fixture-planner")
+        payload=search_result()
+        payload["results"][0]["snippet"]="A public reference with enough relevant context to answer the fixture question."
+        t.responses[("tinyfish","search")]=[payload]
+        self.host.responses.extend(['{"needed":true,"keywords":"公开故事资料"}',"找到了公开资料。","哈哈，好。"])
+        await self.engine.on_event(event("web-plan","肥鱼帮我查资料",direct=True))
+        await self.idle()
+        await self.engine.on_event(event("web-casual","肥鱼，吃了没？",direct=True))
+        await self.idle()
+        self.assertEqual(len(self.host.calls),3)
+        self.assertEqual(len(t.calls),1)
+        self.assertIn("公开故事资料",t.calls[0][2])
+        self.assertIn("是否需要公开资料",self.host.calls[0]["system"])
+        self.assertNotIn("public_evidence",self.host.calls[2]["prompt"])
+
     async def test_supplement_replan_shares_single_ack_and_request_budget(self):
         service,t=self.prepare("tinyfish")
+        self.update("web",ack_seconds=0,ack_texts=["我查一下"])
         started=asyncio.Event()
         async def slow():
             started.set()
@@ -509,6 +579,11 @@ class WebRoutingTests(IsolatedAsyncioTestCase):
             tool_response("second",("search_web",{"query":"公开新补丁"})), "这次是新补丁。"])
         await self.engine.on_event(event("web-replan-a","肥鱼帮我查旧补丁",direct=True))
         await asyncio.wait_for(started.wait(),2)
+        for _ in range(50):
+            if self.host.sent:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual([text for _,text in self.host.sent],["我查一下"])
         await self.engine.on_event(event("web-replan-b","等等，我说的是新补丁",direct=True))
         await self.idle()
         self.assertEqual(len(t.calls),2)

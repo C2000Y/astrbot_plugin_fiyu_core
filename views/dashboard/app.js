@@ -17,7 +17,7 @@ const state = {
   backgroundExpanded: false,
   timezone: {offset_minutes:480,label:"GMT+08:00"},
   configSearch: "",
-  configCategory: "",
+  configCategory: "conversation",
   activeSubblock: "",
   options: {},
   sessions: [],
@@ -51,6 +51,7 @@ const i18n = {
   off: "停用",
   observe: "观察模式",
   decision: "读空气",
+  web_query: "查询辅助",
   reply: "聊天回复",
   memory: "记忆学习",
   style: "语言学习",
@@ -276,7 +277,7 @@ const configSubblocks = {
   web: [
     {id:"web_sources",title:"联网供应商、配额与密钥来源",desc:"独立开关、额度、超时及密钥复用；真实密钥仅在外部数据维护",fields:["providers","quota_refresh_minutes"]},
     {id:"web_routes",title:"搜索 / 网页读取优先级",desc:"按场景排序、增删；成功停止，失败有界降级",fields:["routes","legacy_native"]},
-    {id:"web_behavior",title:"等待提示、网络限制与内容清洗",desc:"前台实际请求上限；控制正文、评论及B站图文视觉",fields:["ack_enabled","max_attempts","total_timeout_seconds","body_chars","max_comments","bili_images_enabled","bili_max_images"]},
+    {id:"web_behavior",title:"等待提示、网络限制与内容清洗",desc:"前台实际请求上限；控制正文、评论及B站图文视觉",fields:["ack_enabled","ack_seconds","ack_texts","query_limits","query_helper_calls","max_attempts","total_timeout_seconds","body_chars","max_comments","bili_images_enabled","bili_max_images"]},
   ],
   dota: [
     { id: "dota_quota", title: "OpenDota 配额与高分抽样", desc: "所有 OpenDota 请求共用配额；后台每小时目标10场，遇429或缺字段保留缓存并暂停。",
@@ -289,7 +290,7 @@ const configSubblocks = {
   ],
   models: [
     { id: "models_routing", title: "模型分工", desc: "为主聊天、读空气、记忆、视觉、OCR、Embedding 分别选择 Provider",
-      fields: ["chat_provider", "decision_provider", "memory_provider", "style_provider",
+      fields: ["chat_provider", "decision_provider", "web_query_provider", "memory_provider", "style_provider",
                "vision_provider", "ocr_provider", "research_provider", "embedding_provider", "embedding_limits"] },
     { id: "models_timeout", title: "分任务超时与并发", desc: "按任务独立设置 API 超时和最大并行请求数",
       fields: ["timeout_seconds", "memory_timeout_seconds", "style_timeout_seconds",
@@ -1113,6 +1114,18 @@ const webStatusNames={success:"取得有效结果",ok:"已返回",partial:"部�
   redirect_unavailable:"短链无法解析",oversize:"响应超限",cancelled:"已取消",
   saved:"密钥已保存",cleared:"独立密钥已清除",complete:"刷新完成",busy_or_disabled:"进行中或未启用"};
 function webStatusText(v){return webStatusNames[v]||v||"尚未请求";}
+function webConnection(p){
+  const states={connected:["连接正常","success"],failed:["连接失败","failed"],
+    disabled:["已停用","neutral"],untested:["未测试或已过期","waiting"]};
+  return statusPill(...(states[p?.connection]||states.untested));
+}
+function webQuotaBadge(p,threshold=5){
+  const q=p?.quota;
+  if(q?.remaining_percent==null)return statusPill("额度未知","neutral");
+  const percent=Number(q.remaining_percent);
+  const label=(q.source==="local_free_windows"?"本地窗口 ":"")+percent.toFixed(1)+"%";
+  return statusPill(label,percent<=0?"failed":q.stale||percent<threshold?"waiting":"success");
+}
 function webExternalPanel(web,scope,sessions){
   if(!web)return panel("联网查询",h("p",{class:"help"},"暂无联网供应商状态。"));
   const groups=Array.isArray(sessions)?sessions:(state.sessions||[]);
@@ -1164,7 +1177,7 @@ function webExternalPanel(web,scope,sessions){
         q.last_success?h("div",{},"更新 "+dt(q.last_success)):null,
         q.stale?h("div",{class:"amber"},"快照可能已过期 / 刷新失败"):null,
         q.unknown_cost_requests? h("div",{},"另有 "+fmt(q.unknown_cost_requests)+" 次费用未知"):null):null,
-      q.source==="manual"?h("small",{class:"help"},fmt(q.remaining)+" / "+fmt(q.total)+"（需手动更新）"):null,
+      q.source==="manual"?h("small",{class:"help"},fmt(q.remaining)+" / "+fmt(q.total)+" 次（本地估算）"):null,
       q.last_status&&q.last_status!=="ok"?h("div",{class:"help"},webStatusText(q.last_status)):null);
   }
   const source={public:"无需密钥",astrbot:"AstrBot 原生配置",local:"独立密钥",missing:"未配置"};
@@ -1176,7 +1189,9 @@ function webExternalPanel(web,scope,sessions){
     web.credential_error?h("p",{class:"warning"},web.credential_error):null,
     table(["供应商","凭据 / 状态","本地滚动请求","剩余额度","最近请求 / 已知费用","操作"],(web.providers||[]).map(p=>[
       h("div",{},h("strong",{},p.label||webProviderNames[p.id]),h("small",{class:"help"},p.enabled?"已启用":"已关闭")),
-      h("div",{},source[p.credential_source]||"未知",h("div",{},statusPill(p.skip_reason?webStatusText(p.skip_reason):"可调用")),p.cooldown_until?h("small",{class:"help"},"至 "+dt(p.cooldown_until)):null),
+      h("div",{},source[p.credential_source]||"未知",h("div",{},webConnection(p)),
+        p.skip_reason?h("small",{class:"help"},webStatusText(p.skip_reason)):null,
+        p.cooldown_until?h("small",{class:"help"},"至 "+dt(p.cooldown_until)):null),
       h("div",{},p.id==="tinyfish"?h("strong",{},"搜索"):null,...windows(p.windows),
         p.fetch?h("div",{},h("strong",{},"读取"),...windows(p.fetch.windows)):null),
       h("div",{},quota(p.quota),p.fetch?h("div",{class:"help"},"读取：",quota(p.fetch.quota)):null),
@@ -1191,55 +1206,207 @@ function webExternalPanel(web,scope,sessions){
     ])),
     h("p",{class:"help"},web.legacy_available?"已检测到旧原生搜索供应商；仅未配置受管密钥时才走兼容路径。":"本页状态对应当前所选 AstrBot 配置。独立密钥对所有授权配置可用。"));
 }
-function webProviderEditor(f,value,update,refresh){
-  const current=clone(value||f.default);
-  const set=(id,key,v)=>{
-    current[id]={...current[id],[key]:v};
-    update(clone(current));
+function webProviderEditor(f,value){
+  const ids=Object.keys(f.default);
+  const overview=h("div",{class:"web-provider-overview"});
+  const rows=new Map();
+  const latest=new Map();
+  let statusGeneration=0;
+  for(const id of ids){
+    const status=h("div",{class:"web-provider-summary"});
+    rows.set(id,status);
+    overview.append(h("div",{class:"web-provider-row"},h("strong",{},webProviderNames[id]),status,
+      btn("配置 "+webProviderNames[id],()=>openProvider(id),"small")));
+  }
+  function paint(id){
+    const p=latest.get(id);
+    const cfg=state.config.config.web.providers[id]||value?.[id]||f.default[id];
+    rows.get(id).replaceChildren(
+      cfg.enabled?webConnection(p):statusPill("已停用","neutral"),
+      webQuotaBadge(p,cfg.minimum_remaining_percent),
+      h("span",{class:"help"},p?"24小时 "+fmt(p.requests_24h||0)+" 次 · "+(p.average_ms==null?"—":fmt(p.average_ms)+" ms"):"等待状态"));
+  }
+  for(const id of ids)paint(id);
+  const epoch=state.epoch;
+  const mergeStatus=(web,generation,provider="")=>{
+    if(!still(epoch)||generation!==statusGeneration)return;
+    for(const p of web?.providers||[])if(rows.has(p.id)&&(!provider||p.id===provider)){
+      latest.set(p.id,p);
+      paint(p.id);
+    }
   };
-  const num=(id,key,title,min,max,step=1)=>{
-    const path="web.providers."+id+"."+key;
-    const ctl=h("input",{type:"number",value:current[id][key],min,max,step,
-      oninput:e=>{
-        const v=Number(e.target.value);
-        if(e.target.value===""||!Number.isFinite(v)||v<min||v>max||step===1&&!Number.isInteger(v)){
-          state.invalidJson[path]="数值无效";e.target.setCustomValidity("请输入有效范围内的数字");
+  const loadStatus=(provider="")=>{
+    const generation=++statusGeneration;
+    return get("web/status").then(web=>mergeStatus(web,generation,provider)).catch(()=>{});
+  };
+  const statusRequest=loadStatus();
+
+  function openProvider(start){
+    const title=h("h2",{id:"webProviderTitle"});
+    const pageBody=h("div",{class:"web-provider-body"});
+    const message=h("p",{class:"help",role:"status"});
+    let id=start, before={}, draft={}, busy=false, revision="", renderVersion=0;
+    const invalid=new Set();
+    const modal=h("dialog",{class:"wide-dialog web-provider-dialog","aria-labelledby":"webProviderTitle"});
+    function changes(){
+      return Object.fromEntries(Object.entries(draft).filter(([key,val])=>val!==before[key]));
+    }
+    function allowLeave(){
+      return !busy&&(!invalid.size&&!Object.keys(changes()).length||confirm("放弃当前供应商的未保存更改？选择取消可继续编辑并保存。"));
+    }
+    const close=()=>{if(allowLeave())modal.close();};
+    const previous=btn("‹ 上一个",()=>navigate(-1),"small");
+    const next=btn("下一个 ›",()=>navigate(1),"small");
+    const saveButton=btn("保存当前供应商",()=>safe(save),"primary");
+    const back=btn("返回总览",close,"small");
+    function navigate(step){
+      const dest=ids[ids.indexOf(id)+step];
+      if(dest&&allowLeave()){id=dest;draw();}
+    }
+    modal.append(h("div",{class:"dialog-header"},title,back),
+      h("div",{class:"toolbar web-provider-nav"},previous,next),pageBody,
+      h("div",{class:"dialog-footer web-provider-footer"},message,saveButton));
+    modal.addEventListener("close",()=>modal.remove(),{once:true});
+    modal.addEventListener("cancel",e=>{e.preventDefault();close();});
+    document.body.append(modal);
+    function disabled(value){
+      busy=value;
+      saveButton.disabled=value;
+      back.disabled=value;
+      previous.disabled=value||ids.indexOf(id)===0;
+      next.disabled=value||ids.indexOf(id)===ids.length-1;
+    }
+    async function save(){
+      if(busy)return;
+      if(invalid.size)throw Error("请修正无效的数值");
+      const diff=changes();
+      if(!Object.keys(diff).length){message.textContent="没有更改";return;}
+      disabled(true);
+      try{
+        const r=await post("web/provider/save",{provider:id,changes:diff,revision});
+        state.config.config.web.providers[id]=clone(r.provider);
+        state.config.revision=r.revision;
+        state.config.backups=r.backups;
+        state.draft.web.providers[id]={...state.draft.web.providers[id],...Object.fromEntries(
+          Object.keys(diff).map(k=>[k,r.provider[k]]))};
+        draw();
+        message.textContent="当前供应商已保存";
+        paint(id);
+        const savedId=id;
+        loadStatus(savedId).then(()=>{if(modal.open&&id===savedId)updateStatus();});
+      }finally{disabled(false);}
+    }
+    let stats, quotaNumbers, last;
+    function updateStatus(){
+      const p=latest.get(id);
+      stats.replaceChildren(webConnection(p),webQuotaBadge(p,draft.minimum_remaining_percent));
+      last.textContent=p?.last_request?webStatusText(p.last_request.status)+" · "+fmt(p.last_request.elapsed_ms)+" ms · "+dt(p.last_request.ts):"尚无实际请求";
+      if(quotaNumbers){
+        const q=p?.quota;
+        quotaNumbers[0].value=q?.source==="provider_snapshot"?(q.total??""):"";
+        quotaNumbers[1].value=q?.source==="provider_snapshot"?(q.estimated_remaining??q.remaining??""):"";
+      }
+    }
+    async function action(type){
+      if(busy)return;
+      if(Object.keys(changes()).length||invalid.size)throw Error("请先保存当前供应商再测试");
+      if(type==="probe"&&!confirm("发起一次真实查询，可能消耗供应商额度。继续？"))return;
+      disabled(true);
+      message.textContent="正在测试…";
+      const generation=++statusGeneration;
+      try{
+        const r=await post("web/action",{provider:id,action:type,scope:""});
+        mergeStatus(r.web,generation,id);
+        if(modal.open)updateStatus();
+        message.textContent=webStatusText(r.result?.results?.[0]?.status||r.result?.status);
+      }catch(err){
+        message.textContent=err.message;
+        throw err;
+      }finally{disabled(false);}
+    }
+    function draw(){
+      invalid.clear();
+      before={...f.default[id],...state.config.config.web.providers[id]};
+      draft={...before};
+      revision=state.config.revision;
+      const serial=++renderVersion;
+      title.textContent=webProviderNames[id]+" · "+(ids.indexOf(id)+1)+"/"+ids.length;
+      message.textContent="";
+      const isBase=id==="bilibili", isTiny=id==="tinyfish";
+      const hasCustom=Object.hasOwn(before,"quota_url");
+      const section=(name,...fields)=>h("section",{class:"web-provider-section"},h("h3",{},name),
+        h("div",{class:"web-provider-fields"},fields));
+      const picker=(key,name,choices,after=()=>{})=>line(name,selected(draft[key],choices,v=>{draft[key]=v;after();}));
+      const numeric=(key,name,min,max,step=1)=>line(name,h("input",{type:"number",value:draft[key],min,max,step,
+        oninput:e=>{
+          const n=e.target.valueAsNumber;
+          const valid=Number.isFinite(n)&&n>=min&&n<=max&&(step!==1||Number.isInteger(n));
+          if(valid){invalid.delete(key);draft[key]=n;}else invalid.add(key);
+          e.target.setCustomValidity(valid?"":"请输入有效范围内的数字");
+        }}));
+      const quotaFields=h("div",{class:"web-provider-fields"});
+      const advanced=h("div",{class:"web-provider-fields"});
+      const readOnly=name=>h("input",{type:"text",placeholder:name,disabled:true,readonly:true});
+      const testQuota=btn("刷新额度",()=>safe(()=>action("refresh")),"small");
+      function drawQuota(){
+        quotaNumbers=null;
+        testQuota.hidden=draft.quota_mode!=="auto";
+        quotaFields.replaceChildren();
+        advanced.replaceChildren();
+        if(draft.quota_mode==="unknown")return;
+        quotaFields.append(numeric("minimum_remaining_percent","最低剩余百分比",0,100,.1));
+        if(draft.quota_mode==="auto"){
+          quotaNumbers=[readOnly("服务端未返回"),readOnly("服务端未返回")];
+          quotaFields.append(line("总次数 / 积分",quotaNumbers[0]),line("估算剩余",quotaNumbers[1]));
+        }else if(draft.quota_mode==="manual"){
+          quotaFields.append(numeric("manual_total","总次数",1,1e9),numeric("manual_remaining","起始剩余次数",0,1e9),
+            numeric("manual_reset_days","重置周期（天，0 不重置）",0,90));
         }else{
-          delete state.invalidJson[path];e.target.setCustomValidity("");set(id,key,v);
+          quotaFields.append(numeric("manual_percent","旧配置剩余百分比",0,100,.1));
         }
-      }});
-    return line(title,ctl);
-  };
-  const rows=Object.keys(f.default).map(id=>{
-    current[id]={...f.default[id],...current[id]};
-    const p=current[id],tiny=id==="tinyfish",base=id==="bilibili";
-    const quotaChoices=[["unknown","未知 / 只看本地限额"],
-      ...(["tavily","firecrawl"].includes(id)?[["auto","自动查询服务端额度"]]:[]),
-      ["manual","人工维护总量与剩余"],["percent","人工维护剩余百分比"]];
-    return h("details",{class:"web-provider-config",open:tiny?"":undefined},
-      h("summary",{},h("strong",{},webProviderNames[id]),h("span",{class:"help"},base?"公开基础信息":p.enabled?"已启用":"已关闭")),
-      h("div",{class:"web-provider-fields"},
-        check("启用此供应商",p.enabled,v=>set(id,"enabled",v)),
-        base?h("small",{class:"help"},"只调用公开视频基础接口及合法短链 / 正文图片"):
-          line("密钥来源",selected(p.credential_source,[["auto","自动：AstrBot优先"],["astrbot","只使用 AstrBot"],["local","只使用独立密钥"]],v=>set(id,"credential_source",v))),
-        !base?line("额度来源",selected(p.quota_mode,quotaChoices,v=>set(id,"quota_mode",v))):null,
-        !base?num(id,"minimum_remaining_percent","最低剩余百分比",0,100,.1):null,
-        !base?num(id,"manual_total","手动总额度（仅手动模式）",0,1e9,.01):null,
-        !base?num(id,"manual_remaining","手动剩余额度",0,1e9,.01):null,
-        !base?num(id,"manual_percent","手动剩余百分比",0,100,.1):null,
-        num(id,"timeout_seconds","单次超时（秒）",2,60),
-        num(id,"max_results","搜索返回上限",1,10),
-        num(id,"cooldown_seconds","失败冷却（秒）",10,86400),
-        num(id,"minute_limit",tiny?"搜索 / 分钟":"每分钟请求",0,100000),
-        num(id,"hour_limit",tiny?"搜索 / 小时":"每小时请求",0,100000),
-        num(id,"day_limit",tiny?"搜索 / 24小时":"每24小时请求",0,100000),
-        tiny?num(id,"read_minute_limit","读取 / 分钟",0,100000):null,
-        tiny?num(id,"read_hour_limit","读取 / 小时",0,100000):null,
-        tiny?num(id,"read_day_limit","读取 / 24小时",0,100000):null),
-      tiny?h("p",{class:"help"},"免费窗口：搜索 30/min、500/h；读取 150/min、1000/24h。更高值仍受此保守上限限制；不使用付费代理/Agent。"):
-        h("p",{class:"help"},"0 表示不设该本地请求窗口上限；服务端仍可限额。人工额度需自己维护。"));
-  });
-  return h("div",{},h("p",{class:"help"},"独立密钥在学习中心 → 外部数据维护，配置草稿不会保存或回显密钥。搜索与读取合计限流，TinyFish 例外（两个独立窗口）。"),rows);
+        if(hasCustom&&draft.quota_mode==="auto"){
+          const t=(key,name,hint)=>line(name,input(draft[key],v=>{draft[key]=v.trim();},hint));
+          advanced.append(t("quota_url","官方 HTTPS 额度地址（GET）","https://…/usage"),
+            picker("quota_auth","认证方式",[["native","供应商默认"],["bearer","Bearer"],["api_key","X-API-Key"]]),
+            t("quota_total_path","总次数 JSON 路径","data.total"),
+            t("quota_used_path","已用次数 JSON 路径","data.used"),
+            t("quota_remaining_path","剩余次数 JSON 路径","data.remaining"),
+            numeric("quota_interval","刷新间隔（分钟）",1,1440));
+        }
+      }
+      stats=h("div",{class:"toolbar"});
+      last=h("div",{class:"help"});
+      const choices=[["unknown","不追踪额度"],["manual","手动次数 + 本地计数"]];
+      if(!isBase)choices.splice(1,0,["auto","自动查询"]);
+      if(before.quota_mode==="percent")choices.push(["percent","旧配置：手动百分比"]);
+      pageBody.replaceChildren(...[
+        section("基础",check("启用此供应商",draft.enabled,v=>{draft.enabled=v;}),
+          isBase?h("span",{class:"help"},"B 站公开基础信息，无需密钥"):
+            picker("credential_source","密钥来源",[["auto","自动：AstrBot 优先"],["astrbot","只使用 AstrBot"],["local","只使用独立密钥"]])),
+        section("查询策略",numeric("timeout_seconds","单次超时（秒）",2,60),numeric("cooldown_seconds","失败冷却（秒）",10,86400),
+          isBase?null:numeric("max_results","搜索返回上限",1,10),
+          id==="exa"?picker("search_type","Exa 搜索类型",["auto","lite","deep-lite","deep"].map(x=>[x,x])):null),
+        section("额度管理",picker("quota_mode","额度来源",choices,()=>{
+          for(const key of ["manual_total","manual_remaining","manual_reset_days","manual_percent","minimum_remaining_percent","quota_interval"])invalid.delete(key);
+          drawQuota();updateStatus();
+        })),
+        quotaFields,
+        hasCustom?h("details",{class:"web-provider-section"},h("summary",{},"高级 · 自定义额度接口"),advanced):null,
+        section("本地请求频率",
+          ...["minute","hour","day"].map((key,i)=>numeric(key+"_limit",(isTiny?"搜索 / ":"每")+["分钟","小时","24小时"][i],0,100000)),
+          ...(isTiny?["minute","hour","day"].map((key,i)=>numeric("read_"+key+"_limit","读取 / "+["分钟","小时","24小时"][i],0,100000)):[])),
+        section("连接与测试",stats,last,
+          h("div",{class:"toolbar"},btn("测试连接",()=>safe(()=>action("probe")),"small"),testQuota))
+      ].filter(Boolean));
+      drawQuota();
+      updateStatus();
+      statusRequest.then(()=>{if(modal.open&&serial===renderVersion)updateStatus();});
+      pageBody.scrollTop=0;
+      disabled(false);
+    }
+    draw();modal.showModal();
+  }
+  return h("div",{},h("p",{class:"help"},"每次打开一家供应商。独立密钥在学习中心 → 外部数据维护。"),overview);
 }
 function webRouteEditor(f,value,update,refresh){
   const routes=clone(value||f.default),box=h("div",{class:"web-route-list"});
@@ -1396,6 +1563,7 @@ async function openJsonEditor(){
     feedback.textContent="已载入，尚未应用。";
   })});
   file.hidden=true;
+  page.querySelector?.(".config-fields-mount")?.replaceChildren();
   showDialog("JSON 编辑",[
     h("div",{class:"toolbar"},
       iconBtn("copy","复制 JSON",()=>safe(async()=>{
@@ -1414,7 +1582,7 @@ async function openJsonEditor(){
     state.draft=clone(checked.config||proposed);
     state.invalidJson={};state.mappingDrafts={};markDirty();
     drawConfig();notice("JSON 已应用到草稿，保存配置后生效。","success");
-  },"应用到草稿",{wide:true});
+  },"应用到草稿",{wide:true,onClose:()=>{if(state.tab==="config"&&state.editMode==="form")drawConfig();}});
 }
 function optBinding(group, field, value, change) {
   const opts = state.options[field.widget] || [];
@@ -1870,6 +2038,35 @@ function billingEditor(val,update,path){
   }
   draw();return box;
 }
+function webQueryLimitsEditor(f,value,update,path){
+  const draft=clone(value);
+  const columns=[
+    ["searches","搜索次数"],["reads","读取次数"],["requests","总请求数"],
+    ["seconds","耗时（秒）"],["evidence_tokens","证据 Token"]
+  ];
+  const tiers=[["quick","快速"],["standard","标准"],["deep","深度"]];
+  return h("div",{class:"web-query-limits"},tiers.map(([tier,name])=>{
+    const row=(draft[tier]||={});
+    return h("fieldset",{class:"web-provider-section"},
+      h("legend",{},name),h("div",{class:"web-provider-fields"},columns.map(([key,title])=>{
+        const field=path+"."+tier+"."+key;
+        const [min,max]=f.limits[key];
+        const ctl=h("input",{type:"number",step:1,min,max,value:row[key]??f.default[tier][key],
+          "aria-label":name+" · "+title,oninput:e=>{
+            const raw=e.target.value;
+            const number=Number(raw);
+            const valid=raw!==""&&Number.isInteger(number)&&number>=min&&number<=max;
+            if(valid)delete state.invalidJson[field];
+            else state.invalidJson[field]="请输入 "+min+"～"+max+" 的整数";
+            e.target.setCustomValidity(state.invalidJson[field]||"");
+            row[key]=valid?number:raw;
+            update(clone(draft));
+          }});
+        if(state.invalidJson[field])ctl.setCustomValidity(state.invalidJson[field]);
+        return line(title,ctl);
+      })));
+  }));
+}
 function fieldControl(group, f, parent = null, refresh = drawConfig) {
   const top = (state.draft[group.key] ||= {});
   const section = parent ? (top[parent.key] ||= clone(parent.default)) : top;
@@ -1898,6 +2095,7 @@ function fieldControl(group, f, parent = null, refresh = drawConfig) {
   if(f.widget==="billing_accounts")return billingEditor(val,update,path);
   if(f.widget==="web_providers")return webProviderEditor(f,val,update,refresh);
   if(f.widget==="web_routes")return webRouteEditor(f,val,update,refresh);
+  if(f.widget==="web_query_limits")return webQueryLimitsEditor(f,val,update,path);
   if(group.key==="budget"&&f.key==="module_call_limits")return moduleLimitsControl(f,val,update,path);
   if(["pricing","embedding_limits","rank_labels","skill_aliases","skill_slots","examples","negative_examples"].includes(f.key)&&!parent)
     return keyedRowsEditor(path,val,update,f.key);
@@ -2042,7 +2240,7 @@ function helpTip(description) {
 }
 function fieldRow(group, f, parent = null, refresh) {
   const path = fieldPath(group, f, parent);
-  const wide = ["kb_bindings","group_labels","relay_groups","billing_accounts","web_providers","web_routes"].includes(f.widget)||
+  const wide = ["kb_bindings","group_labels","relay_groups","billing_accounts","web_providers","web_routes","web_query_limits"].includes(f.widget)||
     ["pricing","embedding_limits","skill_aliases","skill_slots","examples","negative_examples"].includes(f.key);
   return h("div", {class:"field" + (wide ? " wide" : ""), "data-field": path},
     h("div", {},
@@ -2636,7 +2834,7 @@ function processingFlow(){
 function drawConfig() {
   clearPartitionTracking("list");
   const form = state.editMode === "form";
-  const groupContainer = h("div");
+  const groupContainer = h("div",{class:"config-fields-mount"});
   const subnav = h("div", { class: "config-subnav", "aria-label": "当前模块子区块导航" });
   const picker = selected(state.configCategory,
     [["", "全部模块"], ...configGroups(state.config.schema).map(group => [group.key, group.label])],

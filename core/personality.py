@@ -184,7 +184,7 @@ def style_rules(settings, scene, detail, *, session_type="group", engagement="re
     elif scene in ("casual", "banter") and detail != "detailed":
         specific = f"这是日常轻松聊天，像和{partner}随口互动一样自然回应，可短句、附和、带个人偏好；保持真诚鲜活。"
     elif scene in ("game", "question", "technical", "correction"):
-        specific = "本轮认真回答实际问题，先给清晰结论与必要依据，准确使用单位和术语；发现理解有误可以坦然纠正。"
+        specific = "认真回答实际问题，像熟悉的群友一样顺着话题说，给必要依据，准确使用单位和术语；发现理解有误可以坦然纠正。"
     else:
         specific = "自然顺着对方的情绪与话题回应，真诚有温度，不做作、不擅自许诺。"
     return "\n".join(x for x in (common, specific) if x)
