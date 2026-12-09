@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,8 +20,9 @@ class LocalImage:
 
 
 class ChatHistory:
-    def __init__(self, store):
+    def __init__(self, store, log=None):
         self.store = store
+        self.log = log
         self.directory = store.path.parent / "chat_media"
         self.slots = asyncio.Semaphore(2)
 
@@ -41,17 +43,29 @@ class ChatHistory:
 
     async def capture_image(self, host, scope, item, cfg, *, eligible=None):
         await asyncio.to_thread(self.index, scope, item, "image")
+        started = time.monotonic()
+        download_start = None
+        status = "failed"
+        def record(code, outcome, **metrics):
+            if self.log:
+                self.log.emit("VISION", code, scope=scope, stage="ingress", source="archive",
+                              status=outcome, asset_ids=[item.asset_id], **metrics)
         try:
             async with self.slots:
                 if eligible and not await eligible():
+                    status = "access_changed"
                     await asyncio.to_thread(self.update,scope,item.asset_id,status="unavailable")
                     return
+                download_start = time.monotonic()
                 path = await asyncio.wait_for(host.image_file(item.component), 12)
+                record("image_download", "ok", elapsed_ms=round((time.monotonic() - download_start) * 1000))
+                download_start = None
                 data, mime = await asyncio.to_thread(read_media, path,
                     {"image/png", "image/jpeg", "image/webp", "image/gif"})
                 if len(data) > 12 * 1024 * 1024:
                     raise ValueError("image too large")
                 if eligible and not await eligible():
+                    status = "access_changed"
                     await asyncio.to_thread(self.update,scope,item.asset_id,status="unavailable")
                     return
                 def save():
@@ -64,8 +78,17 @@ class ChatHistory:
                             dest.write_bytes(data)
                         self.update(scope, item.asset_id, path=dest.name, size=len(data), status="available")
                 await asyncio.to_thread(save)
-        except Exception:
+                status = "available"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Exception as exc:
+            status = "timeout" if isinstance(exc, asyncio.TimeoutError) else "failed"
+            if download_start is not None:
+                record("image_download", status, elapsed_ms=round((time.monotonic() - download_start) * 1000))
             await asyncio.to_thread(self.update, scope, item.asset_id, status="unavailable")
+        finally:
+            record("image_archive", status, elapsed_ms=round((time.monotonic() - started) * 1000))
         # Enforce the shared byte cap even during a burst of incoming images.
         await asyncio.to_thread(self.cleanup, cfg)
 

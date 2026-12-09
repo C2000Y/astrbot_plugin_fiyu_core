@@ -1275,6 +1275,8 @@ SCHEMA = [
                 "独立日志记录决策原因、用量和异常类别，不包含 API Key 或完整提示词。",
                 choices=["DEBUG", "INFO", "WARNING", "ERROR"],
             ),
+            field("public_web_details", "公开查询诊断", False,
+                  "按需记录群聊发出的公开搜索词、结果摘录及主模型收到的公开证据。建议复测后关闭。"),
             field(
                 "retention_days",
                 "日志保留天数",

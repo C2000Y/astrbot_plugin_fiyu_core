@@ -7,6 +7,7 @@ import jsonschema
 from .dota import fit_stats_payload
 from .dota_details import EFFECTS, fit_knowledge_payload
 from .dota_query import RANK_METRICS, TREND_METRICS
+from .diagnostics import traced_call
 from .memory import fit_recall_payload, normalize_proposals
 from .chat_history import ChatHistory
 from .vision import image_irrelevant
@@ -511,6 +512,7 @@ class ToolRouter:
                 return await self.web.inspect_images(meta,cfg,args["image_ids"])
         return {"error": "该工具不可用"}
 
+    @traced_call
     async def expand(self, plan, ready, args, meta, current, batch):
         spec = next((s for s in ready if s["name"] == "open_tools"), None)
         live = self.config.snapshot()
@@ -529,6 +531,7 @@ class ToolRouter:
         self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=",".join(result["expanded"]))
         return dump(result)
 
+    @traced_call
     async def execute(self, specs, name, args, meta, cfg, event, current, batch):
         spec = next((s for s in specs if s["name"] == name), None)
         # Re-check currently configured access before running any tool in a long conversation.
@@ -538,7 +541,9 @@ class ToolRouter:
         )
         latest = next((s for s in latest_specs if s["name"] == name), None)
         if not spec or not latest:
+            self.log.emit("TOOL", "rejected", scope=meta["scope"], status="unauthorized")
             return dump({"error": "该工具未授权"})
+        self.log.emit("TOOL", "invoked", "DEBUG", scope=meta["scope"], tool=spec["name"])
         if not isinstance(args, dict):
             return dump({"error": "参数必须为 JSON 对象"})
         try:

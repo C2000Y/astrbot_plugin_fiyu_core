@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 
+from .diagnostics import traced_call
 from .telemetry import BudgetExceeded, ModelFailure
 from .util import clean, json_value, now
 
@@ -139,6 +141,7 @@ class VisionService:
     def __init__(self, host, store, gateway, log):
         self.host, self.store, self.gateway, self.log = host, store, gateway, log
 
+    @traced_call
     async def describe(self, meta, cfg, candidates, turn, eligible, *, stage, module="vision", allow_model=True,
                        focus="", force_refresh=False, association="direct"):
         ocr = module == "ocr"
@@ -153,14 +156,19 @@ class VisionService:
         for picture in candidates:
             identity = picture.identity()
             if identity not in turn.files:
+                started = time.monotonic()
                 try:
                     path = await asyncio.wait_for(self.host.image_file(picture.component), timeout=12)
                     digest = await asyncio.to_thread(image_digest, path)
                     turn.files[identity] = (digest, path)
+                    self.log.emit("VISION", "image_download", scope=scope, stage=stage, source="foreground",
+                                  task=module, status="ok", asset_ids=[picture.asset_id],
+                                  elapsed_ms=round((time.monotonic() - started) * 1000))
                 except Exception as exc:
                     turn.files[identity] = None
-                    self.log.emit("VISION", "image_unavailable", "DEBUG", scope=scope, stage=stage,
-                                  task=module, asset_ids=[picture.asset_id],
+                    self.log.emit("VISION", "image_unavailable", scope=scope, stage=stage,
+                                  source="foreground", task=module, asset_ids=[picture.asset_id],
+                                  elapsed_ms=round((time.monotonic() - started) * 1000),
                                   error_kind="timeout" if isinstance(exc, asyncio.TimeoutError) else "unknown")
             file = turn.files[identity]
             if file is not None:
@@ -191,6 +199,11 @@ class VisionService:
         authorized_keys = dict.fromkeys(key_for(pic) for pic in authorized)
         missing = [key for key in authorized_keys if key is not None and (force_refresh or key not in turn.descriptions)]
         if missing and allow_model:
+            missing_keys = set(missing)
+            requested_ids = [pic.asset_id for pic in authorized if key_for(pic) in missing_keys]
+            self.log.emit("VISION", "analysis_requested", scope=scope, stage=stage, task=module,
+                          input_count=len(missing), force_refresh=force_refresh, focused=bool(focus),
+                          association=association, asset_ids=requested_ids)
             # Failure is memoized for this batch as well, to avoid a second paid call in reply.
             if not force_refresh:
                 turn.descriptions.update(dict.fromkeys(missing))
@@ -215,9 +228,16 @@ class VisionService:
                     background=module == "vision_observe", output_reserve=600,
                 )
                 content = getattr(resp, "completion_text", "")
-                captions, shape = parse_captions(content, len(missing))
-                self.log.emit("VISION", "response_shape", "DEBUG", scope=scope, stage=stage,
-                              task=module, status=shape, count=len(captions), chars=len(str(content or "")))
+                try:
+                    captions, shape = parse_captions(content, len(missing))
+                except ModelFailure:
+                    self.log.emit("VISION", "response_shape", scope=scope, stage=stage, task=module,
+                                  status="empty" if not str(content or "").strip() else "invalid",
+                                  asset_ids=requested_ids)
+                    raise
+                self.log.emit("VISION", "response_shape", scope=scope, stage=stage, task=module,
+                              status="observed" if any(captions) else "empty", outcome=shape,
+                              count=len(captions), chars=len(str(content or "")), asset_ids=requested_ids)
                 authorized = await eligible(candidates)
                 still_allowed = {key_for(pic) for pic in authorized}
                 for key, value in zip(missing, captions):
@@ -259,7 +279,7 @@ class VisionService:
                 if association == "cached_recent":
                     entry["reused"] = True
                 descriptions.append(entry)
-        self.log.emit("VISION", "image_summary", "DEBUG", scope=scope, stage=stage,
+        self.log.emit("VISION", "image_summary", scope=scope, stage=stage,
                       task=module, selected=len(candidates), cache_hits=cache_hits,
                       reused=reused, analyzed=analyzed, association=association,
                       asset_ids=asset_ids[:16], output_count=len(descriptions))

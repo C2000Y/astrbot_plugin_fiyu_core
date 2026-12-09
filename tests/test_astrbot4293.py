@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 try:
     from astrbot.api.message_components import At, AtAll, File, Image, Plain, Poke, Record, Reply, Video
     from astrbot.api.star import StarTools
+    from astrbot.api.web import PluginRequest, bind_request_context
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
@@ -18,6 +19,7 @@ try:
     from astrbot.core.provider.entities import LLMResponse, TokenUsage
     from astrbot.core.star.star import StarMetadata
     from astrbot.core.star.star_handler import EventType, star_handlers_registry
+    from starlette.requests import Request
     from astrbot_plugin_fiyu_core.host import AstrHost
     from astrbot_plugin_fiyu_core.main import FiyuCore
 
@@ -203,6 +205,15 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
         c = C()
         plugin = FiyuCore(c)
+
+        async def get(route, query=b""):
+            path = f"/astrbot_plugin_fiyu_core/{route}"
+            handler, _ = c.routes[path]
+            req = Request({"type": "http", "method": "GET", "scheme": "http", "path": path,
+                           "headers": [], "query_string": query})
+            with bind_request_context(PluginRequest(req, plugin_name="astrbot_plugin_fiyu_core")):
+                return json.loads((await handler()).body)
+
         with TemporaryDirectory() as d:
             with patch.object(StarTools, "get_data_dir", return_value=Path(d)):
                 await plugin.initialize()
@@ -210,7 +221,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(plugin.engine.running)
                     for route, method in (
                         ("overview", "GET"), ("config", "GET"), ("config/save", "POST"),
-                        ("usage", "GET"), ("action", "POST"), ("personas/merge_options", "GET"),
+                        ("usage", "GET"), ("logs", "GET"), ("action", "POST"), ("personas/merge_options", "GET"),
                         ("personas/merge_preview", "POST"), ("personas/merge_apply", "POST"),
                         ("users/identity/link", "POST"), ("users/identity/profile", "POST"),
                         ("users/identity/private_limit", "POST"), ("media/dependencies/install", "POST"),
@@ -218,12 +229,17 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                         handler, methods = c.routes[f"/astrbot_plugin_fiyu_core/{route}"]
                         self.assertTrue(callable(handler))
                         self.assertEqual(methods, [method])
-                    overview = json.loads((await plugin.api_overview()).body)
+                    overview = await get("overview", b"external=0")
                     self.assertEqual(overview["mode"], "off")
                     self.assertEqual(overview["embedding"]["state"], "disabled")
-                    value = json.loads((await plugin.api_config()).body)
+                    value = await get("config")
                     self.assertTrue(value["schema"])
                     self.assertEqual(value["config"]["logs"]["retention_days"], 15)
+                    self.assertFalse(value["config"]["logs"]["public_web_details"])
+                    plugin.engine.log.emit("CHAT", "native_log_test", turn_id=123)
+                    plugin.engine.log.emit("CHAT", "native_log_test", turn_id=124)
+                    logs = await get("logs", b"turn_id=123")
+                    self.assertEqual([item["turn_id"] for item in logs["items"]], [123])
                 finally:
                     await plugin.terminate()
                 self.assertFalse(plugin.engine.running)

@@ -21,6 +21,8 @@ import aiohttp
 
 from .access import allowed, trusted_features
 from .util import atomic_json, clean, dump, now, read_json, stamp, unsafe_secret
+from .. import __version__
+from .diagnostics import traced_call, turn_trace
 from .web_config import AUTO_QUOTA, EXA_TYPES, LABELS, PROVIDERS, limits_for, valid_quota_url
 from .web_content import (BLOCKED_PAGE, bili_link, cost_fields, image_url, kind_for, links_from_text,
                           missing_fields, normalize_read, normalize_search, plain,
@@ -232,7 +234,7 @@ class WebTransport:
                     if not known_public:
                         await asyncio.wait_for(resolver.resolve(origin.hostname,443),min(3,timeout))
                 async with session.request(method,url,headers={"Accept":"application/json",
-                        "User-Agent":"Fiyu-Core/0.3.12",**headers},params=params,json=body,
+                        "User-Agent":f"Fiyu-Core/{__version__}",**headers},params=params,json=body,
                         allow_redirects=False) as response:
                     status=response.status
                     if operation=="redirect":
@@ -593,7 +595,10 @@ class WebService:
             self.recent_umos.move_to_end(meta["umo"])
             while len(self.recent_umos)>16:
                 self.recent_umos.popitem(last=False)
-        return self.credentials.all(cfg["web"],meta.get("umo"))
+        keys = self.credentials.all(cfg["web"], meta.get("umo"))
+        if (trace := turn_trace.get()) and trace.public_group and cfg["logs"]["public_web_details"]:
+            trace.web_secrets.update(key for key, _ in keys.values() if key)
+        return keys
 
     def _cache_key(self,meta,cfg,keys,scene,value,mode):
         settings=cfg["web"]
@@ -688,6 +693,7 @@ class WebService:
                     t.cancel()
             await asyncio.gather(task,stopper,return_exceptions=True)
 
+    @traced_call
     async def _attempt(self,provider,operation,value,key,meta,state,cfg,*,event=None,scene=None):
         # Live source and quota settings are checked again before every fallback.
         live=self.config.snapshot()
@@ -737,6 +743,7 @@ class WebService:
                 status="turn_limit"
                 return None,status
             state.attempts+=1
+            request_no=state.attempts
             sent=True
             self._start_wait_notice(meta,state,current)
             state.last_request_id=ident
@@ -745,6 +752,13 @@ class WebService:
                 request=self.host.web_search(event,value)
             else:
                 request=self._request(provider,operation,value,key,timeout,p)
+            if operation == "search":
+                query = value[:128] if provider == "legacy" and self._legacy_name(meta.get("umo")) == "deepseek" else value
+                self.log.public_web("outbound_search", scope=meta["scope"], provider=provider,
+                                    query=query.replace(key, "[已隐藏]") if key else query, request_no=request_no)
+            elif operation in ("read", "redirect"):
+                self.log.public_web("outbound_read", scope=meta["scope"], provider=provider,
+                                    url=value, task=operation, request_no=request_no)
             payload=await self._wait_request(request,timeout,meta.get("_web_stop_event"))
             if not await self.authorized(meta):
                 status="access_changed"
@@ -772,7 +786,7 @@ class WebService:
             if sent:
                 self.ledger.finish(ident,status,elapsed,units,unit,cooldown)
                 self.log.emit("WEB","request",scope=meta["scope"],provider=provider,
-                    task=operation,status=status,elapsed_ms=elapsed,cost=units,unit=unit)
+                    task=operation,status=status,elapsed_ms=elapsed,cost=units,unit=unit,request_no=request_no)
             else:
                 self.ledger.cancel_reservation(ident)
 
@@ -787,6 +801,7 @@ class WebService:
     def _stop_reason(reason):
         return reason in ("turn_limit","access_changed")
 
+    @traced_call
     async def search(self,meta,cfg,event,query,site="auto"):
         query=query.strip()
         if not query or unsafe_secret(query):
@@ -804,6 +819,8 @@ class WebService:
             if not await self.authorized(meta):
                 return {"error":"会话已停用"}
             memo=("search",query.casefold(),site)
+            if memo in state.memo:
+                self.log.emit("WEB", "cache_hit", scope=meta["scope"], task="search", source="turn")
             if memo not in state.memo:
                 prior=state.searches
                 result=await self._search(meta,cfg,event,query,site,state)
@@ -823,7 +840,7 @@ class WebService:
         if cached:=self._cached(key,cfg):
             state.links.update(r["url"] for r in cached.get("results",[]))
             state.links.update(cached.get("links",[]))
-            self.log.emit("WEB","cache_hit",scope=meta["scope"],task="search")
+            self.log.emit("WEB","cache_hit",scope=meta["scope"],task="search",source="session")
             return cached
         if state.searches>=state.limits.get("searches",12):
             return {"error":"本轮搜索上限已到","results":[]}
@@ -844,6 +861,8 @@ class WebService:
             self.log.emit("WEB","route",scope=meta["scope"],provider=provider,task="search",
                          status=status,count=len(results))
             if results:
+                self.log.public_web("ranked_results", scope=meta["scope"], provider=provider,
+                                    rows=results, request_no=state.attempts, count=len(results))
                 result={"status":"ok","provider":provider,"results":results,"attempts":traces}
                 state.links.update(r["url"] for r in results)
                 self._save(key,cfg,result)
@@ -925,6 +944,7 @@ class WebService:
                         return True
         return False
 
+    @traced_call
     async def read(self,meta,cfg,url,mode="auto"):
         canonical=public_url(url)
         state=self.turn(meta)
@@ -934,6 +954,8 @@ class WebService:
             if not await self.authorized(meta):
                 return {"error":"会话已停用"}
             memo=("read",canonical,mode)
+            if memo in state.memo:
+                self.log.emit("WEB", "cache_hit", scope=meta["scope"], task="read", source="turn", mode=mode)
             if memo not in state.memo:
                 prior=state.reads
                 result=await self._read(meta,cfg,canonical,mode,state)
@@ -951,6 +973,7 @@ class WebService:
             short_key=(meta["scope"],"short",url)
             cached=self._cached(short_key,cfg)
             if cached:
+                self.log.emit("WEB", "cache_hit", scope=meta["scope"], task="redirect", source="session")
                 url=cached["url"]
             else:
                 visited={url}
@@ -986,7 +1009,7 @@ class WebService:
             if cached.get("page",{}).get("url"):
                 state.links.add(cached["page"]["url"])
             self._expose_images(cached,state)
-            self.log.emit("WEB","cache_hit",scope=meta["scope"],task="read")
+            self.log.emit("WEB","cache_hit",scope=meta["scope"],task="read",source="session",mode=mode)
             return cached
         if state.reads>=state.limits.get("reads",12):
             return {"error":"本轮页面读取上限已到","source_url":source}
@@ -1048,6 +1071,7 @@ class WebService:
                 state.images[ident]=img["url"]
                 img["id"]=ident
 
+    @traced_call
     async def inspect_images(self,meta,cfg,ids):
         from .stickers import image_metadata, preview_bytes
         from .vision import parse_captions

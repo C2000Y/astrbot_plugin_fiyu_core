@@ -19,6 +19,7 @@ from .config import ConfigStore
 from .clock import app_timezone, clock_scope, engine_clock
 from .billing import BillingError, fingerprint as billing_fingerprint, public_reason, validate_account
 from .decision import DECISION_SYSTEM, DecisionTraffic, has_signal, parse_judgment
+from .diagnostics import TurnTrace, trace_turn, traced_call, turn_trace
 from .dota import DotaService
 from .opendota_quota import request_scope
 from .memory import MemoryService, protocol_bot_message, safe_identity_links, transcript
@@ -96,6 +97,7 @@ class Pending:
     replan_parent: int = 0
     cooldown: list[str] = field(default_factory=list)
     vision: VisionTurn = field(default_factory=VisionTurn)
+    trace: TurnTrace | None = None
 
 
 @dataclass
@@ -145,8 +147,8 @@ class Engine:
         self.presets = PresetStore(root)
         self.store = Store(root / "fiyu.sqlite3")
         self.store.clock = self.config.clock
-        self.history = ChatHistory(self.store)
         self.log = DailyLog(root / "logs", self.config, logger)
+        self.history = ChatHistory(self.store, self.log)
         self.gateway = ModelGateway(host, self.store, self.config, self.log)
         self.vision = VisionService(host, self.store, self.gateway, self.log)
         self.stickers = StickerService(root,self.store,self.history,host,self.gateway,self.config,self.log)
@@ -451,6 +453,17 @@ class Engine:
             return
         if row.get("blocked"):
             return
+        trace = TurnTrace(row["seq"], meta["kind"] == "group")
+        with trace_turn(trace):
+            await self._accept_message(event, info, persona, meta, state, cfg, row, directed,
+                                       name_hit, denied, active, incoming)
+
+    async def _accept_message(self, event, info, persona, meta, state, cfg, row, directed,
+                              name_hit, denied, active, incoming):
+        scope = meta["scope"]
+        self.log.emit("CHAT", "message_received", scope=scope, platform=meta["platform"],
+                      session_kind=meta["kind"], directed=directed, images=row["image_count"],
+                      media_count=len(incoming) if not denied else 0, has_text=bool(info["text"] and not denied))
         if not denied and cfg["tools"]["web_enabled"] and trusted_features(meta,cfg):
             # Only safe canonical references, kept in the same session's bounded
             # recent index. The ordinary transcript still redacts URLs.
@@ -511,7 +524,7 @@ class Engine:
         self.log.emit("DECISION", "addressing", "DEBUG", scope=scope, turn_id=row["seq"],
                       mention_target=info["mention_target"], name_hit=name_hit,
                       mention_verified=bool(info.get("mention_verified", False)), directed=directed)
-        pending = Pending(event, row, info, persona, denied)
+        pending = Pending(event, row, info, persona, denied, trace=turn_trace.get())
         if active and directed and not denied and not info["at_others"]:
             intent = info.get("media_intent") or MediaIntent()
             prior_task = info.get("pending_media_task")
@@ -582,6 +595,7 @@ class Engine:
         if state.worker is None or state.worker.done():
             state.worker = self.spawn(self._worker(meta, state), "chat")
 
+    @traced_call
     async def _archive_image(self,meta,pic,cfg,persona=None):
         async def eligible():
             live=effective_config(self.config.snapshot(),meta["scope"])
@@ -620,17 +634,29 @@ class Engine:
             current_meta = {**meta, "umo": latest.info["umo"], "uid": latest.row["uid"]}
             if not self.scope_managed(current_meta, cfg):
                 continue
-            try:
-                await self._handle_batch(current_meta, state, batch, cfg)
-            except Exception as e:
-                self.log.emit(
-                    "CHAT",
-                    "batch_exception",
-                    "ERROR",
-                    scope=meta["scope"],
-                    exception=type(e).__name__,
-                )
+            trace = latest.trace or TurnTrace(latest.row["seq"], meta["kind"] == "group")
+            with trace_turn(trace):
+                await self._run_batch(current_meta, state, batch, cfg)
         state.worker = None
+
+    async def _run_batch(self, meta, state, batch, cfg):
+        scope = meta["scope"]
+        start = time.monotonic()
+        status = "complete"
+        self.log.emit("CHAT", "turn_started", scope=scope, count=len(batch),
+                      message_seqs=[p.row["seq"] for p in batch],
+                      related_turn_id=batch[-1].replan_parent or None)
+        try:
+            await self._handle_batch(meta, state, batch, cfg)
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Exception as exc:
+            status = "failed"
+            self.log.emit("CHAT", "batch_exception", "ERROR", scope=scope, exception=type(exc).__name__)
+        finally:
+            self.log.emit("CHAT", "turn_finished", scope=scope, status=status,
+                          elapsed_ms=round((time.monotonic() - start) * 1000))
 
     def _interrupt(self,state,pending,cfg):
         turn=state.turn
@@ -647,7 +673,8 @@ class Engine:
             turn.action="stop"
             turn.event.set()
             state.pending=deque(p for p in state.pending if p.replan_parent!=turn.seq)
-            self.log.emit("INTERRUPT","explicit_stop",scope=pending.row["scope"])
+            self.log.emit("INTERRUPT", "explicit_stop", scope=pending.row["scope"], turn_id=pending.row["seq"],
+                          related_turn_id=turn.seq)
             return "stop"
         if supplement and cfg["interrupt"]["supplement_enabled"] and turn.replan_depth<1 and turn.action!="stop":
             turn.action="supplement"
@@ -656,7 +683,8 @@ class Engine:
             pending.replan_parent=turn.seq
             if turn.web_turn is not None:
                 pending.info["_web_turn"]=turn.web_turn
-            self.log.emit("INTERRUPT","supplement",scope=pending.row["scope"])
+            self.log.emit("INTERRUPT", "supplement", scope=pending.row["scope"], turn_id=pending.row["seq"],
+                          related_turn_id=turn.seq)
             return "supplement"
         return ""
 
@@ -878,6 +906,7 @@ class Engine:
                 turn_id=judgment.target,
                 mode="attention" if continuation else "sampled" if ordinary else "named",
                 intent=intent,
+                query_signal=judgment.query_signal,
                 input=in_tokens, output=out_tokens, estimated=not bool(in_tokens + out_tokens),
             )
             if not target:
@@ -906,7 +935,18 @@ class Engine:
     async def _describe_vision(self, meta, state, batch, cfg, people, *, stage, allow_model=True,
                                visible_ids=None):
         reply = cfg["reply"]
+        def log_association(status, candidates=(), reusable=()):
+            messages = {p.row["seq"] for p in batch}
+            senders = {p.row["uid"] for p in batch}
+            self.log.emit("VISION", "image_association", scope=meta["scope"], stage=stage, status=status,
+                          input_count=len(state.images), selected=len(candidates), reusable=len(reusable),
+                          in_batch=sum(pic.message in messages for pic in candidates),
+                          same_sender_recent=sum(pic.message not in messages and pic.sender in senders for pic in candidates),
+                          other_recent=sum(pic.message not in messages and pic.sender not in senders for pic in candidates),
+                          quoted=sum(pic.sender != pic.source for pic in candidates),
+                          asset_ids=[pic.asset_id for pic in (*candidates, *reusable)])
         if image_irrelevant(batch[-1].row["text"]):
+            log_association("unrelated_request")
             return []
         ocr = bool(cfg["models"].get("ocr_provider") and wants_ocr(batch))
         # Full-mode observation retains its existing vision quota. OCR runs only
@@ -917,6 +957,8 @@ class Engine:
         provider = cfg["models"][provider_field]
         if (not reply["image_enabled"] or not provider or self._interrupted(state)
                 or not trusted_features(meta,cfg)):
+            if state.images:
+                log_association("unavailable")
             return []
         blocked = set(cfg["access"]["blocked_users"]) | {p["uid"] for p in people if p["blocked"]}
         candidates = related_images(
@@ -935,6 +977,8 @@ class Engine:
                 ) if pic.identity() not in selected_ids
             ][-reply["images_per_reply"]:]
         if not candidates and not reusable:
+            if state.images or needs_description(batch):
+                log_association("no_match")
             return []
 
         async def eligible(pictures):
@@ -959,7 +1003,9 @@ class Engine:
         candidates = await eligible(candidates) if candidates else []
         reusable = await eligible(reusable) if reusable else []
         if not candidates and not reusable:
+            log_association("access_changed")
             return []
+        log_association("matched", candidates, reusable)
         if stage == "observe":
             if not candidates:
                 return []
@@ -1043,6 +1089,9 @@ class Engine:
             return [pic for pic in pictures if pic.timestamp >= live_cutoff and pic.sender not in denied
                     and pic.source not in denied and self.scope_managed({**meta, "uid": pic.sender}, live)]
 
+        self.log.emit("VISION", "image_inspect_requested", scope=scope, stage="tool",
+                      mode=mode, force_refresh=bool(mode == "detail" and focus),
+                      input_count=len(asset_ids), missing_count=len(missing), asset_ids=list(asset_ids))
         turn = VisionTurn()
         results = await self.vision.describe(
             meta, cfg, chosen, turn, eligible, stage="tool",
@@ -1338,6 +1387,9 @@ class Engine:
             return ""
         if "media" in plan.available and (intent.kind or direct and any(s["name"]=="plan_media" for s in specs)):
             plan.selected.add("media")
+        self.log.emit("TOOL", "reply_route", scope=meta["scope"], status=reply_intent, direct=direct,
+                      groups=",".join(sorted(plan.selected)), count=len(plan.visible()),
+                      query_signal=target.info.get("query_signal", "none"))
         request_data["available_tool_categories"] = [plan.labels.get(g, g) for g in sorted(plan.available)]
         request_data["capabilities"] = self.capabilities.snapshot(turn_meta, cfg, plan)
         if private_whitelisted(meta,cfg) and cfg["memory"]["enabled"]:
@@ -1408,6 +1460,7 @@ class Engine:
             plan=plan, explicit=explicit, direct=direct, can_silent=can_silent,
             turn_id=target.row["seq"], event=target.event, current=current,
             batch_rows=[p.row for p in batch],
+            public_evidence=request_data.get("public_evidence"),
         )
         return await self.reply_service.run(turn, lambda: self.running and not self._interrupted(state))
 
@@ -1428,6 +1481,8 @@ class Engine:
         if meta["platform"] in ("qq_official", "qq_official_webhook"):
             content = qq_literal_ordered_lists(content)
         if not content or cancelled():
+            self.log.emit("REPLY", "not_submitted", scope=meta["scope"], turn_id=target.row["seq"],
+                          status="cancelled" if cancelled() else "empty")
             return False
         original_chars = len(content)
         content = limit_reply(content, r["max_reply_chars"])
@@ -1593,6 +1648,7 @@ class Engine:
             reason=reason,
             status=status,
             batch=len(batch),
+            message_seq=target.row["seq"] if target else None,
         )
         if not target:
             return

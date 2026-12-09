@@ -314,7 +314,7 @@ const configSubblocks = {
   ],
   logs: [
     { id: "logs_main", title: "独立日志与轮转", desc: "控制独立运行日志等级、保留天数与单日分片体积上限",
-      fields: ["timezone_offset", "level", "retention_days", "max_file_mb"] },
+      fields: ["timezone_offset", "level", "public_web_details", "retention_days", "max_file_mb"] },
   ],
   stickers: [
     {id:"sticker_collect",title:"自动收藏与评分",desc:"实际群聊图片按人格后台评分，默认关闭。",fields:["collect_enabled","allowed_groups","personas","provider","likes","dislikes","minimum_score","max_count","max_mb","max_image_kb","daily_evaluations"]},
@@ -4342,6 +4342,7 @@ async function renderLogs(token) {
     q: f.q || "",
     level: f.level || "",
     module: f.module || "",
+    turn_id: f.turn_id || "",
     limit: f.limit,
   }),refreshSessions().catch(()=>[])]);
   if (!still(token)) return;
@@ -4386,6 +4387,12 @@ async function renderLogs(token) {
   q.addEventListener("keydown", (e) => {
     if (e.key === "Enter") pageChange("logs");
   });
+  const turn = input(f.turn_id, (v) => (f.turn_id = v), "轮次编号", "number");
+  turn.min = 1;
+  turn.setAttribute("aria-label", "轮次编号");
+  turn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") pageChange("logs");
+  });
   const rows = (r.items || []).map((x) => [
     h("span",{title:x.time},dt(x.time)),
     badge(
@@ -4394,6 +4401,11 @@ async function renderLogs(token) {
     ),
     x.module,
     x.code,
+    x.turn_id ? btn(String(x.turn_id), () => {
+      f.turn_id = String(x.turn_id);
+      f.q = f.level = f.module = "";
+      pageChange("logs");
+    }) : "—",
     scopeName(x.scope),
     [...new Set([x.status, x.error_kind === "unknown" ? "故障详情不可识别" : x.error_kind, x.reason]
       .filter(Boolean).map(label))].join(" · "),
@@ -4403,9 +4415,9 @@ async function renderLogs(token) {
       Object.entries(x)
         .filter(
           ([k]) =>
-            !["time", "level", "module", "code", "scope", "reason"].includes(k),
+            !["time", "level", "module", "code", "scope", "reason", "turn_id"].includes(k),
         )
-        .map(([k, v]) => `${k}=${v}`)
+        .map(([k, v]) => `${k}=${typeof v === "object" && v !== null ? JSON.stringify(v) : v}`)
         .join(" · "),
     ),
   ]);
@@ -4415,7 +4427,7 @@ async function renderLogs(token) {
       h(
         "p",
         { class: "help" },
-        "原因列区分本地跳过、模型静默、预算与调用异常，支持按原因码搜索。每日或分片日志按配置自动清理，显示最近最多 400 条匹配记录。",
+        "点击轮次编号可查看同一轮的接收、判断、调用和回复。每日或分片日志按配置自动清理，显示最近最多 400 条匹配记录。",
       ),
       h(
         "div",
@@ -4423,12 +4435,13 @@ async function renderLogs(token) {
         d,
         level,
         mod,
+        turn,
         h("div", { class: "grow" }, q),
         btn("搜索", () => pageChange("logs")),
         taskButton("立即维护","maintenance",null,r.actions||{}),
       ),
       table(
-        ["时间 · "+timezoneLabel(), "等级", "模块", "事件", "会话短标识", "原因", "统计"],
+        ["时间 · "+timezoneLabel(), "等级", "模块", "事件", "轮次", "会话短标识", "原因", "详情"],
         rows,
         "logs-table",
       ),

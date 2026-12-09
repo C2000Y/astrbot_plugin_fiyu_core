@@ -13,7 +13,7 @@ const ctx=vm.createContext({window,document,localStorage:{getItem:k=>storage.get
 vm.runInContext(script,ctx);
 (async()=>{
   const bridge=window.AstrBotPluginView;
-  const c=await bridge.apiGet("config");assert.equal(c.version,"0.3.12");
+  const c=await bridge.apiGet("config");assert.equal(c.version,"0.3.13");
   c.config.decision.attention_cooldown_seconds=44;
   const saved=await bridge.apiPost("config/save",{revision:c.revision,config:c.config});
   assert.equal(saved.config.decision.attention_cooldown_seconds,44);

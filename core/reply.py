@@ -69,6 +69,7 @@ class ReplyTurn:
     event: object
     current: str
     batch_rows: list[dict]
+    public_evidence: dict | None = None
 
 
 class ReplyService:
@@ -145,6 +146,9 @@ class ReplyService:
                                   turn_id=turn_id, tool_rounds=rounds, tool_calls=used,
                                   retry=recovering, stage="summary")
             try:
+                web_evidence = [("prefetch", turn.public_evidence)] if turn.public_evidence else []
+                web_evidence.extend((item["tool"], item["result"]) for item in evidence
+                                    if item["tool"] in GROUPS["web"])
                 resp = await self.gateway.generate(
                     "reply",
                     meta["umo"],
@@ -156,6 +160,7 @@ class ReplyService:
                     contexts=turn.examples,
                     tool_results=history,
                     output_reserve=min(1500, cfg["reply"]["max_reply_chars"]),
+                    **({"web_evidence": web_evidence} if web_evidence else {}),
                     **({"force_tool": True} if media_recovery else {}),
                 )
             except Exception as exc:
@@ -262,6 +267,11 @@ class ReplyService:
                         if is_web and any(spec["name"]==name for spec in ready):
                             web_used=True
                             meta["_web_main_used"]=True
+                            status = turn.public_evidence.get("status") if turn.public_evidence else None
+                            self.log.emit("WEB", "followup" if turn.public_evidence else "model_lookup",
+                                          scope=scope, source="main_model", tool=name,
+                                          reason="partial_evidence" if status == "partial" else
+                                          "model_requested_after_prefetch" if turn.public_evidence else "no_prefetch")
                         self.log.emit("TOOL","executing","DEBUG",scope=scope,tool=name,turn_id=turn_id)
                         result = await self.tools.execute(
                             ready,

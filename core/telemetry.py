@@ -14,6 +14,8 @@ from aiohttp import ClientConnectionError
 
 from .budget import (POOL_FIELDS, POOL_LABELS, REPLY_MODULES, budget_pool,
                      budget_snapshot, pool_used)
+from .diagnostics import (call_trace, public_evidence, public_results, public_source,
+                          public_text, traced_call, turn_trace)
 from .embedding import EmbeddingProtocolError, EmbeddingResult, batches, embedding_profile, validated_vectors
 from .util import MAX_REPLY_CHARS, clean, conservative_tokens, day_key, dump, stamp
 
@@ -168,7 +170,25 @@ class DailyLog:
     def emit(
         self, module: str, code: str, level="INFO", *, scope="", reason="", **metrics
     ):
-        # Log site/module names and safe bounded metadata, never prompts or raw exceptions.
+        self._emit(module, code, level, scope, reason, metrics)
+
+    def public_web(self, code, *, scope, query=None, url=None, rows=None, evidence=None, **metrics):
+        trace = turn_trace.get()
+        if not trace or not trace.public_group or not self.config.snapshot()["logs"]["public_web_details"]:
+            return
+        details = {}
+        if query is not None:
+            details["query"] = public_text(query, 240)
+        if url is not None:
+            details["url"] = public_source(url)
+        if rows is not None:
+            details["results"] = public_results(rows)
+        if evidence is not None:
+            details["evidence"] = public_evidence(evidence)
+        self._emit("WEB", code, "INFO", scope, "", metrics, details)
+
+    def _emit(self, module, code, level, scope, reason, metrics, public_details=None):
+        # Only the public-web projection can include text from queries or evidence.
         cfg = self.config.snapshot()["logs"]
         if getattr(logging, level, logging.INFO) < getattr(
             logging, cfg["level"], logging.INFO
@@ -184,6 +204,16 @@ class DailyLog:
             entry["scope"] = str(scope)[:12]
         if reason:
             entry["reason"] = clean(reason, 160)
+        if trace := turn_trace.get():
+            message = metrics.pop("turn_id", None)
+            entry["turn_id"] = trace.message
+            if type(message) is int and message != trace.message:
+                metrics.setdefault("message_seq", message)
+            call, parent = call_trace.get()
+            if call:
+                entry["call_id"] = call
+            if parent:
+                entry["parent_call_id"] = parent
         for k, v in metrics.items():
             if k == "error_kind":
                 if type(v) is str and v in _MODEL_ERROR_REASONS:
@@ -203,6 +233,8 @@ class DailyLog:
                 entry[k] = v
             elif module == "REPLY" and k == "part_chars" and isinstance(v, list):
                 entry[k] = [n for n in v[:8] if type(n) is int and 0 <= n <= MAX_REPLY_CHARS]
+            elif k == "message_seqs" and isinstance(v, list):
+                entry[k] = [n for n in v[:40] if type(n) is int and n > 0]
             elif k == "asset_ids" and isinstance(v, (list, tuple)):
                 entry[k] = [str(x)[:40] for x in v[:16] if isinstance(x, str) and re.fullmatch(r"[a-z]{3}-\d+-\d+|#\d+", x)]
             elif k == "budget_pool":
@@ -213,8 +245,11 @@ class DailyLog:
                     "At", "AtAll", "Plain", "Record", "Video", "Image", "File", "Reply", "Poke", "Attachment")]
             elif k in ("provider", "tool", "exception", "task", "status", "job", "source", "outcome",
                        "backend", "media_type", "platform", "session_kind", "container", "codec",
-                       "association", "link_state", "mode", "groups", "mention_target", "intent", "unit"):
+                       "association", "link_state", "mode", "groups", "mention_target", "intent", "unit",
+                       "tier", "query_signal"):
                 entry[k] = clean(v, 120)
+        if public_details:
+            entry.update(public_details)
         with self.lock:
             self.recent.append(entry)
             try:
@@ -267,7 +302,7 @@ class DailyLog:
                 reverse=True,
             )
 
-    def list(self, day="", level="", module="", q="", limit=300):
+    def list(self, day="", level="", module="", q="", limit=300, turn_id=0):
         day = day or day_key()
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
             raise ValueError("日期格式错误")
@@ -279,23 +314,44 @@ class DailyLog:
                 if m and m.group(1) == day and not p.is_symlink() and p.is_file():
                     files.append((int(m.group(2) or 0), p))
         # A Dashboard search can read a large daily file without blocking message logging.
-        for _, p in sorted(files):
-            try:
-                with p.open(encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        try:
-                            item = json.loads(line)
-                        except ValueError:
-                            continue
-                        if level and item.get("level") != level:
-                            continue
-                        if module and item.get("module") != module:
-                            continue
-                        if q and q.casefold() not in line.casefold():
-                            continue
-                        result.append(item)
-            except OSError:
+        def entries():
+            for _, p in sorted(files):
+                try:
+                    with p.open(encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            try:
+                                item = json.loads(line)
+                            except ValueError:
+                                continue
+                            if isinstance(item, dict):
+                                yield item, line
+                except OSError:
+                    continue
+
+        related = set()
+        if turn_id:
+            for item, _ in entries():
+                if item.get("turn_id") != turn_id:
+                    continue
+                if item.get("code") == "turn_started":
+                    related.update((item.get("scope"), seq) for seq in item.get("message_seqs", []))
+                if item.get("code") in ("image_association", "image_inspect_requested"):
+                    for asset in item.get("asset_ids", []):
+                        if isinstance(asset, str) and (match := re.fullmatch(r"img-(\d+)-\d+", asset)):
+                            related.add((item.get("scope"), int(match[1])))
+        for item, line in entries():
+            if turn_id and turn_id not in (item.get("turn_id"), item.get("related_turn_id")):
+                ingress = item.get("code") in ("message_received", "addressing", "image_received", "input_received",
+                                               "image_archive") or item.get("code") == "image_download" and item.get("source") == "archive"
+                if not ingress or (item.get("scope"), item.get("turn_id")) not in related:
+                    continue
+            if level and item.get("level") != level:
                 continue
+            if module and item.get("module") != module:
+                continue
+            if q and q.casefold() not in line.casefold():
+                continue
+            result.append(item)
         return {"days": self.days(), "items": list(result)[::-1]}
 
 
@@ -494,6 +550,7 @@ class ModelGateway:
             task=module,
             budget_pool=budget_pool(module),
             input=other + cached,
+            input_other=other,
             cached=cached,
             output=output,
             estimated=estimated,
@@ -503,6 +560,7 @@ class ModelGateway:
             **(failure.log_fields() if failure else {}),
         )
 
+    @traced_call
     async def generate(
         self,
         module: str,
@@ -521,6 +579,7 @@ class ModelGateway:
         images=None,
         output_reserve=300,
         force_tool=False,
+        web_evidence=(),
     ):
         cfg = config or self.cfg.snapshot()
         try:
@@ -550,6 +609,8 @@ class ModelGateway:
         failure = None
         try:
             d = await self._reserve(module, reservation, background, priority, account)
+            for source, payload in web_evidence:
+                self.log.public_web("model_evidence", scope=scope, source=source, evidence=payload)
             try:
                 resp = await asyncio.wait_for(
                     self.host.generate(
@@ -577,6 +638,10 @@ class ModelGateway:
                 raise failure
             failed = False
             return resp
+        except BudgetExceeded:
+            self.log.emit("TOKEN", "model_budget", scope=scope, task=module, provider=provider,
+                          budget_pool=budget_pool(module))
+            raise
         finally:
             try:
                 if d:
@@ -653,6 +718,7 @@ class ModelGateway:
             expected = dimension
             yield start, vectors
 
+    @traced_call
     async def _embed_request(self, profile, texts, cfg, scope, background, expected, authorize):
         pid = profile.provider
         estimate = sum(conservative_tokens(t) for t in texts)
