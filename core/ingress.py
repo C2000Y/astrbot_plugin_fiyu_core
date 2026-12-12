@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Callable
 
@@ -52,7 +53,8 @@ class MessageIngress:
         self.log = log
 
     async def ingest(self, meta: dict, state: SessionState, cfg: dict, info: dict,
-                     person: dict | None, *, active: bool, incoming: list | tuple) -> StoredMessage | None:
+                     person: dict | None, *, active: bool, incoming: list | tuple,
+                     sequence: Future[int] | None = None) -> StoredMessage | None:
         """Resolve addressing before Store.ingest performs the single deduplication check."""
         scope = meta["scope"]
         if not info["directed"] and info.get("unverified_quotes"):
@@ -99,7 +101,7 @@ class MessageIngress:
             directed = self._media_direction(meta, state, cfg, info, incoming, directed, name_hit)
         payload = self._payload(cfg, info, active, directed, name_hit, denied)
         try:
-            row = await self.store.call("ingest", meta, payload, count_received=True)
+            row = await self.store.call("ingest", meta, payload, count_received=True, sequence=sequence)
         except Exception as exc:
             emit_ingress(self.log, "CHAT", "ingest_failed", "WARNING", scope=scope, stage="ingress",
                           exception=type(exc).__name__)

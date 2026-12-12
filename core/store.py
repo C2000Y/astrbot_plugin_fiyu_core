@@ -9,6 +9,7 @@ import sqlite3
 import shutil
 import tempfile
 import threading
+from concurrent.futures import Future
 from datetime import date, timedelta
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -1260,7 +1261,7 @@ class Store:
             return {"changed": len(set(selected)), "display_changed": bool(rename_display)}
 
     def ingest(self, meta: dict, msg: dict, *, count_submission=False,
-               count_received: bool = False) -> dict | None:
+               count_received: bool = False, sequence: Future[int] | None = None) -> dict | None:
         with self.connection() as db:
             db.execute(
                 """INSERT INTO sessions(scope,platform,platform_id,kind,location,persona,umo,last_seen)
@@ -1354,6 +1355,11 @@ class Store:
                 ).fetchone()
             )
             row["user_rule"] = dict(old) if old else {}
+            if sequence is not None:
+                # Publish only the sequence while still holding the writer lock. A later
+                # stop can finish before this thread's result reaches the event loop.
+                # Only the normal successful return authorizes use of the inserted row.
+                sequence.set_result(row["seq"])
             return row
 
     def attach_transcript(self, scope, uid, seq, ordinal, transcript):

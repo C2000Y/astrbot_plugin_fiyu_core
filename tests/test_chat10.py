@@ -1,9 +1,11 @@
 """CHAT-10: hold committed messages before the event loop can admit them."""
 import asyncio
 import json
+import sqlite3
+from contextlib import contextmanager
 from unittest.mock import AsyncMock
 
-from test_core import event, metadata
+from test_core import event, metadata, tool_response
 from test_turn_control import Gate, TurnFixture
 from test_v0314_decisions import judgment
 
@@ -285,3 +287,82 @@ class LateSupplementTests(TurnFixture):
         await asyncio.wait_for(self.state.worker, 5)
         await self.resume(task)
         await self.check(calls=0)
+
+    async def test_repeat_does_not_move_the_first_stop(self):
+        await self.start()
+        await self.stop_turn()
+        task = await self.delay()
+        await self.post("repeat", "先别说")
+        await self.resume(task)
+        await self.check([("b", "新回复")], 2)
+
+    async def test_replan_depth_limit_is_preserved(self):
+        second = Gate()
+        await self.start(second)
+        await self.post("correction", "我说的是去年")
+        self.model.release.set()
+        await second.reached()
+        self.assertEqual(self.state.turn.replan_depth, 1)
+        task = await self.delay()
+        await self.stop_turn()
+        await self.resume(task)
+        second.release.set()
+        await self.check([("b", "新回复")], 3)
+
+    async def test_delayed_tool_request_cannot_execute(self):
+        await self.start()
+        task = await self.delay()
+        await self.stop_turn()
+        generate = self.host.generate
+
+        async def lookup(*args, **kwargs):
+            if len(self.host.calls) == 1:
+                self.host.responses.append(tool_response(
+                    "late", ("search_knowledge", {"source": "sap", "query": "A"})))
+            return await generate(*args, **kwargs)
+
+        self.host.generate = lookup
+        await self.resume(task)
+        await self.check()
+
+    async def test_new_turn_stops_before_old_receipt_returns(self):
+        successor = Gate()
+        await self.start(successor)
+        old = await self.delay()
+        await self.stop_turn()
+        await self.engine.on_event(event("new", "新的问题", direct=True))
+        self.model.release.set()
+        await successor.reached()
+        newer = await self.delay("other", "我补充一点")
+        await self.post("again", "停")
+        successor.release.set()
+        await asyncio.wait_for(self.state.worker, 5)
+        await self.resume(newer, "other")
+        await self.resume(old)
+        await self.check(calls=2)
+        causes = [(seq, parent) for code, seq, parent, _ in self.snapshot["trace"]
+                  if code == "late_supplement_stopped"]
+        self.assertEqual(causes, [(5, 4), (2, 1)])
+
+    async def test_rollback_after_sequence_assignment_releases_receipt(self):
+        store = self.engine.store
+        connection = store.connection
+
+        @contextmanager
+        def fail_commit():
+            with connection() as db:
+                yield db
+                if db.total_changes:
+                    raise sqlite3.IntegrityError("synthetic rollback before commit")
+
+        store.connection = fail_commit
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                await self.post(text="补充一下，是新版")
+        finally:
+            store.connection = connection
+        self.assertFalse(self.state.pending)
+        self.assertFalse(getattr(self.state, "inflight", ()))
+        self.assertFalse(self.host.calls)
+        await self.post(text="补充一下，是新版")
+        await self.check([("a", "新回复")])

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from .decision import DecisionTraffic
 from .diagnostics import TurnTrace
 from .vision import VisionTurn
-from .turn_control import TurnControl
+from .turn_control import IngressReceipt, TurnControl
 
 
 @dataclass
@@ -54,3 +54,4 @@ class SessionState:
     media_clarifications: dict = field(default_factory=dict)
     media_cancelled_before: dict = field(default_factory=dict)
     last_ordinary_reply: float | None = None
+    inflight: set[IngressReceipt] = field(default_factory=set)

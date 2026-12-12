@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Iterator, Sequence
@@ -22,6 +23,28 @@ class TurnControl:
     action: str = ""
     event: asyncio.Event = field(default_factory=asyncio.Event)
     web_turn: WebTurn | None = None
+    stop_seq: int = 0
+
+
+@dataclass(eq=False)
+class IngressReceipt:
+    """One live ingress. Only the scalar sequence crosses the SQLite thread boundary."""
+    uid: str
+    sequence: Future[int] = field(default_factory=Future)
+    stopped_parent: int = 0
+
+
+@contextmanager
+def track_ingress(state: SessionState, uid: str, enabled: bool) -> Iterator[IngressReceipt | None]:
+    if not enabled:
+        yield None
+        return
+    item = IngressReceipt(uid)
+    state.inflight.add(item)
+    try:
+        yield item
+    finally:
+        state.inflight.discard(item)
 
 
 _STOP = re.compile(
@@ -37,6 +60,60 @@ def interrupted(state: SessionState) -> bool:
     return bool(state.turn and state.turn.event.is_set())
 
 
+def _instruction(row: dict, cfg: dict) -> str:
+    text = str(row["text"]).strip()
+    for name in sorted(cfg["persona"]["names"], key=len, reverse=True):
+        if text.startswith(name):
+            text = text[len(name):].lstrip(" ，,：:、")
+            break
+
+    if _STOP.fullmatch(text):
+        return "stop"
+    return "supplement" if _SUPPLEMENT.match(text) else ""
+
+
+def stopped_supplement(item: IngressReceipt, pending: Pending, cfg: dict) -> bool:
+    """A later turn may already own state.turn when this receipt returns."""
+    if not item.stopped_parent or pending.denied:
+        return False
+    return _instruction(pending.row, cfg) == "supplement"
+
+
+def _stop(state: SessionState, turn: TurnControl, seq: int, cfg: dict) -> None:
+    turn.action = "stop"
+    turn.event.set()
+    if turn.stop_seq:
+        return
+    turn.stop_seq = seq
+    if turn.replan_depth:
+        return
+
+    # An ingress may still be awaiting the committed row or preparing attachments.
+    # Keep the association on that ingress only, independent of subsequent turns.
+    for receipt in state.inflight:
+        if (receipt.uid == turn.uid and receipt.sequence.done()
+                and turn.seq < receipt.sequence.result() < seq and not receipt.stopped_parent):
+            receipt.stopped_parent = turn.seq
+
+    kept = deque()
+    for item in state.pending:
+        row = item.row
+        if item.replan_parent == turn.seq:
+            if row["seq"] < seq:
+                continue
+            # A stop can itself arrive late. Undo this turn's provisional association.
+            item.replan_depth = 0
+            item.replan_parent = 0
+            if item.info.get("_web_turn") is turn.web_turn:
+                item.info.pop("_web_turn", None)
+        elif (turn.seq < row["seq"] < seq and row["uid"] == turn.uid and not item.denied
+              and cfg["interrupt"]["supplement_enabled"] and _instruction(row, cfg) == "supplement"):
+            # The decision-time queue snapshot can contain the stop before its supplement.
+            continue
+        kept.append(item)
+    state.pending = kept
+
+
 def interrupt(state: SessionState, pending: Pending, cfg: dict, log: DailyLog) -> str:
     """Apply an arrival synchronously, before admission or during the queued scan."""
     turn = state.turn
@@ -45,21 +122,14 @@ def interrupt(state: SessionState, pending: Pending, cfg: dict, log: DailyLog) -
             or row["uid"] != turn.uid or row["seq"] <= turn.seq):
         return ""
 
-    text = str(row["text"]).strip()
-    for name in sorted(cfg["persona"]["names"], key=len, reverse=True):
-        if text.startswith(name):
-            text = text[len(name):].lstrip(" ，,：:、")
-            break
-
-    if _STOP.fullmatch(text):
-        turn.action = "stop"
-        turn.event.set()
-        state.pending = deque(p for p in state.pending if p.replan_parent != turn.seq)
+    instruction = _instruction(row, cfg)
+    if instruction == "stop":
+        _stop(state, turn, row["seq"], cfg)
         log.emit("INTERRUPT", "explicit_stop", scope=row["scope"], turn_id=row["seq"],
                  related_turn_id=turn.seq)
         return "stop"
 
-    if (_SUPPLEMENT.match(text) and cfg["interrupt"]["supplement_enabled"]
+    if (instruction == "supplement" and cfg["interrupt"]["supplement_enabled"]
             and turn.replan_depth < 1 and turn.action != "stop"):
         turn.action = "supplement"
         turn.event.set()
