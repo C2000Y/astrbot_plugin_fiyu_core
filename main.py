@@ -941,10 +941,9 @@ class FiyuCore(Star):
             return fail("插件未就绪",503)
         try:
             obj=await self.body()
-            if self.engine.balance_lock.locked():
+            result = await self.engine.balance.test_account(obj.get("account"))
+            if result is None:
                 return fail("已有余额查询任务，请稍后")
-            async with self.engine.balance_lock:
-                result=await self.engine.test_balance_account(obj.get("account"))
             return json_response({"ok":True,**result})
         except Exception as exc:
             return fail(public_reason(exc))

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import random
 import re
 import time
@@ -17,7 +16,7 @@ from .access import allowed, private_whitelisted, session_managed, trusted_featu
 from .cognition import CognitionService
 from .config import ConfigStore
 from .clock import app_timezone, clock_scope, engine_clock
-from .billing import BillingError, fingerprint as billing_fingerprint, public_reason, validate_account
+from .balance_service import BalanceService
 from .decision import DECISION_SYSTEM, has_signal, parse_judgment
 from .diagnostics import TurnTrace, trace_turn, traced_call, turn_trace
 from .dota import DotaService
@@ -39,7 +38,7 @@ from .usage_view import today_models, today_media
 from .store import Store, compact_person, message_identity_refs
 from .chat_history import ChatHistory, LocalImage
 from .stickers import StickerService, extract_choice, explicit_request as sticker_requested
-from .telemetry import BalanceCheckError, BudgetExceeded, DailyLog, ModelFailure, ModelGateway, _model_failure
+from .telemetry import BudgetExceeded, DailyLog, ModelFailure, ModelGateway, _model_failure
 from .tools import ToolRouter
 from .media import MediaGateway
 from .conversation_media import (ConversationMedia, RecentMedia, RECENT_MEDIA_SECONDS, VOICE_REQUEST,
@@ -68,7 +67,6 @@ from .util import (
     normalized,
     now,
     plain_reply_text,
-    parse_time,
     qq_literal_ordered_lists,
     scope_key,
     split_reply,
@@ -129,10 +127,7 @@ class Engine:
         self.running = False
         self.actions = {}
         self.action_history=OrderedDict()
-        self.last_balance = {"state": "未检查"}
-        self.balance_statuses = {}
-        self.balance_lock = asyncio.Lock()
-        self.last_balance_attempt = 0
+        self.balance = BalanceService(host, self.store, self.config, self.log)
         self.maintenance_lock = asyncio.Lock()
         self.rng = random.Random()
 
@@ -176,19 +171,7 @@ class Engine:
     async def start(self):
         await self.media.start()
         self.running = True
-        self.last_balance = await self.store.call(
-            "get_kv", "balance_status", {"state": "未检查"}
-        )
-        self.balance_statuses = await self.store.call("get_kv","billing_status_v1",{})
-        if not isinstance(self.balance_statuses,dict):
-            self.balance_statuses={}
-        for account in self.config.snapshot()["billing"]["accounts"]:
-            if (account["id"]=="legacy-deepseek" and account["id"] not in self.balance_statuses
-                    and self.last_balance.get("currency")==account["unit"] and "amount" in self.last_balance):
-                self.balance_statuses[account["id"]]={**self.last_balance,
-                    "fingerprint":billing_fingerprint(account),"state":"过期",
-                    "last_success":parse_time(self.last_balance.get("checked_at")) or 0,
-                    "attempted_ts":0}
+        await self.balance.restore()
         self.spawn(self._maintain_loop(), "maintenance")
         self.spawn(self._learn_loop(), "learning")
         self.spawn(self._external_loop(), "external")
@@ -2099,117 +2082,22 @@ class Engine:
                 )
             await asyncio.sleep(12)
 
-    def billing_rows(self, cfg):
-        rows=[]
-        for account in cfg["billing"]["accounts"]:
-            prior=self.balance_statuses.get(account["id"],{})
-            if prior.get("fingerprint")!=billing_fingerprint(account):
-                prior={}
-            row={**prior, **{k:account[k] for k in ("id","name","provider","kind","unit","enabled")}}
-            row["state"]=prior.get("state","未检查") if account["enabled"] else "未启用"
-            if (row["state"] in ("正常","余额低") and
-                    now()-row.get("last_success",0)>account["interval_minutes"]*120):
-                row["state"]="过期"
-            rows.append(row)
-        return rows
+    # Compatibility for callers that already coordinate raw reads via Engine.
+    @property
+    def balance_lock(self) -> asyncio.Lock:
+        return self.balance.lock
 
-    def balance_due(self, cfg):
-        return any(row["enabled"] and now()-row.get("attempted_ts",0)>=a["interval_minutes"]*60
-                   for a,row in zip(cfg["billing"]["accounts"],self.billing_rows(cfg)))
+    def billing_rows(self, cfg: dict) -> list[dict]:
+        return self.balance.billing_rows(cfg)
 
-    async def test_balance_account(self, account):
-        account=validate_account(account)
-        if hasattr(self.host,"balance_account"):
-            value=await self.host.balance_account(account)
-        elif account["parser"]=="deepseek":
-            value=await self.host.balance(account["provider"],account["unit"])
-        else:
-            raise BillingError("宿主不支持此余额认证方式")
-        if (not isinstance(value,dict) or type(value.get("amount")) not in (int,float)
-                or not math.isfinite(value["amount"]) or abs(value["amount"])>1e18
-                or value.get("currency")!=account["unit"]):
-            raise BalanceCheckError("payload")
-        result={"amount":value["amount"],"currency":account["unit"]}
-        if type(value.get("available")) is bool:
-            result["available"]=value["available"]
-        return result
+    def balance_due(self, cfg: dict) -> bool:
+        return self.balance.balance_due(cfg)
 
-    async def _balance_notify(self, account, status, cfg):
-        key=("balance_last_alert" if account["id"]=="legacy-deepseek" else
-             "balance_last_alert:"+account["id"])
-        if status["state"]=="正常":
-            await self.store.call("set_kv",key,0)
-            return
-        if status["state"]!="余额低" or cfg["access"]["mode"]!="active" or not account["target_umo"]:
-            return
-        target=await self.store.call("get_session_by_umo",account["target_umo"])
-        prev=await self.store.call("get_kv",key,0)
-        if not target or not allowed(target,cfg) or now()-prev<account["remind_hours"]*3600:
-            return
-        mention=account["mention_id"] if target["kind"]=="group" else ""
-        if mention and not await self.store.call("person",target["scope"],mention):
-            mention=""
-        unit_label={"balance":"余额","credits":"剩余积分","key_quota":"Key 剩余额度"}[account["kind"]]
-        if await self.host.notify(account["target_umo"],
-                f"{account['name']} 的{unit_label}只剩 {status['amount']:.2f} {status['currency']}，记得检查额度哦。",mention):
-            await self.store.call("set_kv",key,now())
-            self.log.emit("BALANCE","low_balance_notification",scope=target["scope"])
+    async def test_balance_account(self, account: dict) -> dict:
+        return await self.balance.query_account(account)
 
-    @engine_clock
-    async def check_balance(self, force=True):
-        cfg=self.config.snapshot()
-        accounts=cfg["billing"]["accounts"]
-        if not any(a["enabled"] for a in accounts):
-            return {"state":"未启用余额账户","accounts":[]}
-        if self.balance_lock.locked():
-            return {"state":"检查中"}
-        async with self.balance_lock:
-            self.last_balance_attempt=now()
-            results=[]
-            for account in accounts:
-                ident=account["id"]
-                prior=self.balance_statuses.get(ident,{})
-                signature=billing_fingerprint(account)
-                if prior.get("fingerprint")!=signature:
-                    prior={}
-                if not account["enabled"] or (not force and now()-prior.get("attempted_ts",0)<account["interval_minutes"]*60):
-                    continue
-                attempted=now()
-                try:
-                    value=await self.test_balance_account(account)
-                    if (type(value.get("amount")) not in (int,float) or not math.isfinite(value["amount"])
-                            or value.get("currency")!=account["unit"]):
-                        raise BalanceCheckError("payload")
-                    status={"state":"余额低" if value["amount"]<account["threshold"] or value.get("available") is False else "正常",
-                            **value,"last_success":now(),"checked_at":stamp()}
-                except Exception as exc:
-                    status={**prior,"state":"余额查询失败","checked_at":stamp(),
-                            "exception":type(exc).__name__,"reason":public_reason(exc)}
-                    self.log.emit("BALANCE","check_failed","WARNING",reason=status["reason"],exception=type(exc).__name__)
-                status.update(fingerprint=signature,attempted_ts=attempted)
-                # Don't retain a result for a deleted/edited account's new mapping.
-                live=self.config.snapshot()
-                current=next((a for a in live["billing"]["accounts"] if a["id"]==ident and a["enabled"]),None)
-                if not current or billing_fingerprint(current)!=signature:
-                    continue
-                self.balance_statuses[ident]=status
-                self.balance_statuses={k:v for k,v in self.balance_statuses.items()
-                                       if k in {a["id"] for a in live["billing"]["accounts"]}}
-                await self.store.call("set_kv","billing_status_v1",self.balance_statuses)
-                if ident=="legacy-deepseek":
-                    self.last_balance=status
-                    await self.store.call("set_kv","balance_status",status)
-                results.append(status)
-                if status["state"] in ("正常","余额低"):
-                    try:
-                        await self._balance_notify(current,status,live)
-                    except Exception as exc:
-                        self.log.emit("BALANCE","notify_failed","WARNING",exception=type(exc).__name__)
-            rows=self.billing_rows(self.config.snapshot())
-            if len(results)==1:
-                return {**results[0],"accounts":rows}
-            return {"state":"部分查询失败" if any(x["state"]=="余额查询失败" for x in results) else "检查完成",
-                    "checked":len(results),"accounts":rows}
+    async def check_balance(self, force: bool = True) -> dict:
+        return await self.balance.check_balance(force=force)
 
     async def _external_loop(self):
         while self.running:
@@ -2411,7 +2299,7 @@ class Engine:
                 "daily_units": settings["daily_units"], "free_only": settings["free_only"],
             } for kind, settings in cfg["media"].items() if isinstance(settings, dict)],
 
-            "balance": self.last_balance,
+            "balance": self.balance.last_balance,
             "billing_accounts": self.billing_rows(cfg),
             **(await self.external_data(cfg) if include_external else {}),
             "research": await self.store.call("research_overview"),
