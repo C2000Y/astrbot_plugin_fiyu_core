@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from typing import TYPE_CHECKING, Awaitable, Callable
 
+from .diagnostics import emit_ingress
 from .session_state import Pending, SessionState
 
 if TYPE_CHECKING:
@@ -20,13 +21,13 @@ def enqueue(state: SessionState, pending: Pending, limit: int, *, scope: str,
             None,
         )
         if idx is None and not pending.row["directed"] and not pending.replan_depth:
-            log.emit("CHAT", "queue_full_ordinary", scope=scope)
+            emit_ingress(log, "CHAT", "queue_full_ordinary", scope=scope)
             return False
         if idx is None:
             state.pending.popleft()
         else:
             del state.pending[idx]
-        log.emit("CHAT", "queue_overflow", "WARNING", scope=scope)
+        emit_ingress(log, "CHAT", "queue_overflow", "WARNING", scope=scope)
     state.pending.append(pending)
     state.last_arrival = monotonic()
     return True

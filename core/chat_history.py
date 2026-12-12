@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .dashscope_media import read_media
+from .diagnostics import emit_ingress
 from .util import clean, now, parse_time, stamp
 
 
@@ -32,6 +33,25 @@ class ChatHistory:
                 (scope,asset_id,message,uid,source,kind,ts) VALUES(?,?,?,?,?,?,?)""",
                 (scope, item.asset_id, item.message, item.sender,
                  getattr(item, "source", item.sender), kind, item.timestamp))
+
+    async def index_for_chat(self, scope: str, item, kind: str, *,
+                             caption: str | None = None, observation_type: str | None = None) -> bool:
+        """Project one authorized attachment into history without gating the live turn."""
+        code = "asset_index_failed"
+        try:
+            await asyncio.to_thread(self.index, scope, item, kind)
+            if caption is not None:
+                code = "asset_caption_failed"
+                await asyncio.to_thread(self.update, scope, item.asset_id, caption=caption,
+                                        status="understood", observation_type=observation_type)
+        except Exception as exc:
+            if self.log:
+                emit_ingress(self.log, "MEDIA", code, "WARNING", scope=scope,
+                              stage="ingress" if caption is None else "reply",
+                              media_type=kind, asset_ids=[item.asset_id], turn_id=item.message,
+                              exception=type(exc).__name__)
+            return False
+        return True
 
     def update(self, scope, asset_id, *, caption=None, path=None, size=0, status=None, observation_type=None):
         with self.store.connection() as db:

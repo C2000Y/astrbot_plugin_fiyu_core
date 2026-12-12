@@ -270,7 +270,12 @@ class Engine:
             return
 
         def archive(pic):
-            self.spawn(self._archive_image(meta, pic, cfg, persona), "archive_image")
+            capture = self._archive_image(meta, pic, cfg, persona)
+            try:
+                self.spawn(capture, "archive_image")
+            except BaseException:
+                capture.close()
+                raise
 
         with trace_turn(TurnTrace(stored.row["seq"], meta["kind"] == "group")):
             pending = await self.ingress.prepare(

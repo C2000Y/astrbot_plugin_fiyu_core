@@ -1,7 +1,6 @@
 """Classify and record inbound messages, then prepare their session context."""
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
@@ -15,7 +14,7 @@ from .attachments import (DONE_SENDING_RE, current_task, expire_attachments,
 from .conversation_media import (RECENT_MEDIA_SECONDS, VOICE_REQUEST, RecentMedia,
                                  explicit_request, request_text)
 from .decision import has_signal
-from .diagnostics import turn_trace
+from .diagnostics import emit_ingress, turn_trace
 from .media_actions import CANCEL_MEDIA, MediaIntent, media_intent
 from .session_state import Pending, SessionState
 from .stickers import explicit_request as sticker_requested
@@ -99,9 +98,14 @@ class MessageIngress:
         if active and not info["at_others"] and not denied:
             directed = self._media_direction(meta, state, cfg, info, incoming, directed, name_hit)
         payload = self._payload(cfg, info, active, directed, name_hit, denied)
-        row = await self.store.call("ingest", meta, payload)
+        try:
+            row = await self.store.call("ingest", meta, payload, count_received=True)
+        except Exception as exc:
+            emit_ingress(self.log, "CHAT", "ingest_failed", "WARNING", scope=scope, stage="ingress",
+                          exception=type(exc).__name__)
+            raise
         if not row:
-            self.log.emit("CHAT", "duplicate_message", "DEBUG", scope=scope)
+            emit_ingress(self.log, "CHAT", "duplicate_message", "DEBUG", scope=scope)
             return None
         if row.get("blocked"):
             return None
@@ -143,7 +147,7 @@ class MessageIngress:
             directed = True
             info["direct_reason"] = "media_intent"
         if directed and (intent.kind or intent.inquiry):
-            self.log.emit("MEDIA", "intent_detected", scope=scope, task=intent.kind or "inquiry",
+            emit_ingress(self.log, "MEDIA", "intent_detected", scope=scope, task=intent.kind or "inquiry",
                 status="clarify" if intent.needs_details else "inquiry" if intent.inquiry else "direct",
                 platform=meta["platform"], session_kind=meta["kind"], count=len(incoming),
                 components=info.get("media_components", []))
@@ -195,87 +199,102 @@ class MessageIngress:
     async def prepare(self, stored: StoredMessage, event: object, info: dict, persona: dict,
                       meta: dict, state: SessionState, cfg: dict, *, active: bool,
                       incoming: list | tuple, archive: Callable[[RecentImage], None]) -> Pending | None:
-        """Count and index once under the inserted row's trace, before interruption checks."""
+        """Prepare session state under the committed message's trace."""
         row, denied = stored.row, stored.denied
         directed, name_hit = stored.directed, stored.name_hit
         scope = meta["scope"]
-        self.log.emit("CHAT", "message_received", scope=scope, platform=meta["platform"],
+        emit_ingress(self.log, "CHAT", "message_received", scope=scope, platform=meta["platform"],
                       session_kind=meta["kind"], directed=directed, images=row["image_count"],
                       media_count=len(incoming) if not denied else 0, has_text=bool(info["text"] and not denied))
         if not denied and cfg["tools"]["web_enabled"] and trusted_features(meta, cfg):
-            # Only safe canonical references, kept in the same session's bounded
-            # recent index. The ordinary transcript still redacts URLs.
-            supplied = info.get("web_links")
-            if supplied is None:
-                supplied = links_from_text(info.get("original", ""))
-            urls = dict.fromkeys(u for raw in supplied if (u := public_url(raw)))
-            for url in list(urls)[:8]:
-                state.web_links.append({"message": row["seq"], "uid": row["uid"], "ts": row["ts"], "url": url})
+            try:
+                self._remember_links(state, info, row)
+            except Exception as exc:
+                emit_ingress(self.log, "CHAT", "link_index_failed", "WARNING", scope=scope,
+                              stage="ingress", exception=type(exc).__name__)
         if meta["kind"] == "group" and not denied and has_signal(row):
-            state.traffic.record(time.monotonic(), row["uid"])
-        await self.store.call("event_count", scope, "received")
+            try:
+                state.traffic.record(time.monotonic(), row["uid"])
+            except Exception as exc:
+                emit_ingress(self.log, "CHAT", "traffic_record_failed", "WARNING", scope=scope,
+                             stage="ingress", exception=type(exc).__name__)
         if denied and not (directed or (name_hit and not info["at_others"])):
-            self.log.emit("DECISION", "user_rule_silence", scope=scope, status="local_skip")
+            emit_ingress(self.log, "DECISION", "user_rule_silence", scope=scope, status="local_skip")
             return None
         expire_attachments(state, cfg["media"]["reference_seconds"])
-        if info["images"] and not denied:
-            await self._images(meta, state, cfg, info, row, persona, archive)
-        await self._media(meta, state, cfg, info, stored, incoming)
+        await self._attachments(meta, state, cfg, info, stored, persona, incoming, archive)
         info["name_hit"] = name_hit
         bot_at = info.get("direct_reason") == "at" and directed
         info.setdefault("mention_target", "other" if info["at_others"] else "bot" if bot_at else "unknown")
-        self.log.emit("DECISION", "addressing", "DEBUG", scope=scope, turn_id=row["seq"],
+        emit_ingress(self.log, "DECISION", "addressing", "DEBUG", scope=scope, turn_id=row["seq"],
                       mention_target=info["mention_target"], name_hit=name_hit,
                       mention_verified=bool(info.get("mention_verified", False)), directed=directed)
         pending = Pending(event, row, info, persona, denied, trace=turn_trace.get())
         self._update_waiting(meta, state, cfg, pending, active, directed)
         return pending
 
-    async def _images(self, meta, state, cfg, info, row, persona, archive):
-        scope = meta["scope"]
-        senders = info.get("image_senders", [row["uid"]] * len(info["images"]))
-        received_ids = []
-        for ordinal, (component, source) in enumerate(zip(info["images"], senders)):
-            pic = RecentImage(row["seq"], row["uid"], row["ts"], component, source, ordinal=ordinal)
-            state.images.append(pic)
-            if cfg["persona"]["history_enabled"] and trusted_features(meta, cfg):
-                await asyncio.to_thread(self.history.index, scope, pic, "image")
-                archive(pic)
-            else:
-                self.stickers.offer(meta, pic, persona, cfg)
-            received_ids.append(pic.asset_id)
-        self.log.emit("MEDIA", "image_received", scope=scope, stage="ingress",
-                      count=len(info["images"]), input_count=len(info["images"]),
-                      cached=len(state.images), turn_id=row["seq"], asset_ids=received_ids)
+    @staticmethod
+    def _remember_links(state, info, row):
+        supplied = info.get("web_links")
+        if supplied is None:
+            supplied = links_from_text(info.get("original", ""))
+        urls = dict.fromkeys(u for raw in supplied if (u := public_url(raw)))
+        for url in list(urls)[:8]:
+            state.web_links.append({"message": row["seq"], "uid": row["uid"], "ts": row["ts"], "url": url})
 
-    async def _media(self, meta, state, cfg, info, stored, incoming):
+    async def _attachments(self, meta, state, cfg, info, stored, persona, incoming, archive):
         scope = meta["scope"]
         row, denied, directed = stored.row, stored.denied, stored.directed
-        while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
-            state.media.popleft()
-        cached = 0
-        media_ids = []
+        retain = not denied and cfg["persona"]["history_enabled"] and trusted_features(meta, cfg)
+        images = []
+        if info["images"] and not denied:
+            senders = info.get("image_senders", [row["uid"]] * len(info["images"]))
+            for ordinal, (component, source) in enumerate(zip(info["images"], senders)):
+                pic = RecentImage(row["seq"], row["uid"], row["ts"], component, source, ordinal=ordinal)
+                indexed = retain and await self.history.index_for_chat(scope, pic, "image")
+                images.append((pic, indexed))
+
         stt_allowed = not denied and self.media.enabled("stt", meta, cfg)
         omni_allowed = not denied and self.media.enabled("omni", meta, cfg)
+        media = []
         for ordinal, (kind, component) in enumerate(incoming[:4]):
-            if not denied and cfg["persona"]["history_enabled"] and trusted_features(meta, cfg):
-                await asyncio.to_thread(self.history.index, scope,
-                    RecentMedia(row["seq"], row["uid"], row["ts"], kind, component, ordinal), kind)
+            item = RecentMedia(row["seq"], row["uid"], row["ts"], kind, component, ordinal)
+            if retain:
+                await self.history.index_for_chat(scope, item, kind)
             if omni_allowed or (kind == "audio" and stt_allowed):
-                rm = RecentMedia(row["seq"], row["uid"], row["ts"], kind, component, ordinal)
-                state.media.append(rm)
-                media_ids.append(rm.asset_id)
-                cached += 1
+                media.append(item)
+
+        # Publish live references together. Cancellation during indexing must not leave
+        # half a message in the session or schedule an archive for an unindexed image.
+        state.images.extend(pic for pic, _ in images)
+        while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
+            state.media.popleft()
+        state.media.extend(media)
+        for pic, indexed in images:
+            try:
+                if indexed:
+                    archive(pic)
+                elif not retain:
+                    self.stickers.offer(meta, pic, persona, cfg)
+            except Exception as exc:
+                code = "archive_schedule_failed" if indexed else "sticker_offer_failed"
+                emit_ingress(self.log, "MEDIA", code, "WARNING", scope=scope, stage="ingress",
+                              asset_ids=[pic.asset_id], exception=type(exc).__name__)
+        if images:
+            emit_ingress(self.log, "MEDIA", "image_received", scope=scope, stage="ingress",
+                          count=len(info["images"]), input_count=len(info["images"]),
+                          cached=len(state.images), turn_id=row["seq"],
+                          asset_ids=[pic.asset_id for pic, _ in images])
         if incoming or any(c in ("Record", "Video", "File") for c in info.get("media_components", [])):
-            self.log.emit("MEDIA", "input_received", scope=scope, stage="ingress",
+            emit_ingress(self.log, "MEDIA", "input_received", scope=scope, stage="ingress",
                 platform=meta["platform"], session_kind=meta["kind"],
                 components=info.get("media_components", []), count=len(incoming),
                 input_count=len(incoming),
                 audio_count=sum(kind == "audio" for kind, _ in incoming),
                 video_count=sum(kind == "video" for kind, _ in incoming),
-                cached=cached, directed=directed, at_others=info["at_others"],
+                cached=len(media), directed=directed, at_others=info["at_others"],
                 stt_allowed=bool(stt_allowed), omni_allowed=bool(omni_allowed),
-                turn_id=row["seq"], asset_ids=media_ids)
+                turn_id=row["seq"], asset_ids=[item.asset_id for item in media])
 
     def _update_waiting(self, meta, state, cfg, pending, active, directed):
         scope = meta["scope"]
@@ -297,7 +316,7 @@ class MessageIngress:
                 info["pending_media_task"] = updated_task
                 if len(updated_task.collected_ids) < updated_task.expected_count:
                     info["media_collecting"] = True
-                    self.log.emit("MEDIA", "reference_collected", scope=scope, task="image",
+                    emit_ingress(self.log, "MEDIA", "reference_collected", scope=scope, task="image",
                                   turn_id=row["seq"], input_count=len(updated_task.collected_ids),
                                   asset_ids=list(updated_task.collected_ids))
             # Prepare the waiting state at ingress, before the next separate
@@ -314,7 +333,7 @@ class MessageIngress:
                         request=request_text(info, cfg), waiting_for=waiting, after_seq=row["seq"],
                         content=content, expected_count=intent.expected_count)
                     info["pending_media_task"] = task
-                    self.log.emit("MEDIA", "awaiting_input", scope=scope, task=intent.kind, status=waiting,
+                    emit_ingress(self.log, "MEDIA", "awaiting_input", scope=scope, task=intent.kind, status=waiting,
                                   turn_id=row["seq"], count=task.expected_count)
         cancelling = CANCEL_MEDIA.fullmatch(request_text(info, cfg))
         if active and not denied and not info["at_others"] and cancelling:
@@ -324,4 +343,4 @@ class MessageIngress:
                 state.media_cancelled_before.pop(next(iter(state.media_cancelled_before)))
             if waiting:
                 info["media_cancelled"] = True
-                self.log.emit("MEDIA", "waiting_cancelled", scope=scope, task=waiting.kind, turn_id=row["seq"])
+                emit_ingress(self.log, "MEDIA", "waiting_cancelled", scope=scope, task=waiting.kind, turn_id=row["seq"])

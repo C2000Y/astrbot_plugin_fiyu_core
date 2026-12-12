@@ -1259,7 +1259,8 @@ class Store:
                 self._record_alias(db, scope, ref, plan["name"], "display", now())
             return {"changed": len(set(selected)), "display_changed": bool(rename_display)}
 
-    def ingest(self, meta: dict, msg: dict, *, count_submission=False) -> dict | None:
+    def ingest(self, meta: dict, msg: dict, *, count_submission=False,
+               count_received: bool = False) -> dict | None:
         with self.connection() as db:
             db.execute(
                 """INSERT INTO sessions(scope,platform,platform_id,kind,location,persona,umo,last_seen)
@@ -1342,6 +1343,9 @@ class Store:
             )
             if not cur.rowcount:
                 return None
+            # Only live ingress opts in. A failed count must also release the dedup key.
+            if count_received:
+                self._count_event(db, scope, "received", 1)
             if count_submission:
                 self._count_event(db, scope, "sent_parts", 1)
             row = dict(
