@@ -10,7 +10,7 @@ flowchart TD
     B --> C["Engine.on_event"]
     C --> D["AstrHost 读取适配器字段"]
     D --> E["Engine 校验会话和私聊限频"]
-    E --> IN["MessageIngress · 寻址、入库、计数与附件"]
+    E --> IN["MessageIngress · 寻址、接收事务与附件"]
     IN --> ENQ["Engine._enqueue · 打断检查"]
     ENQ --> QUEUE["batching.enqueue · 容量与入队时间"]
     QUEUE -->|成功后 Engine 复用或创建 worker| S["session_state.py · 各 scope 的 SessionState"]
@@ -30,7 +30,7 @@ flowchart TD
     K --> L["AstrHost 对接 Provider"]
     G --> M["分段提交给适配器"]
     I --> N["Store 与主库"]
-    IN -->|入库去重与接收计数| N
+    IN -->|同一事务去重、入库、记 received| N
     O["Dashboard"] --> P["main.py 注册的视图接口"]
     P --> Q["配置、运维与记录查询"]
     Q --> N
@@ -69,7 +69,7 @@ flowchart TD
 | 问题 | 首查 | 联动检查 |
 |---|---|---|
 | 消息没有到达、命令被接管 | 仓库根目录 host.py、main.py，engine.py 的 on_event | access.py、mentions.py、groups.py |
-| 入库、引用、接收计数与附件 | [ingress.py](../core/ingress.py) 的 MessageIngress.ingest、prepare | store.py 的 ingest、event_count，attachments.py，engine.py 的 _archive_image |
+| 入库、引用、接收计数与附件 | [ingress.py](../core/ingress.py) 的 MessageIngress.ingest、prepare | store.py 的 ingest、_count_event，chat_history.py 的 index_for_chat，engine.py 的 _archive_image |
 | 队列容量、溢出与合批 | [batching.py](../core/batching.py) 的 enqueue、collect_batch | engine.py 的 _enqueue、_worker、_run_batch |
 | 轮次事件与会话状态 | [session_state.py](../core/session_state.py) 的 Pending、TurnControl、SessionState | engine.py 的 _interrupt、_recycle_sessions、stop |
 | 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
@@ -95,10 +95,16 @@ flowchart TD
     C -->|是| D["让行"]
     C -->|否| E["active 接管，过滤自身和屏蔽消息"]
     E --> F["私聊限频，识别真实 @、引用、点名与第三方"]
-    F --> G{"Store.ingest 返回新消息？"}
+    F --> G{"Store.ingest 去重、入库与接收计数"}
     G -->|重复或屏蔽| DROP["此条不入队"]
-    G -->|是| PREP["登记链接、群流量、接收次数，按规则处理附件"]
-    PREP -->|通过静默与打断检查| ADMIT{"batching.enqueue 接纳？"}
+    G -->|事务失败| FAIL["回滚并向上抛出，允许平台重投"]
+    G -->|新记录提交| LIVE["记录链接和群流量，检查静默与附件权限"]
+    LIVE -->|静默| DROP
+    LIVE -->|继续| ASSET["按附件写历史索引"]
+    ASSET -->|单项异常| WARN["记录脱敏告警，继续其他项"]
+    WARN --> PREP
+    ASSET -->|成功或无需索引| PREP["发布本轮附件并更新澄清状态"]
+    PREP -->|通过打断检查| ADMIT{"batching.enqueue 接纳？"}
     ADMIT -->|否| DROP
     ADMIT -->|是| H["会话 worker 等待、按 seq 排序取批，再核对批尾身份"]
     H --> I{"拒绝或专用转达分支？"}
@@ -129,7 +135,9 @@ flowchart TD
 - **入站。** receive 由宿主事件过滤器调用。on_event 先检查运行状态，随后调用 AstrHost.info。会话未纳管直接返回。active 在命令让行和 AI 开关判断后调用 consume，随后仍可能因自身消息、屏蔽、空内容或重复记录退出。observe 保留原链路，可产生判断开销，在回复前退出。
 - **授权。** [access.py](../core/access.py) 区分 session_managed、allowed 与 trusted_features。群按允许列表中的群标识或 UMO 匹配，也可显式允许全部群。私聊要开启 private_enabled，并满足 private_open 或白名单。开放私聊访客不能由此获得可信功能。微信只允许私聊。身份绑定也不会扩大平台准入。
 - **寻址。** 私聊和对机器人的直接请求优先。点名由 decision.name_mode 等设置决定是否强制指向；第三方 @ 不能仅靠出现机器人名字变为直接请求。未确认的引用需要匹配历史。reply_policy.solicited 还检查补充深度、读空气给出的意图与称呼位置。
-- **入库与接收。** Engine 持有会话表与私聊限频队列。需要限频时先按统一身份记一次请求，再由 MessageIngress.ingest 处理引用、用户规则和媒体追问，调用 Store.ingest。库内按 scope 与 ext_id 去重。重复或屏蔽记录不进入 prepare。新记录在自己的 TurnTrace 内登记可信链接和符合条件的群聊流量，再写 received，随后检查静默、登记附件和澄清状态。图片索引完成后由 Engine 派发归档任务。入库和计数是两个存储调用，异常沿调用链传播。
+- **接收事务。** Engine 先执行原有身份与私聊限频检查。MessageIngress.ingest 解析引用、用户规则和媒体追问后调用 Store.ingest，实时入站显式传入 `count_received=True`。按 scope 和 ext_id 去重，重复或屏蔽不计数。只有插入新消息后才在同一 SQLite 事务内写 received。写入失败时事务回滚并传播异常，恢复后可按原规则重投。既有直接写库调用默认不计接收，发送记账沿用 count_submission。
+- **提交后。** 新消息在自己的 TurnTrace 内登记可信链接和群聊流量，再检查静默、过期附件和媒体授权。链接、流量、单项历史索引、归档派发、表情候选与接入日志分别隔离。可用性降级不授予权限。用户限制、澄清与取消状态、打断和队列规则仍在主链路执行。received 表示已接收入库，不能推断已入队或已发送。
+- **取消边界。** 事务与内存队列分离。CancelledError 继续传播，正在运行的线程可能完成数据库写入。提交后取消或进程退出可能仅留下历史，重复投递仍受去重约束。没有持久化队列或自动补发。
 - **队列与任务。** 每个 scope 的 SessionState 持有 pending、last_arrival、worker 引用和 TurnControl。Pending 随消息保留身份、素材与追踪信息。这些类型仍可从 core.engine 导入。Engine._enqueue 先处理媒体取消和原打断规则，再同步调用 batching.enqueue。满队先淘汰最早的非重排普通消息。若全受保护，拒绝新普通消息，直接或重排请求则替换队首。队列丢弃不撤销入库或接收计数。仅追加成功才写单调时钟 last_arrival，至检查并启动 worker 之间没有异步让出点。
 - **合批。** Engine 按会话复用未结束的 worker，每批重新读取有效配置。collect_batch 以实际入队时间计算静默等待，以本次开始等批为总等待起点。唤醒时复查关注状态与容量，关注期取两种静默等待的较大值且总上限 6 秒。达到 max_batch_messages 时不再等待。先按数据库 seq 对整个待处理队列排序，再取至多一批。批尾提供 uid、UMO 和追踪轮次，复核授权后调用 _run_batch，回复目标可以更早。专用拒绝与转达先于通用决策。正常退出清空 worker 引用，异常或取消结束的任务可在下次入队时替换。Engine.spawn 回收任务，stop 取消并等待任务后清理会话。
 - **初检与复检。** Engine._handle_batch 在观察前调用 [batch_filter](../core/reply_policy.py)，批内有可能的直接请求或智能点名时先按直接请求检查。active 模式选中目标后用该消息的真实指向和意图复检。两次均先做限频，再对普通消息检查批尾时效。视觉观察和读空气可能耗时，普通抽样在选候选和判断视觉返回后还会检查过期。
@@ -229,9 +237,9 @@ flowchart TD
     I -->|是| K["回复上下文"]
     F --> L["可见范围内主动召回或被动注入"]
     L --> K
-    A --> M["登记图片与附件编号"]
-    M --> N["后台归档与容量清理"]
-    M --> O["本轮或近期素材关联"]
+    D --> M["按授权及历史开关逐项登记附件"]
+    M -->|图片已索引| N["后台归档与容量清理"]
+    M -->|索引结束，含单项失败| O["按原权限发布本轮缓存并关联近期素材"]
     N --> P["授权历史回查"]
     O --> Q["视觉观察、缓存或 inspect_image 复查"]
     P --> Q
@@ -243,6 +251,8 @@ flowchart TD
 **档案与提取。** persona.raw_retention_days 默认 7 天，和日志、长期记忆保留期独立。persona.history_enabled 控制档案与回查，history_cache_mb 默认 512。容量不足可先淘汰旧图。后台 [MemoryService](../core/memory.py) 按可用交流证据整理事实，写入前重新确认模式、开关及权限。表达学习使用独立设置和证据。主动召回会标记实际送出的有效记忆，被动注入不计主动召回。向量索引不能扩大原文可见范围。
 
 **认知卡。** [CognitionService](../core/cognition.py) 根据来源 ID 和修订号计算增量。检查首次门槛、后续增量、时间间隔和应用模式。草稿可审核、拒绝，已有版本可回退。[Store.profile_for_reply](../core/store.py) 逐条检查来源存在、版本、状态、有效期、屏蔽与习惯授权。一条失效就不注入整卡。跨会话例外要求已共享的授权私聊及可用的 profile 或 core 事实，群内事实不能借统一身份跨群传播。
+
+**附件与历史。** [ChatHistory.index_for_chat](../core/chat_history.py) 为聊天流程逐个写历史索引。入站图片和音视频先暂存，索引尝试结束后再同步发布本条消息的短期引用，保留原始编号、来源与顺序。音视频缓存仍受 STT 或 Omni 权限约束。图片索引失败不派发该图的归档，也不改走表情收录。已授权音视频理解成功后，索引或说明写入失败不覆盖已取得的结果，转写仍需原有授权与用户规则复核。历史缺项可能影响后续回查。
 
 **媒体。** 图片入站后用 asset_ids 追踪关联、下载、归档和复查。前台取图与后台持久化有各自的结果，归档成功无法证明本轮已看图。近期素材按会话和请求对象筛选，inspect_image 按编号及关注点复查。历史回查还受文件存在与原会话权限约束。音视频入口在显式请求、普通观察和转写之间选择。生成或编辑可以经历多轮素材收集，最终动作由 MediaJobs 调度，取消、过期及撤权均须检查。
 
