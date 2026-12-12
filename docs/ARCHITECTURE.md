@@ -87,7 +87,7 @@ flowchart TD
 | 沉默、候选、普通间隔、关注与冷却 | [reply_policy.py](../core/reply_policy.py) 的 batch_filter、reply_limit、select_candidate、update_attention | decision.py、personality.py，engine.py 的 _handle_batch、_decide |
 | 文本与表情提交、重复回复、计时 | [delivery.py](../core/delivery.py) 的 ReplySender.send、with_sticker | stickers.py 的 submit、turn_control.py 的 interrupted |
 | 部分提交、历史与计数 | [SubmissionLedger](../core/delivery.py) 的 text_part、finish_text、sticker、media | store.py 的 ingest、interaction，reply_policy.py 的 update_attention、record_submission |
-| 等待素材、媒体调度与取消 | [media_scheduler.py](../core/media_scheduler.py) 的 schedule、bind_queued_attachment | ingress.py 的 _update_waiting、attachments.py、media_jobs.py、engine.py 的 _reply_from_observation |
+| 等待素材、媒体调度与取消 | [media_scheduler.py](../core/media_scheduler.py) 的 schedule、bind_queued_attachment | ingress.py 的 _update_waiting、attachments.py、[MediaJobs._finish](../core/media_jobs.py)、[MediaGateway.run](../core/media.py)、engine.py 的 _reply_from_observation |
 | 主模型历史、参与者、人格或提示异常 | [reply_context.py](../core/reply_context.py)、[reply_prompt.py](../core/reply_prompt.py) | engine.py 的 _model_reply、memory.py 的 transcript、personality.py、reply.py |
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
@@ -147,8 +147,10 @@ flowchart TD
     S -->|固定回复或澄清| U
     S -->|媒体| PLAN["MediaScheduler · 复核等待序号与权限"]
     T -->|DeferredAction 或语音| PLAN
-    PLAN -->|输入齐备| JOB["MediaJobs · 独立中断事件"]
-    PLAN -->|待补充| WAIT["WaitingTask · 按会话与请求者保存"]
+    PLAN --> CHECK{"授权返回后仍属原轮次、原等待且未取消？"}
+    CHECK -->|否| P
+    CHECK -->|是且已获授权、输入齐备| JOB["MediaJobs · 独立中断事件"]
+    CHECK -->|已获授权、待补充| WAIT["WaitingTask · 按会话与请求者保存"]
     JOB -->|分析文字或观察后主回复| U
     JOB -->|已提交图片或语音| MED["SubmissionLedger.media"]
     T -->|文本| U["ReplySender · 逐段复核权限与打断"]
@@ -202,9 +204,33 @@ Engine 构造 [ReplySender 与 SubmissionLedger](../core/delivery.py)，注入�
 | 所有者 | 创建、接续与收尾 |
 |---|---|
 | SessionState.media_clarifications | 会话内按 uid 保存 [WaitingTask](../core/attachments.py)。接入在入队前可发布等待，模型规划也可补建。wait_for_task 阻止较早 after_seq 覆盖较新等待，最多 80 项，按 task_wait_seconds 过期，读取或维护时淘汰 |
-| [MessageIngress](../core/ingress.py) | 多张参考图按原 after_seq 去重收集至多四张，用新对象替换并刷新期限。专用取消匹配 CANCEL_MEDIA 后移除等待并写入取消序号。聊天停止使用另一套规则，单字“停”不会撤销已发布等待，见 [CHAT-11](BACKLOG.md) |
-| [MediaScheduler](../core/media_scheduler.py) | 检查本轮中断、媒体取消边界、待接续序号与授权。缺素材时按原条件登记等待，扫描队列中同一人更晚的有效附件，保留原适配器事件。启动成功移除等待，忙时按原规则提示。观察模式回调 Engine 复核上下文与禁用状态，禁用媒体动作再进主模型 |
-| [MediaJobs](../core/media_jobs.py) | 按 (scope, uid) 互斥，全局最多 24 项。启动前绑定素材，由 Engine.spawn 持有任务。媒体中断事件独立于聊天轮次。执行中复查权限与供应商，MediaGateway 负责预留与结算。已进入 _run 的任务在 finally 移除登记并保留最近 30 项，首次执行前取消的登记缺口见 [CHAT-12](BACKLOG.md) |
+| [MessageIngress](../core/ingress.py) | 多张参考图按原 after_seq 去重收集至多四张，用新对象替换并刷新期限。入库和历史索引可能让出执行权，恢复时只接续同来源的有效等待，使用当前已收列表。较早的消息不能越过媒体取消序号重新发布等待 |
+| [TurnControl](../core/turn_control.py) | 批尾 seq 负责打断边界。target_seq 指选中消息，followup_origin 指该目标接续的等待来源，supplement_origin 记录当前轮发布等待的补充消息。均随轮次释放，不写库、不追加全局历史 |
+| [MediaScheduler](../core/media_scheduler.py) | 授权前记录原轮次与等待对象。授权返回后先检查轮次身份、打断、媒体取消序号和当前等待身份，再决定能否拒绝或继续。获准后复查用户禁用与实时配置。补充询问或忙碌提示生成后再次复查，动作启动成功才消费对应等待 |
+| [MediaJobs](../core/media_jobs.py) | 按 (scope, uid) 互斥，全局最多 24 项。按 source_seq 区分取消与后继请求。任务由 Engine.spawn 持有，媒体中断事件与聊天事件分开。启动失败或拒绝时关闭协程并撤销自身登记。已启动任务走 finally，首次执行前取消由完成回调核对任务身份后兜底。两条路径共用 _finish，只移除同一对象，最近记录最多 30 项 |
+
+**停止归属。** 先确定 CHAT-10 首个有效 stop_seq。聊天停止只撤销同一用户、来源早于该边界且属于本次目标、目标接续或被撤补充的等待。扫描 pending 时也可能先见停止，按来源消息与原补充规则核对。部分收图保留原 after_seq，新的独立等待使用新序号。聊天停止不会清空图片缓存，也不撤销已启动的独立媒体作业。专用 CANCEL_MEDIA 维护每人单调递增的取消序号，最多 80 人，只移除更早的等待并通知更早的运行任务。“停一下”可同时触发两类检查。
+
+```mermaid
+flowchart TD
+    A["原请求与等待"] --> B["异步授权与用户复核"]
+    B -->|已过期、打断、换轮或替换| C["退出，保留后继等待"]
+    B -->|有效且可执行| D["登记作业并交给 Engine.spawn"]
+    D -->|未成功创建| E["关闭协程并撤销自身登记"]
+    D -->|首次执行前取消| F["完成回调复核 Task"]
+    D -->|开始执行| G["准备附件、额度预留及授权复核"]
+    G --> H{"供应商调用前仍有效？"}
+    H -->|否| I["释放预留，未调用不计费用"]
+    H -->|是| J["供应商调用与计量"]
+    J -->|可投递| K["逐项复核取消与权限后提交适配器"]
+    J -->|取消或结果不明| L["保留回报用量或按原规则估算"]
+    F --> M["按作业身份清理并登记近期状态"]
+    I --> M
+    L --> M
+    K --> M
+```
+
+**计量边界。** MediaGateway.run 在 wait_for 创建的子协程内完成最后检查。改图在此先复核引用来源。进入实际调用前取消不计供应商用量。进入后本地取消不证明远端已撤回，沿用回执优先、未知时预估的结算规则。ConversationMedia 在适配器子协程内复核取消和实时权限。已确认的图片与语音按提交数记账，即使本地作业随后标为 cancelled。未知提交不自动重发。观察模式仍回调 Engine 复核上下文与禁用状态，禁用媒体动作再进主模型。
 
 ### CHAT-10 的消息顺序
 
@@ -213,7 +239,7 @@ SQLite 的 messages.seq 决定先后。MessageIngress 在完成接入校验后�
 1. 有效停止到达时立即设置本轮事件。首次处理时，_claim_stops 检查当前会话仍在接入且已提交的有效停止，再检查决策期间已经排队的停止。只认同一发送者、严格晚于批尾的指令。在清队或标记补充前，按这些候选和当前指令的最小序号确定 stop_seq，不等待其他协程。
 2. 只有可重排轮次中满足 `批尾 seq < 补充 seq < stop_seq` 的补充才被清除或标记为已停止。已排队的较新请求若暂挂本轮，撤销临时父标记、深度和继承的 WebTurn，保留正常决策。其他用户、独立请求和其他会话不受影响。
 3. 已提交的在途重复停止绑定原轮。active_turn 释放已停止的轮次前，再认领收尾期间提交的重复停止，不改变既定边界。后继轮次开始后才提交的停止仍可正常打断。登记在采纳前因取消或失败退出则不参与，采纳后的接入异常继续传播，既定停止不撤销。
-4. 授权的历史索引完成后、发布会话附件前复查登记。已停止的补充记 `late_supplement_stopped`，已认领的迟到停止记 `explicit_stop`，均关联原批尾，不再写入实时图片与音视频缓存、更新等待任务或入队。保留历史、received 和已计量用量，不刷新 last_arrival。停止前已经发布的媒体等待任务见 [CHAT-11](BACKLOG.md#chat-11--停止前已发布的媒体等待任务)。
+4. 授权的历史索引完成后、发布会话附件前复查登记。已停止的补充记 `late_supplement_stopped`，已认领的迟到停止记 `explicit_stop`，均关联原批尾，不再写入实时图片与音视频缓存、更新等待任务或入队。保留历史、received 和已计量用量，不刷新 last_arrival。停止前已经发布的媒体等待任务见 [停止归属](#媒体等待与运行任务)。
 
 ## 3. 查询、工具与模型
 
