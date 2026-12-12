@@ -28,6 +28,7 @@ class MediaJob:
     interruption: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     reason: str = ""
+    source_seq: int = 0
 
     def public(self):
         return {"job": self.id, "scope": self.scope[:12], "kind": self.kind,
@@ -48,9 +49,9 @@ class MediaJobs:
     def has_scope(self, scope):
         return any(job.scope == scope for job in self.active.values())
 
-    def cancel(self, scope, uid, text):
+    def cancel(self, scope, uid, text, *, seq=None):
         job = self.active.get((scope, uid))
-        if not job or not CANCEL_MEDIA.fullmatch(text.strip()):
+        if not job or (seq is not None and seq <= job.source_seq) or not CANCEL_MEDIA.fullmatch(text.strip()):
             return False
         job.interruption.set()
         self.log.emit("MEDIA", "cancel_requested", scope=scope, task=job.kind, job=job.id)
@@ -67,7 +68,8 @@ class MediaJobs:
             return None
         provider = media_target(definition.kind, cfg["media"][definition.kind])
         backend = "native" if self.conversation.credentials.direct(definition.kind, provider, cfg) else "astrbot"
-        job = MediaJob(uuid.uuid4().hex[:12], *key, definition.kind, provider, backend)
+        job = MediaJob(uuid.uuid4().hex[:12], *key, definition.kind, provider, backend,
+                       source_seq=target.row["seq"])
         asset_ids = []
         if definition.operation == "caption" and input_item is None:
             # Bind the actual earlier attachment at scheduling time. A new
@@ -151,7 +153,7 @@ class MediaJobs:
             if live["access"]["mode"] != "active" or not allowed(meta, live):
                 return
             person = await self.meter.store.call("person", meta["scope"], meta["uid"])
-            if person and person["blocked"]:
+            if interrupt.is_set() or (person and person["blocked"]):
                 return
             try:
                 value = await asyncio.wait_for(self.interactions.render(
@@ -178,7 +180,12 @@ class MediaJobs:
             job.status = "preparing"
             self.log.emit("MEDIA", "job_started", scope=job.scope, task=kind, job=job.id,
                           provider=job.provider, backend=job.backend, stage="prepare")
-            if not await self.meter.authorized(kind, meta):
+            if interrupt.is_set():
+                return
+            authorized = await self.meter.authorized(kind, meta)
+            if interrupt.is_set():
+                return
+            if not authorized:
                 raise ModelFailure("media_permission_denied")
             if settings != self.config.snapshot()["media"][kind]:
                 raise ModelFailure("provider_unavailable")
@@ -186,13 +193,14 @@ class MediaJobs:
                 delivery = await self.conversation.draw(meta, state, target, args["prompt"],
                     definition.operation == "edit", args.get("count", 1), interrupt, before=before,
                     bound_pictures=input_item if definition.operation == "edit" else None)
-                if interrupt.is_set():
-                    return
-                if delivery is None and definition.operation == "edit":
-                    raise ModelFailure("image_input_missing")
+                # A late cancellation cannot retract an adapter confirmation.
                 if delivery and delivery.submitted:
                     delivered = True
                     await record(meta, state, target, delivery.submitted, cfg)
+                elif interrupt.is_set():
+                    return
+                elif delivery is None and definition.operation == "edit":
+                    raise ModelFailure("image_input_missing")
                 elif delivery and delivery.attempted:
                     raise ModelFailure("submission_unknown")
                 elif await self.meter.authorized(kind, meta):
@@ -208,6 +216,8 @@ class MediaJobs:
                     args.get("question", ""), interrupt, before=before,
                     mode="observe" if observe_mode else "report",
                 )
+                if interrupt.is_set():
+                    return
                 if answer:
                     if kind == "stt":
                         result = await self.conversation.accept_transcript(meta, item, answer)
