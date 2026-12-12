@@ -17,6 +17,7 @@ from .cognition import CognitionService
 from .config import ConfigStore
 from .clock import clock_scope, engine_clock
 from .balance_service import BalanceService
+from .delivery import ReplySender, SubmissionLedger
 from .decision import DECISION_SYSTEM, parse_judgment
 from .diagnostics import TurnTrace, trace_turn, traced_call
 from .dota import DotaService
@@ -59,16 +60,10 @@ from .web import WebService, WebTurn
 from .web_query import QueryService, dota_lookup
 from .util import (
     clean,
-    contains_dsml,
     day_key,
     dump,
-    entity_key,
-    limit_reply,
     now,
-    plain_reply_text,
-    qq_literal_ordered_lists,
     scope_key,
-    split_reply,
     stamp,
 )
 
@@ -123,6 +118,14 @@ class Engine:
             is_running=lambda: self.running,
         )
         self.rng = random.Random()
+        ledger = SubmissionLedger(self.store, self.log)
+        self.sender = ReplySender(
+            host, self.config, self.store, self.log, self.rng, ledger,
+            is_running=lambda: self.running, monotonic=lambda: time.monotonic(),
+        )
+        # Shared callbacks also used by the R2 decision replay.
+        self._send = self.sender.send
+        self._record_media_submission = ledger.media
 
     def _get_dota(self):
         if self._dota is None:
@@ -981,131 +984,6 @@ class Engine:
         )
         return await self.reply_service.run(turn, lambda: self.running and not interrupted(state))
 
-    async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False, interruption=None, status_ack=False):
-        r = cfg["reply"]
-        signal = interruption if interruption is not None else (state.turn.event if state.turn else None)
-        def cancelled():
-            return bool(signal and signal.is_set())
-        if not status_ack:
-            target.info["reply_complete"]=False
-        content = plain_reply_text(extract_choice(text,())[0] if model_reply else text)
-        if model_reply and contains_dsml(content):
-            self.log.emit("REPLY", "tool_protocol_blocked_at_send", "WARNING",
-                          scope=meta["scope"], turn_id=target.row["seq"], chars=len(content))
-            if ordinary:
-                return False
-            content = fallback_reply(cfg)
-        if meta["platform"] in ("qq_official", "qq_official_webhook"):
-            content = qq_literal_ordered_lists(content)
-        if not content or cancelled():
-            self.log.emit("REPLY", "not_submitted", scope=meta["scope"], turn_id=target.row["seq"],
-                          status="cancelled" if cancelled() else "empty")
-            return False
-        original_chars = len(content)
-        content = limit_reply(content, r["max_reply_chars"])
-        if (
-            ordinary
-            and entity_key(content) == entity_key(state.last_text)
-            and now() - state.last_reply < 120
-        ):
-            self.log.emit(
-                "CHAT", "duplicate_reply_silent", "DEBUG", scope=meta["scope"]
-            )
-            return False
-        on_newline = model_reply and r["split_enabled"] and r["split_on_newline"]
-        parts = (
-            split_reply(content, r["split_chars"], r["max_parts"], on_newline=on_newline)
-            if r["split_enabled"]
-            else [content]
-        )
-        scope, uid = meta["scope"], target.row["uid"]
-        turn_id = target.row["seq"]
-        accepted = []
-        started = time.monotonic()
-        status = "complete"
-        stage = "access_check"
-        try:
-            for i, part in enumerate(parts):
-                if i:
-                    delay = self.rng.uniform(r["gap_min"], r["gap_max"])
-                    if delay and signal:
-                        try:
-                            await asyncio.wait_for(signal.wait(), timeout=delay)
-                        except asyncio.TimeoutError:
-                            pass
-                    elif delay:
-                        await asyncio.sleep(delay)
-                stage = "access_check"
-                if cancelled():
-                    status = "interrupted"
-                    break
-                person = await self.store.call("person", scope, uid)
-                live = self.config.snapshot()
-                if not self.running or live["access"]["mode"] != "active" or not allowed({**meta, "uid": uid}, live):
-                    status = "access_changed"
-                    break
-                if cancelled():
-                    status = "interrupted"
-                    break
-                if person and person["blocked"]:
-                    status = "blocked"
-                    break
-                stage = "send"
-                if not await asyncio.wait_for(self.host.send(target.event, part), timeout=30):
-                    status = "adapter_declined"
-                    break
-                accepted.append(part)
-                accepted_at = now()
-                # Later parts can stall or fail. Only a confirmed ordinary part restarts the gap.
-                if ordinary and not status_ack:
-                    state.last_ordinary_reply = accepted_at
-                self.log.emit("REPLY", "part_submitted", "DEBUG", scope=scope, turn_id=turn_id,
-                              part=i + 1, chars=len(part), elapsed_ms=round((time.monotonic() - started) * 1000))
-                stage = "history"
-                await self.store.call("ingest", meta, dict(
-                    ext_id="bot-" + uuid.uuid4().hex, uid="BOT",
-                    name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=part, ts=accepted_at, bot=True,
-                    memory_done=not cfg["memory"]["enabled"] or
-                    (meta["kind"] == "private" and (not cfg["memory"]["capture_private"]
-                     or not private_whitelisted(meta,cfg))), style_done=True,
-                ), count_submission=True)
-        except asyncio.CancelledError:
-            status = "cancelled"
-            raise
-        except Exception as exc:
-            status = "adapter_unconfirmed" if stage == "send" else stage + "_failed"
-            self.log.emit("REPLY", stage + "_failed", "WARNING", scope=scope, turn_id=turn_id,
-                          part=i + 1, exception=type(exc).__name__)
-        finally:
-            sent = len(accepted)
-            if not status_ack:
-                target.info["reply_complete"]=bool(sent==len(parts) and status=="complete")
-            self.log.emit("REPLY", "submitted_to_adapter" if sent else "submission_stopped",
-                          scope=scope, turn_id=turn_id, planned=len(parts), parts=sent,
-                          part_chars=[len(p) for p in parts], status=status,
-                          newlines=content.count("\n"), on_newline=on_newline, target=r["split_chars"],
-                          truncated=original_chars > r["max_reply_chars"],
-                          elapsed_ms=round((time.monotonic() - started) * 1000))
-            if status == "interrupted":
-                self.log.emit("INTERRUPT", "unsent_cancelled", scope=scope, turn_id=turn_id,
-                              sent=sent, remaining=len(parts) - sent)
-            if sent and status_ack:
-                self.log.emit("WEB","ack_submitted",scope=scope,turn_id=turn_id,parts=sent)
-            if sent and not status_ack:
-                t = now()
-                if reply_policy.update_attention(state, cfg, target, ordinary, t):
-                    await self.store.call("event_count", scope, "decision_attention_replies")
-                submitted = content if sent == len(parts) else "\n".join(accepted)
-                reply_policy.record_submission(state, cfg, uid, submitted, t, ordinary=ordinary)
-                try:
-                    await self.store.call("event_count", scope, "replied")
-                    if cfg["social"]["relationships_enabled"]:
-                        await self.store.call("interaction", scope, uid, t)
-                except Exception as exc:
-                    self.log.emit("REPLY", "accounting_failed", "WARNING", scope=scope,
-                                  turn_id=turn_id, exception=type(exc).__name__)
-        return bool(accepted)
-
     async def _handle_batch(self, meta, state, batch, cfg):
         scope = meta["scope"]
         # Re-check rule changes within the batch and prevent a blocked user's earlier messages from becoming a new request.
@@ -1174,25 +1052,6 @@ class Engine:
             if interrupted(state):
                 return
             await self._respond(meta, state, batch, target, cfg, rows, people, direct)
-
-    async def _record_media_submission(self, meta, state, target, parts, cfg, *, spoken=""):
-        sent_at = now()
-        scope, uid = meta["scope"], target.row["uid"]
-        history = ("[语音回复] " + plain_reply_text(spoken)) if spoken else "[图片回复]"
-        reply_policy.record_submission(state, cfg, uid, history, sent_at, ordinary=False)
-        try:
-            await self.store.call("event_count", scope, "replied")
-            await self.store.call("event_count", scope, "sent_parts", parts)
-            await self.store.call("ingest", meta, dict(
-                ext_id="bot-" + uuid.uuid4().hex, uid="BOT",
-                name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=history, ts=sent_at,
-                bot=True, memory_done=True, style_done=True,
-            ))
-            if cfg["social"]["relationships_enabled"]:
-                await self.store.call("interaction", scope, uid, sent_at)
-        except Exception as exc:
-            self.log.emit("MEDIA", "accounting_failed", "WARNING", scope=scope,
-                          exception=type(exc).__name__)
 
     def _bind_queued_attachment(self, state, target, task):
         """Handle attachments received while an earlier model was planning.
@@ -1563,14 +1422,9 @@ class Engine:
             return
         if direct and intent.needs_details and not reply:
             reply = fallback_reply(cfg, clarification)
-        sent=await self._send(meta, state, target, reply, cfg, not direct, model_reply=True)
-        if sent and sticker_choice and target.info.get("reply_complete") and not interrupted(state):
-            automatic=target.info["sticker_choices"][sticker_choice]
-            if await self.stickers.submit(meta,target,sticker_choice,automatic,
-                                          is_open=lambda:self.running and not interrupted(state)):
-                await self.store.call("ingest",meta,dict(ext_id="sticker-"+uuid.uuid4().hex,
-                    uid="BOT",name=next(iter(cfg["persona"]["names"]),"肥鱼"),text="[表情包]",
-                    ts=now(),bot=True,image_count=1,memory_done=True,style_done=True),count_submission=True)
+        await self.sender.with_sticker(
+            meta, state, target, reply, cfg, not direct, self.stickers, sticker_choice,
+        )
 
     @engine_clock
     async def maintain(self) -> dict:
