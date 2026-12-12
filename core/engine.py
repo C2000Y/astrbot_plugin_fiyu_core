@@ -17,6 +17,7 @@ from .cognition import CognitionService
 from .config import ConfigStore
 from .clock import clock_scope, engine_clock
 from .balance_service import BalanceService
+from .delivery import ReplySender, SubmissionLedger
 from .decision import DECISION_SYSTEM, parse_judgment
 from .diagnostics import TurnTrace, trace_turn, traced_call
 from .dota import DotaService
@@ -47,28 +48,23 @@ from .conversation_media import (ConversationMedia, RECENT_MEDIA_SECONDS,
                                  explicit_request, media_question, request_text)
 from .media_policy import media_target
 from .interaction import InteractionResponder, fallback_reply
-from .media_actions import MediaActions, MediaIntent, DEFINITIONS, media_intent, legacy_action
-from .attachments import current_task, wait_for_task, expire_attachments, session_assets
+from .media_actions import MediaActions, MediaIntent, media_intent, legacy_action
+from .attachments import current_task, expire_attachments, session_assets
 from .capabilities import CapabilityManager
 from .dependencies import DependencyManager
 from .tool_contracts import DeferredAction
 from .media_jobs import MediaJobs
+from .media_scheduler import MediaScheduler
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .web import WebService, WebTurn
 from .web_query import QueryService, dota_lookup
 from .util import (
     clean,
-    contains_dsml,
     day_key,
     dump,
-    entity_key,
-    limit_reply,
     now,
-    plain_reply_text,
-    qq_literal_ordered_lists,
     scope_key,
-    split_reply,
     stamp,
 )
 
@@ -123,6 +119,19 @@ class Engine:
             is_running=lambda: self.running,
         )
         self.rng = random.Random()
+        ledger = SubmissionLedger(self.store, self.log)
+        self.sender = ReplySender(
+            host, self.config, self.store, self.log, self.rng, ledger,
+            is_running=lambda: self.running, monotonic=lambda: time.monotonic(),
+        )
+        # Shared callbacks also used by the R2 decision replay.
+        self._send = self.sender.send
+        self._record_media_submission = ledger.media
+        self.media_scheduler = MediaScheduler(
+            self.media_jobs, spawn=self.spawn, send=self._send, record=self._record_media_submission,
+            on_observation=self._reply_from_observation,
+        )
+        self._schedule_media = self.media_scheduler.schedule
 
     def _get_dota(self):
         if self._dota is None:
@@ -981,131 +990,6 @@ class Engine:
         )
         return await self.reply_service.run(turn, lambda: self.running and not interrupted(state))
 
-    async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False, interruption=None, status_ack=False):
-        r = cfg["reply"]
-        signal = interruption if interruption is not None else (state.turn.event if state.turn else None)
-        def cancelled():
-            return bool(signal and signal.is_set())
-        if not status_ack:
-            target.info["reply_complete"]=False
-        content = plain_reply_text(extract_choice(text,())[0] if model_reply else text)
-        if model_reply and contains_dsml(content):
-            self.log.emit("REPLY", "tool_protocol_blocked_at_send", "WARNING",
-                          scope=meta["scope"], turn_id=target.row["seq"], chars=len(content))
-            if ordinary:
-                return False
-            content = fallback_reply(cfg)
-        if meta["platform"] in ("qq_official", "qq_official_webhook"):
-            content = qq_literal_ordered_lists(content)
-        if not content or cancelled():
-            self.log.emit("REPLY", "not_submitted", scope=meta["scope"], turn_id=target.row["seq"],
-                          status="cancelled" if cancelled() else "empty")
-            return False
-        original_chars = len(content)
-        content = limit_reply(content, r["max_reply_chars"])
-        if (
-            ordinary
-            and entity_key(content) == entity_key(state.last_text)
-            and now() - state.last_reply < 120
-        ):
-            self.log.emit(
-                "CHAT", "duplicate_reply_silent", "DEBUG", scope=meta["scope"]
-            )
-            return False
-        on_newline = model_reply and r["split_enabled"] and r["split_on_newline"]
-        parts = (
-            split_reply(content, r["split_chars"], r["max_parts"], on_newline=on_newline)
-            if r["split_enabled"]
-            else [content]
-        )
-        scope, uid = meta["scope"], target.row["uid"]
-        turn_id = target.row["seq"]
-        accepted = []
-        started = time.monotonic()
-        status = "complete"
-        stage = "access_check"
-        try:
-            for i, part in enumerate(parts):
-                if i:
-                    delay = self.rng.uniform(r["gap_min"], r["gap_max"])
-                    if delay and signal:
-                        try:
-                            await asyncio.wait_for(signal.wait(), timeout=delay)
-                        except asyncio.TimeoutError:
-                            pass
-                    elif delay:
-                        await asyncio.sleep(delay)
-                stage = "access_check"
-                if cancelled():
-                    status = "interrupted"
-                    break
-                person = await self.store.call("person", scope, uid)
-                live = self.config.snapshot()
-                if not self.running or live["access"]["mode"] != "active" or not allowed({**meta, "uid": uid}, live):
-                    status = "access_changed"
-                    break
-                if cancelled():
-                    status = "interrupted"
-                    break
-                if person and person["blocked"]:
-                    status = "blocked"
-                    break
-                stage = "send"
-                if not await asyncio.wait_for(self.host.send(target.event, part), timeout=30):
-                    status = "adapter_declined"
-                    break
-                accepted.append(part)
-                accepted_at = now()
-                # Later parts can stall or fail. Only a confirmed ordinary part restarts the gap.
-                if ordinary and not status_ack:
-                    state.last_ordinary_reply = accepted_at
-                self.log.emit("REPLY", "part_submitted", "DEBUG", scope=scope, turn_id=turn_id,
-                              part=i + 1, chars=len(part), elapsed_ms=round((time.monotonic() - started) * 1000))
-                stage = "history"
-                await self.store.call("ingest", meta, dict(
-                    ext_id="bot-" + uuid.uuid4().hex, uid="BOT",
-                    name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=part, ts=accepted_at, bot=True,
-                    memory_done=not cfg["memory"]["enabled"] or
-                    (meta["kind"] == "private" and (not cfg["memory"]["capture_private"]
-                     or not private_whitelisted(meta,cfg))), style_done=True,
-                ), count_submission=True)
-        except asyncio.CancelledError:
-            status = "cancelled"
-            raise
-        except Exception as exc:
-            status = "adapter_unconfirmed" if stage == "send" else stage + "_failed"
-            self.log.emit("REPLY", stage + "_failed", "WARNING", scope=scope, turn_id=turn_id,
-                          part=i + 1, exception=type(exc).__name__)
-        finally:
-            sent = len(accepted)
-            if not status_ack:
-                target.info["reply_complete"]=bool(sent==len(parts) and status=="complete")
-            self.log.emit("REPLY", "submitted_to_adapter" if sent else "submission_stopped",
-                          scope=scope, turn_id=turn_id, planned=len(parts), parts=sent,
-                          part_chars=[len(p) for p in parts], status=status,
-                          newlines=content.count("\n"), on_newline=on_newline, target=r["split_chars"],
-                          truncated=original_chars > r["max_reply_chars"],
-                          elapsed_ms=round((time.monotonic() - started) * 1000))
-            if status == "interrupted":
-                self.log.emit("INTERRUPT", "unsent_cancelled", scope=scope, turn_id=turn_id,
-                              sent=sent, remaining=len(parts) - sent)
-            if sent and status_ack:
-                self.log.emit("WEB","ack_submitted",scope=scope,turn_id=turn_id,parts=sent)
-            if sent and not status_ack:
-                t = now()
-                if reply_policy.update_attention(state, cfg, target, ordinary, t):
-                    await self.store.call("event_count", scope, "decision_attention_replies")
-                submitted = content if sent == len(parts) else "\n".join(accepted)
-                reply_policy.record_submission(state, cfg, uid, submitted, t, ordinary=ordinary)
-                try:
-                    await self.store.call("event_count", scope, "replied")
-                    if cfg["social"]["relationships_enabled"]:
-                        await self.store.call("interaction", scope, uid, t)
-                except Exception as exc:
-                    self.log.emit("REPLY", "accounting_failed", "WARNING", scope=scope,
-                                  turn_id=turn_id, exception=type(exc).__name__)
-        return bool(accepted)
-
     async def _handle_batch(self, meta, state, batch, cfg):
         scope = meta["scope"]
         # Re-check rule changes within the batch and prevent a blocked user's earlier messages from becoming a new request.
@@ -1174,136 +1058,6 @@ class Engine:
             if interrupted(state):
                 return
             await self._respond(meta, state, batch, target, cfg, rows, people, direct)
-
-    async def _record_media_submission(self, meta, state, target, parts, cfg, *, spoken=""):
-        sent_at = now()
-        scope, uid = meta["scope"], target.row["uid"]
-        history = ("[语音回复] " + plain_reply_text(spoken)) if spoken else "[图片回复]"
-        reply_policy.record_submission(state, cfg, uid, history, sent_at, ordinary=False)
-        try:
-            await self.store.call("event_count", scope, "replied")
-            await self.store.call("event_count", scope, "sent_parts", parts)
-            await self.store.call("ingest", meta, dict(
-                ext_id="bot-" + uuid.uuid4().hex, uid="BOT",
-                name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=history, ts=sent_at,
-                bot=True, memory_done=True, style_done=True,
-            ))
-            if cfg["social"]["relationships_enabled"]:
-                await self.store.call("interaction", scope, uid, sent_at)
-        except Exception as exc:
-            self.log.emit("MEDIA", "accounting_failed", "WARNING", scope=scope,
-                          exception=type(exc).__name__)
-
-    def _bind_queued_attachment(self, state, target, task):
-        """Handle attachments received while an earlier model was planning.
-
-        The queued event is still the real adapter event. Do not replace a
-        different, more recent explicit request or another person's media.
-        """
-        matched=False
-        for item in state.pending:
-            if (item.row["uid"]!=target.row["uid"] or item.row["seq"]<=task.after_seq
-                    or item.denied or item.info["at_others"]):
-                continue
-            existing=item.info.get("media_intent") or MediaIntent()
-            if existing.inquiry or existing.kind and not existing.followup:
-                continue
-            supplied=(task.waiting_for=="reference" and bool(item.info["images"])
-                or task.waiting_for in ("audio","video") and any(
-                    k==task.waiting_for for k,_ in item.info.get("media",())))
-            if not supplied:
-                continue
-            item.row["directed"]=True
-            item.info["media_intent"]=MediaIntent(task.kind,followup=True,operation=task.operation)
-            item.info["pending_media_task"]=task
-            item.info["direct_reason"]="media_followup"
-            matched=True
-        if matched:
-            self.log.emit("MEDIA","attachment_matched",scope=target.row["scope"],task=task.kind,
-                          turn_id=target.row["seq"])
-        return matched
-
-    async def _schedule_media(self, action, meta, state, target, cfg, *, input_item=None, ordinary=False):
-        if interrupted(state) or target.row["seq"] <= state.media_cancelled_before.get(meta["uid"], 0):
-            return
-        pending = target.info.get("pending_media_task")
-        live_task = current_task(state, meta["uid"])
-        if pending and (not live_task or live_task.after_seq != pending.after_seq):
-            return
-        if live_task and live_task.after_seq > target.row["seq"]:
-            return
-        definition = DEFINITIONS.get(action.name)
-        kind = definition.kind if definition else DEFINITIONS[action.args["operation"]].kind
-        if not await self.media.authorized(kind, meta):
-            state.media_clarifications.pop(meta["uid"],None)
-            if not ordinary:
-                await self._send(meta, state, target, fallback_reply(cfg, "media_permission_denied"), cfg, False)
-            return
-        if action.name == "await_media":
-            definition = DEFINITIONS[action.args["operation"]]
-            task = wait_for_task(state, meta["uid"], cfg, kind=definition.kind, operation=definition.operation,
-                          request=request_text(target.info, cfg) or action.args["request_quote"],
-                          waiting_for=action.args["wait_for"], after_seq=target.row["seq"],
-                          content=action.args["content"],
-                          expected_count=action.args.get("expected_count", 1))
-            if self._bind_queued_attachment(state,target,task):
-                return
-            reason = {"reference": "image_input_missing", "audio": "media_input_missing",
-                      "video": "media_input_missing", "details": "edit_details" if definition.operation == "edit" else
-                      "draw_details" if definition.operation == "draw" else "media_details"}[action.args["wait_for"]]
-            notice = await self.interactions.render(meta, target.persona, reason, kind=definition.kind,
-                task=definition.feedback({"prompt": action.args["content"]}, inputs_ready=False))
-            await self._send(meta, state, target, notice, cfg, False, model_reply=True)
-            return
-        if definition.operation == "caption" and input_item is None:
-            input_item = self.conversation_media.related_audio(
-                state, target, kind, action.args.get("media_type", "auto"),
-                asset_id=action.args.get("asset_id", ""))
-            if input_item is None:
-                waiting = "audio" if kind == "stt" or action.args.get("media_type") == "audio" or (
-                    "视频" not in request_text(target.info, cfg) and any(
-                        word in request_text(target.info, cfg) for word in ("音频", "语音", "录音"))) else "video"
-                task = wait_for_task(state, meta["uid"], cfg, kind=kind, operation="caption",
-                              request=request_text(target.info, cfg), waiting_for=waiting,
-                              after_seq=target.row["seq"], content=action.args.get("question", ""))
-                if self._bind_queued_attachment(state,target,task):
-                    return
-                self.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task=kind,
-                              status=waiting, turn_id=target.row["seq"])
-                if not ordinary:
-                    notice = await self.interactions.render(meta, target.persona, "media_input_missing",
-                        kind=kind, task=definition.feedback(action.args, inputs_ready=False))
-                    await self._send(meta, state, target, notice, cfg, False, model_reply=True)
-                return
-        if action.name == "edit_image" and not self.conversation_media.related_pictures(
-                state, target, cfg, reference_ids=action.args.get("reference_ids")):
-            if not self.media.enabled("image", meta, cfg):
-                reason = "media_permission_denied"
-            else:
-                task = wait_for_task(state, meta["uid"], cfg, kind="image", operation="edit",
-                              request=request_text(target.info, cfg), waiting_for="reference",
-                              after_seq=target.row["seq"], content=action.args["prompt"])
-                if self._bind_queued_attachment(state,target,task):
-                    return
-                reason = "image_input_missing"
-                self.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task="image",
-                              status="reference", turn_id=target.row["seq"])
-            notice = await self.interactions.render(meta, target.persona, reason, kind="image",
-                task=DEFINITIONS[action.name].feedback(action.args, inputs_ready=False))
-            await self._send(meta, state, target, notice, cfg, False, model_reply=True)
-            return
-        on_obs = self._reply_from_observation if (
-            definition.kind == "omni" and action.args.get("detail") == "observe"
-        ) else None
-        job = self.media_jobs.schedule(action, meta, state, target, cfg, self.spawn,
-                                       self._send, self._record_media_submission,
-                                       input_item=input_item, ordinary=ordinary,
-                                       on_observation=on_obs)
-        if job:
-            state.media_clarifications.pop(meta["uid"], None)
-        elif not ordinary:
-            text = await self.interactions.render(meta, target.persona, "media_job_busy")
-            await self._send(meta, state, target, text, cfg, False, model_reply=True)
 
     async def _reply_from_observation(self, meta, state, target, item, observation, cfg, ordinary, interrupt):
         """AV-01: Hand an Omni media observation to the main chat model for a natural reply."""
@@ -1543,7 +1297,7 @@ class Engine:
             return
         waiting=current_task(state,meta["uid"])
         if (waiting and waiting.after_seq==target.row["seq"] and
-                self._bind_queued_attachment(state,target,waiting)):
+                self.media_scheduler.bind_queued_attachment(state, target, waiting)):
             return
         if (
             not direct
@@ -1563,14 +1317,9 @@ class Engine:
             return
         if direct and intent.needs_details and not reply:
             reply = fallback_reply(cfg, clarification)
-        sent=await self._send(meta, state, target, reply, cfg, not direct, model_reply=True)
-        if sent and sticker_choice and target.info.get("reply_complete") and not interrupted(state):
-            automatic=target.info["sticker_choices"][sticker_choice]
-            if await self.stickers.submit(meta,target,sticker_choice,automatic,
-                                          is_open=lambda:self.running and not interrupted(state)):
-                await self.store.call("ingest",meta,dict(ext_id="sticker-"+uuid.uuid4().hex,
-                    uid="BOT",name=next(iter(cfg["persona"]["names"]),"肥鱼"),text="[表情包]",
-                    ts=now(),bot=True,image_count=1,memory_done=True,style_done=True),count_submission=True)
+        await self.sender.with_sticker(
+            meta, state, target, reply, cfg, not direct, self.stickers, sticker_choice,
+        )
 
     @engine_clock
     async def maintain(self) -> dict:

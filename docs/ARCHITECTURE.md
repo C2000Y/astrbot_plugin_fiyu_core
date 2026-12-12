@@ -24,13 +24,21 @@ flowchart TD
     TURN -->|未打断| G["回复与工具调度"]
     G --> H["公开查询、知识库与 Dota"]
     G --> I["记忆与认知"]
-    G --> J["媒体任务与表情包"]
+    G --> J["MediaScheduler · 等待输入与动作准入"]
+    J --> JOB["MediaJobs · 绑定输入与执行"]
+    JOB -->|观察结果| OBS["Engine._reply_from_observation"]
+    OBS --> M
+    JOB -->|状态或报告| M
+    JOB -->|图片或语音已提交| LEDGER
     G --> AC["reply_context.py · 话题、参与者与历史"]
     G --> AD["reply_prompt.py · 系统与条件提示"]
     G --> AE["ReplyService · 多轮工具和回退"]
     AE --> K["ModelGateway 预算与调用"]
     K --> L["AstrHost 对接 Provider"]
-    G --> M["分段提交给适配器"]
+    G --> M["ReplySender · 分段与表情提交"]
+    M --> LEDGER["SubmissionLedger · 历史、统计与互动"]
+    LEDGER --> AA
+    LEDGER --> N
     I --> N["Store 与主库"]
     IN -->|同一事务去重、入库、记 received| N
     O["Dashboard"] --> P["main.py 注册的视图接口"]
@@ -77,7 +85,9 @@ flowchart TD
 | 停止、补充、在途取消 | [turn_control.py](../core/turn_control.py) 的 track_ingress、instruction_for、_claim_stops、TurnControl、active_turn、interrupt、cancel_and_join | engine.py 的 _enqueue、_handle_batch，reply.py、web.py、conversation_media.py |
 | 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
 | 沉默、候选、普通间隔、关注与冷却 | [reply_policy.py](../core/reply_policy.py) 的 batch_filter、reply_limit、select_candidate、update_attention | decision.py、personality.py，engine.py 的 _handle_batch、_decide |
-| 重复接话与提交 | engine.py 的 _worker、_send、_record_media_submission | reply_policy.py 的 record_submission、interaction.py |
+| 文本与表情提交、重复回复、计时 | [delivery.py](../core/delivery.py) 的 ReplySender.send、with_sticker | stickers.py 的 submit、turn_control.py 的 interrupted |
+| 部分提交、历史与计数 | [SubmissionLedger](../core/delivery.py) 的 text_part、finish_text、sticker、media | store.py 的 ingest、interaction，reply_policy.py 的 update_attention、record_submission |
+| 等待素材、媒体调度与取消 | [media_scheduler.py](../core/media_scheduler.py) 的 schedule、bind_queued_attachment | ingress.py 的 _update_waiting、attachments.py、media_jobs.py、engine.py 的 _reply_from_observation |
 | 主模型历史、参与者、人格或提示异常 | [reply_context.py](../core/reply_context.py)、[reply_prompt.py](../core/reply_prompt.py) | engine.py 的 _model_reply、memory.py 的 transcript、personality.py、reply.py |
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
@@ -134,7 +144,14 @@ flowchart TD
     R -->|是| S["澄清、调度媒体或直接回应"]
     R -->|否| RC["话题、历史、记忆与多模态上下文"]
     RC --> T["工具计划和预取 → Prompt 组装 → 主模型与工具"]
-    T --> U["逐段检查打断并提交"]
+    S -->|固定回复或澄清| U
+    S -->|媒体| PLAN["MediaScheduler · 复核等待序号与权限"]
+    T -->|DeferredAction 或语音| PLAN
+    PLAN -->|输入齐备| JOB["MediaJobs · 独立中断事件"]
+    PLAN -->|待补充| WAIT["WaitingTask · 按会话与请求者保存"]
+    JOB -->|分析文字或观察后主回复| U
+    JOB -->|已提交图片或语音| MED["SubmissionLedger.media"]
+    T -->|文本| U["ReplySender · 逐段复核权限与打断"]
     U -->|普通文本每段确认且非等待提示| GAP["更新本会话 last_ordinary_reply"]
     U -->|发送结束且有非等待提示提交| X["update_attention → 续聊计数落库 → record_submission"]
     U -->|完整且选中表情| V["复核并提交表情"]
@@ -152,8 +169,8 @@ flowchart TD
 - **初检与复检。** Engine._handle_batch 在观察前调用 [batch_filter](../core/reply_policy.py)，批内有可能的直接请求或智能点名时先按直接请求检查。active 模式选中目标后用该消息的真实指向和意图复检。两次均先做限频，再对普通消息检查批尾时效。视觉观察和读空气可能耗时，普通抽样在选候选和判断视觉返回后还会检查过期。
 - **决策优先级。** select_candidate 从直接请求与补充中选最后一条非戳一戳消息，全是戳一戳则选最后一条。其余情况先看智能点名能否通过读空气开关，再按全群关注、智能点名、普通抽样的顺序决定入口。仅普通抽样消耗一次随机数，先考虑精力与兴趣，再按开关使用 DecisionTraffic 计算实际概率。窗口和时效用时间戳，动态流量和私聊请求限频用单调时钟。
 - **模型边界。** 策略返回 DecisionPlan，直接选中或本地过滤时无需读空气。其余情况由 Engine._decide 构造可见历史，按 visible_targets 限定本轮编号。单靠点名进入时排除指向第三方的消息。Engine 负责视觉、模型、用量和异常处理，[decision.py](../core/decision.py) 校验输出，resolve_judgment 只对选中消息绑定意图和 query_signal。第三方消息的 requested 降为 joining。
-- **限频与关注。** 私聊请求队列满 60 秒即淘汰，回复历史超过 60 秒才淘汰。每分钟总上限也约束直接请求。普通接话检查关注期结束冷却、滑动窗口主动密度和普通间隔。普通间隔只读取 SessionState.last_ordinary_reply，初始为 None，随会话回收，不入库。与最近自然接话相差恰好 unsolicited_gap_seconds 时放行。即使主动密度队列提前淘汰记录，间隔仍然有效。关注期内的普通续聊计数不会不断延长同一窗口。文本提交后 update_attention 先更新窗口或计数，如需写入续聊事件，Engine 等待写入后才调用 record_submission。媒体提交只走后者。
-- **提交与独立计时。** [Engine._send](../core/engine.py) 在适配器确认每段普通文本后立即记录该段时间，先于写入历史。后段被拒、超时或打断时保留最后成功段的时间。整轮未提交、等待提示、@、明确点名和直接请求的语音、配图均不写此字段。媒体分析报告和观察后的接话沿用实际目标的 ordinary 属性。是否直接应答以复检结果为准，单纯提到名字仍可能是普通接话。原有 last_reply 继续记录非等待提示的文本与媒体提交，供去重等逻辑使用。replies 和 unsolicited 仍按整轮记账，分段不增加密度次数。
+- **限频与关注。** 私聊请求队列满 60 秒即淘汰，回复历史超过 60 秒才淘汰。每分钟总上限也约束直接请求。普通接话检查关注期结束冷却、滑动窗口主动密度和普通间隔。普通间隔只读取 SessionState.last_ordinary_reply，初始为 None，随会话回收，不入库。与最近自然接话相差恰好 unsolicited_gap_seconds 时放行。即使主动密度队列提前淘汰记录，间隔仍然有效。关注期内的普通续聊计数不会不断延长同一窗口。文本提交后 update_attention 先更新窗口或计数，如需写入续聊事件，SubmissionLedger 等待写入后才调用 record_submission。媒体提交只走后者。
+- **提交与独立计时。** [ReplySender.send](../core/delivery.py) 在适配器确认每段普通文本后立即记录该段时间，先于写入历史。后段被拒、超时或打断时保留最后成功段的时间。整轮未提交、等待提示、@、明确点名和直接请求的语音、配图均不写此字段。媒体分析报告和观察后的接话沿用实际目标的 ordinary 属性。是否直接应答以复检结果为准，单纯提到名字仍可能是普通接话。原有 last_reply 继续记录非等待提示的文本与媒体提交，供去重等逻辑使用。replies 和 unsolicited 仍按整轮记账，分段不增加密度次数。
 - **发送。** _respond 可提前处理取消、收集参考图、显式媒体动作和澄清。主回复可能返回 DeferredAction。普通文本经过滤、表情选择提取后分段提交；只记录实际被接受的部分。已提交段无法通过取消未发段收回。适配器接受与用户实际收到是两项证据。
 
 ### 轮次所有权与取消边界
@@ -167,9 +184,27 @@ flowchart TD
 | SessionState.pending | 允许补充且深度为零时，设置旧轮事件，给新消息标记父批尾和深度 1，已有 WebTurn 随补充共享。新消息按原队列容量、排序及候选规则处理。原批不回填。深度 1 时进一步补充按通常消息处理 |
 | 模型与工具 | Engine 在原阶段检查 interrupted，ReplyService 在模型前后和各工具前检查存活。普通停止不会强制取消已发出的主模型调用，ModelGateway 仍在 finally 计量并释放预留。已执行工具不因重排自动重放。工具参数去重仅在本次 ReplyService.run 内有效 |
 | 联网与媒体请求 | WebService._wait_request 按已完成集合处理停止与超时，conversation_media.interruptible 按事件状态丢弃结果。各自创建操作及等待任务，在 finally 调用 cancel_and_join 取消未完成项并等待两者结束。外层 CancelledError 继续传播 |
-| 发送与停机 | _send 持有本次发送的信号，逐段复核。已接受部分保留提交记录。在途适配器调用可能已送达。Engine.stop 先关闭运行标记，再取消并等待受管任务，最后清空会话与缓存 |
+| 发送与停机 | ReplySender.send 持有本次发送的信号，逐段复核。已接受部分保留提交记录。在途适配器调用可能已送达。Engine.stop 先关闭运行标记，再取消并等待受管任务，最后清空会话与缓存 |
 
 TurnControl 在 [轮次模块](../core/turn_control.py)定义，保留 session_state 与 engine 导入路径。轮次模块运行时仅使用标准库，由调用方传入本会话、消息、配置和日志。它不创建 worker，也不持有 Engine。
+
+### 分段发送与提交记账
+
+Engine 构造 [ReplySender 与 SubmissionLedger](../core/delivery.py)，注入同一个随机数源、运行标记读取函数和单调时钟。实例上的 _send、_record_media_submission、_schedule_media 是绑定方法，供原调用点和回放复用。发送不另建队列。
+
+1. 取显式中断事件或捕获当前轮事件。过滤协议标记、转换 QQ 列表、限长、普通重复过滤、分段。后续段先按原随机间隔等待，再检查中断、查人、读实时配置和授权、再查中断和禁用。轮次更换不会替换已捕获的信号。
+2. 适配器返回成功才追加到本次确认列表，普通段立即更新独立计时。随后每段用 Store.ingest 的 count_submission 在同一事务写机器人历史与 sent_parts。拒绝、异常、30 秒超时或历史失败都停止后续段，不补发。异常或超时无法确定客户端实收。历史失败时本段已确认，可能缺少历史和段计数。
+3. finally 汇总实际确认段。完整成功才标记 reply_complete，完整模型文本才可按原选择调用 StickerService.submit，经再次检查后单记表情历史和段数。已提交文本用完整内容或确认前缀依次更新关注、续聊事件、密度、精力、replied 与互动。取消继续传播。网页 status_ack 只写段和历史，不重置完整标记、不改回复状态。
+4. 图片和语音按已提交数量记段数，用占位历史更新一次直接回复状态。媒体分析文字保留 ordinary 属性。媒体长任务 started 提示仍是直接文本，和网页 status_ack 走不同路径。以上均为适配器确认，与客户端送达、供应商扣费分别取证。
+
+### 媒体等待与运行任务
+
+| 所有者 | 创建、接续与收尾 |
+|---|---|
+| SessionState.media_clarifications | 会话内按 uid 保存 [WaitingTask](../core/attachments.py)。接入在入队前可发布等待，模型规划也可补建。wait_for_task 阻止较早 after_seq 覆盖较新等待，最多 80 项，按 task_wait_seconds 过期，读取或维护时淘汰 |
+| [MessageIngress](../core/ingress.py) | 多张参考图按原 after_seq 去重收集至多四张，用新对象替换并刷新期限。专用取消匹配 CANCEL_MEDIA 后移除等待并写入取消序号。聊天停止使用另一套规则，单字“停”不会撤销已发布等待，见 [CHAT-11](BACKLOG.md) |
+| [MediaScheduler](../core/media_scheduler.py) | 检查本轮中断、媒体取消边界、待接续序号与授权。缺素材时按原条件登记等待，扫描队列中同一人更晚的有效附件，保留原适配器事件。启动成功移除等待，忙时按原规则提示。观察模式回调 Engine 复核上下文与禁用状态，禁用媒体动作再进主模型 |
+| [MediaJobs](../core/media_jobs.py) | 按 (scope, uid) 互斥，全局最多 24 项。启动前绑定素材，由 Engine.spawn 持有任务。媒体中断事件独立于聊天轮次。执行中复查权限与供应商，MediaGateway 负责预留与结算。已进入 _run 的任务在 finally 移除登记并保留最近 30 项，首次执行前取消的登记缺口见 [CHAT-12](BACKLOG.md) |
 
 ### CHAT-10 的消息顺序
 
