@@ -34,6 +34,7 @@ from .routing import ToolPlan
 from .session_config import effective_config
 # Keep the original core.engine imports available to callers.
 from .session_state import Pending, SessionState, TurnControl
+from .turn_control import active_turn, interrupt, interrupted
 from .presets import PresetStore
 from .usage_view import today_models, today_media
 from .store import Store
@@ -291,9 +292,9 @@ class Engine:
         if active and not pending.denied and not info["at_others"] and self.media_jobs.cancel(
                 scope, info["uid"], request_text(info, cfg)):
             state.media_clarifications.pop(info["uid"], None)
-            self._interrupt(state, pending, cfg)
+            interrupt(state, pending, cfg, self.log)
             return
-        if active and self._interrupt(state, pending, cfg) == "stop":
+        if active and interrupt(state, pending, cfg, self.log) == "stop":
             return
         if not batching.enqueue(state, pending, cfg["decision"]["max_pending_messages"],
                                 scope=scope, log=self.log, monotonic=time.monotonic):
@@ -350,40 +351,6 @@ class Engine:
         finally:
             self.log.emit("CHAT", "turn_finished", scope=scope, status=status,
                           elapsed_ms=round((time.monotonic() - start) * 1000))
-
-    def _interrupt(self,state,pending,cfg):
-        turn=state.turn
-        if not cfg["interrupt"]["enabled"] or not turn or pending.denied or pending.row["uid"]!=turn.uid or pending.row["seq"]<=turn.seq:
-            return ""
-        text=str(pending.row["text"]).strip()
-        for name in sorted(cfg["persona"]["names"],key=len,reverse=True):
-            if text.startswith(name):
-                text=text[len(name):].lstrip(" ，,：:、")
-                break
-        stop=bool(re.fullmatch(r"(?:等等|等一下|等会儿|等我说完|先别说|先别发|别说了|别发了|停一下|停|算了|不用回答了|不用查了)[。！!，,~～\s]*",text))
-        supplement=bool(re.match(r"^(?:等等[，,：: ]|等一下[，,：: ]|我说的是|不对[，,：: ]|不是[，,：: ]|我补充|补充一下|刚才说错了|刚刚说错了)",text))
-        if stop:
-            turn.action="stop"
-            turn.event.set()
-            state.pending=deque(p for p in state.pending if p.replan_parent!=turn.seq)
-            self.log.emit("INTERRUPT", "explicit_stop", scope=pending.row["scope"], turn_id=pending.row["seq"],
-                          related_turn_id=turn.seq)
-            return "stop"
-        if supplement and cfg["interrupt"]["supplement_enabled"] and turn.replan_depth<1 and turn.action!="stop":
-            turn.action="supplement"
-            turn.event.set()
-            pending.replan_depth=turn.replan_depth+1
-            pending.replan_parent=turn.seq
-            if turn.web_turn is not None:
-                pending.info["_web_turn"]=turn.web_turn
-            self.log.emit("INTERRUPT", "supplement", scope=pending.row["scope"], turn_id=pending.row["seq"],
-                          related_turn_id=turn.seq)
-            return "supplement"
-        return ""
-
-    @staticmethod
-    def _interrupted(state):
-        return bool(state.turn and state.turn.event.is_set())
 
     # Preserve the original cooldown lookup used by existing integrations and tests.
     _attention_cooldown = staticmethod(reply_policy.attention_cooldown)
@@ -557,7 +524,7 @@ class Engine:
             return []
         provider_field = "ocr_provider" if ocr else "vision_provider"
         provider = cfg["models"][provider_field]
-        if (not reply["image_enabled"] or not provider or self._interrupted(state)
+        if (not reply["image_enabled"] or not provider or interrupted(state)
                 or not trusted_features(meta,cfg)):
             if state.images:
                 log_association("unavailable")
@@ -587,7 +554,7 @@ class Engine:
             profiles = await self.store.call("scope_people", meta["scope"])
             live = effective_config(self.config.snapshot(), meta["scope"])
             settings = live["reply"]
-            if (self._interrupted(state) or not settings["image_enabled"]
+            if (interrupted(state) or not settings["image_enabled"]
                     or live["access"]["mode"] != "active"
                     or live["models"][provider_field] != provider
                     or not self.scope_managed(meta, live)
@@ -675,7 +642,7 @@ class Engine:
         async def eligible(pictures):
             live = effective_config(self.config.snapshot(), scope)
             settings = live["reply"]
-            if ((state and self._interrupted(state)) or not settings["image_enabled"]
+            if ((state and interrupted(state)) or not settings["image_enabled"]
                     or live["access"]["mode"] != "active"
                     or live["models"][provider_field] != provider
                     or not self.scope_managed(meta, live)
@@ -776,7 +743,7 @@ class Engine:
         turn_meta["_web_turn"] = target.info.setdefault("_web_turn", WebTurn())
         if state.turn:
             state.turn.web_turn = turn_meta["_web_turn"]
-        turn_meta["_web_live"] = lambda: self.running and not self._interrupted(state)
+        turn_meta["_web_live"] = lambda: self.running and not interrupted(state)
         turn_meta["_web_stop_event"] = state.turn.event if state.turn else None
         turn_meta["shared_links"] = [s["url"] for s in share_index]
         if allow_notice:
@@ -850,7 +817,7 @@ class Engine:
                 )
                 request_data["dota_evidence"] = {"tool": name, "result": result}
                 plan.restrict([spec for spec in plan.specs if spec["name"] != name])
-        if self._interrupted(state):
+        if interrupted(state):
             return None
         if "media" in plan.available and (intent.kind or direct and any(s["name"] == "plan_media" for s in specs)):
             plan.selected.add("media")
@@ -905,7 +872,7 @@ class Engine:
         style = "" if guest else await self.memory.style_context(
             meta["scope"], cfg, focus.topic[-1000:], cooldown, scene=focus.scene,
         )
-        if self._interrupted(state):
+        if interrupted(state):
             return ""
         intent = target.info.get("media_intent") or media_intent(target.info, cfg)
         # Reference image editing uses the actual bytes, not an AI caption.
@@ -913,7 +880,7 @@ class Engine:
         vision = []
         if not (sticker_turn or intent.kind == "image" and intent.operation == "edit" or media_observations):
             vision = await self._describe_vision(meta, state, batch, cfg, people, stage="reply")
-        if self._interrupted(state):
+        if interrupted(state):
             return ""
         described_ids = {item.get("asset_id") for item in vision if item.get("asset_id")} | {
             item.get("message") for item in vision if item.get("message")
@@ -1006,7 +973,7 @@ class Engine:
             batch_rows=[p.row for p in batch],
             public_evidence=request_data.get("public_evidence"),
         )
-        return await self.reply_service.run(turn, lambda: self.running and not self._interrupted(state))
+        return await self.reply_service.run(turn, lambda: self.running and not interrupted(state))
 
     async def _send(self, meta, state, target, text, cfg, ordinary, *, model_reply=False, interruption=None, status_ack=False):
         r = cfg["reply"]
@@ -1197,18 +1164,10 @@ class Engine:
             return
         # Keep routing and provider lookup tied to the selected real event, not a synthetic virtual message.
         meta = {**meta, "umo": target.info["umo"], "uid": target.row["uid"]}
-        target.replan_depth=max(target.replan_depth,max((p.replan_depth for p in batch if p.row["uid"]==target.row["uid"]),default=0))
-        state.turn=TurnControl(target.row["uid"],batch[-1].row["seq"],target.replan_depth)
-        try:
-            # Messages arriving during the read-air model may already be in the queue.
-            for p in list(state.pending):
-                if self._interrupt(state,p,cfg)=="stop":
-                    state.pending=deque(x for x in state.pending if x is not p)
-            if self._interrupted(state):
+        with active_turn(state, batch, target, cfg, self.log):
+            if interrupted(state):
                 return
-            await self._respond(meta,state,batch,target,cfg,rows,people,direct)
-        finally:
-            state.turn=None
+            await self._respond(meta, state, batch, target, cfg, rows, people, direct)
 
     async def _record_media_submission(self, meta, state, target, parts, cfg, *, spoken=""):
         sent_at = now()
@@ -1259,7 +1218,7 @@ class Engine:
         return matched
 
     async def _schedule_media(self, action, meta, state, target, cfg, *, input_item=None, ordinary=False):
-        if self._interrupted(state) or target.row["seq"] <= state.media_cancelled_before.get(meta["uid"], 0):
+        if interrupted(state) or target.row["seq"] <= state.media_cancelled_before.get(meta["uid"], 0):
             return
         pending = target.info.get("pending_media_task")
         live_task = current_task(state, meta["uid"])
@@ -1419,7 +1378,7 @@ class Engine:
                                   stage="prepare", directed=direct)
                     answer = await self.conversation_media.caption(
                         "stt", meta, target, item, "", state.turn.event)
-                    if self._interrupted(state):
+                    if interrupted(state):
                         return True
                     if not answer:
                         raise ModelFailure("media_input_missing")
@@ -1428,7 +1387,7 @@ class Engine:
                         return True
                     if result["status"] == "denied":
                         self.log.emit("MEDIA", "transcript_denied", scope=meta["scope"], task="stt")
-                        if direct and not self._interrupted(state):
+                        if direct and not interrupted(state):
                             await self._send(meta, state, target, result["reply"], cfg, False)
                         return True
                     if result["status"] != "ok":
@@ -1465,7 +1424,7 @@ class Engine:
         # Pure media input has a known failure/disabled state. Don't ask the
         # chat model to guess the contents of an adapter placeholder.
         if not text:
-            if direct and not self._interrupted(state):
+            if direct and not interrupted(state):
                 notice = await self.interactions.render(meta, target.persona,
                     reason or "media_input_missing", kind="stt" if audio else "omni",
                     seed=target.row["seq"])
@@ -1529,7 +1488,7 @@ class Engine:
             return
         if await self._prepare_turn_media(meta, state, batch, target, cfg, rows, direct, intent):
             return
-        if self._interrupted(state):
+        if interrupted(state):
             return
         intent = target.info.get("media_intent") or intent
         clarification = "edit_details" if intent.operation == "edit" else "draw_details"
@@ -1539,7 +1498,7 @@ class Engine:
             )
         except BudgetExceeded:
             self.log.emit("REPLY", "budget_limit", scope=scope)
-            if direct and not self._interrupted(state):
+            if direct and not interrupted(state):
                 await self._send(
                     meta,
                     state,
@@ -1558,7 +1517,7 @@ class Engine:
                 scope=scope,
                 **failure.log_fields(),
             )
-            if direct and not self._interrupted(state):
+            if direct and not interrupted(state):
                 notice = fallback_reply(cfg, clarification if intent.needs_details else failure.category,
                                         seed=target.row["seq"])
                 await self._send(
@@ -1570,7 +1529,7 @@ class Engine:
                     False,
                 )
             return
-        if self._interrupted(state):
+        if interrupted(state):
             self.log.emit("INTERRUPT","discarded_draft",scope=scope)
             return
         if isinstance(reply, DeferredAction):
@@ -1599,10 +1558,10 @@ class Engine:
         if direct and intent.needs_details and not reply:
             reply = fallback_reply(cfg, clarification)
         sent=await self._send(meta, state, target, reply, cfg, not direct, model_reply=True)
-        if sent and sticker_choice and target.info.get("reply_complete") and not self._interrupted(state):
+        if sent and sticker_choice and target.info.get("reply_complete") and not interrupted(state):
             automatic=target.info["sticker_choices"][sticker_choice]
             if await self.stickers.submit(meta,target,sticker_choice,automatic,
-                                          is_open=lambda:self.running and not self._interrupted(state)):
+                                          is_open=lambda:self.running and not interrupted(state)):
                 await self.store.call("ingest",meta,dict(ext_id="sticker-"+uuid.uuid4().hex,
                     uid="BOT",name=next(iter(cfg["persona"]["names"]),"肥鱼"),text="[表情包]",
                     ts=now(),bot=True,image_count=1,memory_done=True,style_done=True),count_submission=True)

@@ -18,6 +18,7 @@ from .media_credentials import MediaCredentials
 from .media_input import prepare
 from .media_policy import configured_allowance, media_target, speech_characters
 from .telemetry import BudgetExceeded, ModelFailure, _model_failure
+from .turn_control import cancel_and_join
 from .util import clean, contains_dsml, day_key, now, plain_reply_text, unsafe_secret
 from .chat_history import ChatHistory
 
@@ -89,10 +90,7 @@ async def interruptible(operation, interrupted):
         await asyncio.wait((pending, signal), return_when=asyncio.FIRST_COMPLETED)
         return None if interrupted.is_set() else await pending
     finally:
-        for task in (pending, signal):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(pending, signal, return_exceptions=True)
+        await cancel_and_join(pending, signal)
 
 
 class ConversationMedia:

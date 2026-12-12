@@ -403,3 +403,38 @@ class RaceTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(await task)
                 self.assertEqual([t for t in asyncio.all_tasks() if t is not asyncio.current_task()], [])
                 self.snapshot.append((web, external, task.cancelled()))
+
+
+class OwnershipTests(unittest.TestCase):
+    def test_stale_exit_does_not_clear_successor(self):
+        from astrbot_plugin_fiyu_core.core.session_state import Pending, SessionState, TurnControl
+        from astrbot_plugin_fiyu_core.core.turn_control import active_turn
+
+        state = SessionState()
+        target = Pending(None, dict(uid="alice", seq=1), {}, {})
+        successor = TurnControl("bob", 2)
+        with active_turn(state, [target], target, {}, Mock()) as old:
+            self.assertIs(state.turn, old)
+            state.turn = successor
+        self.assertIs(state.turn, successor)
+        self.assertFalse(successor.event.is_set())
+
+    def test_flags_sender_and_batch_tail_guard(self):
+        from astrbot_plugin_fiyu_core.core.session_state import Pending, SessionState, TurnControl
+        from astrbot_plugin_fiyu_core.core.turn_control import interrupt
+
+        cfg = dict(interrupt=dict(enabled=True, supplement_enabled=True), persona=dict(names=["鱼", "鱼儿"]))
+        for seq, uid, denied, text, disabled in (
+            (2, "alice", "", "停", None),
+            (3, "bob", "", "停", None),
+            (3, "alice", "blocked", "停", None),
+            (3, "alice", "", "停", "enabled"),
+            (3, "alice", "", "鱼儿，补充一下", "supplement_enabled"),
+        ):
+            state = SessionState(turn=TurnControl("alice", 2))
+            pending = Pending(None, dict(uid=uid, seq=seq, text=text, scope="test"), {}, {}, denied)
+            flags = {**cfg["interrupt"], **({disabled: False} if disabled else {})}
+            self.assertEqual(interrupt(state, pending, {**cfg, "interrupt": flags}, Mock()), "")
+            self.assertFalse(state.turn.event.is_set())
+            self.assertEqual(pending.replan_depth, 0)
+        self.assertEqual(interrupt(state, pending, cfg, Mock()), "supplement")
