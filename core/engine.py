@@ -11,7 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .. import __version__
-from . import reply_context, reply_policy, reply_prompt
+from . import batching, reply_context, reply_policy, reply_prompt
 from .access import allowed, private_whitelisted, session_managed, trusted_features
 from .cognition import CognitionService
 from .config import ConfigStore
@@ -511,22 +511,9 @@ class Engine:
             return
         if active and self._interrupt(state,pending,cfg)=="stop":
             return
-        max_p = cfg["decision"]["max_pending_messages"]
-        if len(state.pending) >= max_p:
-            # Keep incoming explicit requests if possible; ordinary traffic remains in SQLite context.
-            idx = next(
-                (n for n, p in enumerate(state.pending) if not p.row["directed"] and not p.replan_depth), None
-            )
-            if idx is None and not row["directed"] and not pending.replan_depth:
-                self.log.emit("CHAT", "queue_full_ordinary", scope=scope)
-                return
-            if idx is None:
-                state.pending.popleft()
-            else:
-                del state.pending[idx]
-            self.log.emit("CHAT", "queue_overflow", "WARNING", scope=scope)
-        state.pending.append(pending)
-        state.last_arrival = time.monotonic()
+        if not batching.enqueue(state, pending, cfg["decision"]["max_pending_messages"],
+                                scope=scope, log=self.log, monotonic=time.monotonic):
+            return
         if state.worker is None or state.worker.done():
             state.worker = self.spawn(self._worker(meta, state), "chat")
 
@@ -547,22 +534,9 @@ class Engine:
     async def _worker(self, meta, state):
         while state.pending and self.running:
             cfg = effective_config(self.config.snapshot(), meta["scope"])
-            d = cfg["decision"]
-            first = time.monotonic()
-            while len(state.pending) < d["max_batch_messages"]:
-                attention = now() < state.attention_until
-                remaining = min(
-                    (max(d["merge_wait_seconds"], d["attention_merge_seconds"]) if attention else d["merge_wait_seconds"]) - (time.monotonic() - state.last_arrival),
-                    (6 if attention else d["merge_max_wait_seconds"]) - (time.monotonic() - first),
-                )
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(remaining)
-            state.pending = deque(sorted(state.pending, key=lambda p: p.row["seq"]))
-            batch = [
-                state.pending.popleft()
-                for _ in range(min(len(state.pending), d["max_batch_messages"]))
-            ]
+            batch = await batching.collect_batch(
+                state, cfg["decision"], clock=now, monotonic=time.monotonic, sleep=asyncio.sleep,
+            )
             if not batch:
                 continue
             latest = batch[-1]
