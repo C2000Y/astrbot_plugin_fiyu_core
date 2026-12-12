@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from collections import deque, OrderedDict
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from .cognition import CognitionService
 from .config import ConfigStore
 from .clock import app_timezone, clock_scope, engine_clock
 from .billing import BillingError, fingerprint as billing_fingerprint, public_reason, validate_account
-from .decision import DECISION_SYSTEM, DecisionTraffic, has_signal, parse_judgment
+from .decision import DECISION_SYSTEM, has_signal, parse_judgment
 from .diagnostics import TurnTrace, trace_turn, traced_call, turn_trace
 from .dota import DotaService
 from .opendota_quota import request_scope
@@ -32,6 +32,8 @@ from .reply import (FINAL_REPLY_RULES, TOOL_PROTOCOL_FALLBACK, TOOL_RETRY_RULES,
 from .research import ResearchService
 from .routing import ToolPlan, focus_text
 from .session_config import effective_config
+# Keep the original core.engine imports available to callers.
+from .session_state import Pending, SessionState, TurnControl
 from .presets import PresetStore
 from .usage_view import today_models, today_media
 from .store import Store, compact_person, message_identity_refs
@@ -82,60 +84,6 @@ CHAT_RULES += "\n近期附件索引和缓存图片描述只是可用背景，不
 CHAT_RULES += "\n查到什么就顺着话题说，有日期和来源就自然带上；资料不齐时简短说明实际查到的范围。需要列数字或比较时再分段，不套用固定开场或重复声明。"
 
 REMEMBER_RE = re.compile(r"记住|记得我|别忘了|不要忘记|请记下|记一下|记好了|牢记")
-
-
-@dataclass
-class Pending:
-    event: object
-    row: dict
-    info: dict
-    persona: dict
-    denied: str = ""
-    scene: str = ""
-    detail: str = ""
-    replan_depth: int = 0
-    replan_parent: int = 0
-    cooldown: list[str] = field(default_factory=list)
-    vision: VisionTurn = field(default_factory=VisionTurn)
-    trace: TurnTrace | None = None
-
-
-@dataclass
-class TurnControl:
-    uid: str
-    seq: int
-    replan_depth: int = 0
-    action: str = ""
-    event: asyncio.Event = field(default_factory=asyncio.Event)
-    web_turn: WebTurn | None = None
-
-
-@dataclass
-class SessionState:
-    pending: deque = field(default_factory=deque)
-    images: deque = field(default_factory=lambda: deque(maxlen=50))
-    media: deque = field(default_factory=lambda: deque(maxlen=12))
-    web_links: deque = field(default_factory=lambda: deque(maxlen=40))
-    worker: asyncio.Task | None = None
-    last_arrival: float = 0
-    last_reply: float = 0
-    last_target: str = ""
-    attention_until: float = 0
-    attention_calls: int = 0
-    attention_replies: int = 0
-    attention_input: int = 0
-    attention_output: int = 0
-    replies: deque = field(default_factory=deque)
-    unsolicited: deque = field(default_factory=deque)
-    last_text: str = ""
-    last_seen: float = 0
-    energy: float = 0.65
-    energy_at: float = 0
-    turn: TurnControl | None = None
-    last_vision_observation: float | None = None
-    traffic: DecisionTraffic = field(default_factory=DecisionTraffic)
-    media_clarifications: dict = field(default_factory=dict)
-    media_cancelled_before: dict = field(default_factory=dict)
 
 
 class Engine:
