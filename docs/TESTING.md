@@ -33,21 +33,43 @@ python -B -S -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_rep
 python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_v0314_decisions.py' -v
 ```
 
-从插件仓库根目录执行以下命令，以 R2 拆分前的 d599198 为参照。取两个版本相同的测试脚本和样本，分别从临时副本加载插件。使用同一 Python 环境，输出放在仓库外。后续比较其他重构时按实际基线替换提交。
+从插件仓库根目录执行以下命令，复核 R2 拆分前后的行为。取两个版本相同的测试脚本和样本，分别从临时副本加载插件。使用同一 Python 环境，输出放在仓库外。后续比较其他重构时按实际基线替换提交。
 
 ```sh
 out=$(mktemp -d)
-for rev in d599198 HEAD
+for rev in d599198 b1096f1
 do
     mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
     git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
     PYTHONPATH="$out/$rev" python -B tests/replay_reply_policy.py > "$out/$rev.jsonl" || exit 1
 done
-wc -l "$out/d599198.jsonl" "$out/HEAD.jsonl"
-cmp "$out/d599198.jsonl" "$out/HEAD.jsonl"
+wc -l "$out/d599198.jsonl" "$out/b1096f1.jsonl"
+cmp "$out/d599198.jsonl" "$out/b1096f1.jsonl"
 ```
 
 [回放脚本](../tests/replay_reply_policy.py) 用种子 31404 生成 2048 批，每批按编号重置引擎随机数，模拟视觉与模型的等待。两份结果应各有 2048 行。行为保持型重构要求逐行一致。差异按 case 核对本地过滤原因、提交给判断模型的内容、入选编号和直接性、计数事件、消息字段、会话状态与下次随机值。脚本以假服务代替实际模型、发送和事件落库，真实宿主与客户端仍按 R-01、R-03、R-04 复验。
+
+### CHAT-08 自然接话计时
+
+在仓库根目录用同一套脚本比较合并 R2 的 main 与修复版本。HEAD 应指向 CHAT-08，后续复查时改成对应提交。R2 样本独立初始化，只有通用 last_reply，密度队列也单独生成，无法据此还原上次自然接话。默认场景将新时钟留空，另做两组对照。
+
+```sh
+out=$(mktemp -d)
+for rev in b1096f1 HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+done
+PYTHONPATH="$out/b1096f1" python -B tests/replay_reply_policy.py > "$out/before.jsonl"
+PYTHONPATH="$out/HEAD" python -B tests/replay_reply_policy.py > "$out/after.jsonl"
+PYTHONPATH="$out/b1096f1" python -B tests/replay_reply_policy.py --control no-gap > "$out/no-gap.jsonl"
+PYTHONPATH="$out/HEAD" python -B tests/replay_reply_policy.py --control prior-ordinary > "$out/prior-ordinary.jsonl"
+python -B tests/compare_chat08.py "$out"
+```
+
+[差异分类](../tests/compare_chat08.py)逐批检查编号、普通文本提交与新时间戳，并比对全部原有字段。修复版无自然接话历史时应与只把 R2 间隔设为 0 的对照一致。将修复版的上次回复标为自然接话时应复现 R2。行为变化必须从 R2 的 ordinary_gap 开始，区分初检、复检以及放行后的静默、过滤和模拟提交。模拟媒体分支直接调用媒体记账，不能据此推断真实媒体授权或实际发送量。
+
+[连续会话测试](../tests/test_v0314_decisions.py)补充跨轮验证。实机按 T-04 在新会话分别 @ 或明确点名，随后发送普通话题，核对过滤原因。首次自然接话成功后，在截止前再点名、@ 和发普通消息。直接应答应保留原截止时间，普通消息仍受间隔限制。到达边界时检查其他规则和成功后再次计时。复测等待提示、无提交、部分提交、打断、语音、图片和媒体分析，记录最后确认段和客户端实收情况。通过间隔检查仍可能因其他规则静默。
 
 ## 每次发布的核心检查
 

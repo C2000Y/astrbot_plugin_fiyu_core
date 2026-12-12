@@ -4,6 +4,7 @@ Use this same script and fixtures for both revisions (see docs/TESTING.md).
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import random
@@ -52,7 +53,7 @@ def scenario(rng: random.Random, index: int, tick: float) -> tuple:
     return cfg, state, batch
 
 
-async def replay(root: Path) -> None:
+async def replay(root: Path, *, control: str | None = None) -> None:
     engine = Engine(root, FakeHost(), LOGGER)
     engine.running = True
     meta = metadata()
@@ -106,6 +107,11 @@ async def replay(root: Path) -> None:
                 wall = NOW
                 tick = 500.0 + index
                 cfg, state, batch = scenario(rng, index, tick)
+                # CHAT-08 controls change only the gap gate or the known origin of last_reply.
+                if control == "no-gap":
+                    cfg["decision"]["unsolicited_gap_seconds"] = 0
+                elif control == "prior-ordinary":
+                    state.last_ordinary_reply = state.last_reply
                 chosen = rng.choice([0, 0, 0, batch[-1].row["seq"]])
                 confidence = rng.choice([0.61, 0.62, 0.98, 0.98])
                 intent = rng.choice(["", "requested", "joining", "correction"])
@@ -125,5 +131,8 @@ async def replay(root: Path) -> None:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--control", choices=["no-gap", "prior-ordinary"])
+    args = parser.parse_args()
     with TemporaryDirectory() as directory:
-        asyncio.run(replay(Path(directory)))
+        asyncio.run(replay(Path(directory), control=args.control))
