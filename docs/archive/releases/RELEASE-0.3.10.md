@@ -1,3 +1,5 @@
+> 历史快照，保留当时的结论、版本和章节编号。当前状态见[交付记录](../../RELEASE.md)，旧章节见[历史对照](../legacy/HISTORY.md)。
+
 # Fiyu Core v0.3.10 · 发布交接（2026-12-03）
 
 基线 v0.3.9，目标 AstrBot 4.29.3 / 4.29.4。保留 SQLite schema 7、原数据、原配置与 Provider 绑定；没有新增必填项或配置开关。
@@ -21,7 +23,7 @@
 
 本轮全量 Python 380 项：374 通过、6 项缺真实 SDK 环境跳过；新增专项12项。三组离线 WebUI fixture 及独立预览生成/模拟接口测试通过。Python 编译和 JavaScript 语法检查通过。
 
-测试用例见 [TESTING.md](TESTING.md) 顶部 C31～C34、D23～D24、U25～U26。自动化运行方式：
+测试用例见 [TESTING.md](../legacy/TESTING.md) 顶部 C31～C34、D23～D24、U25～U26。自动化运行方式：
 
 ```sh
 # 插件目录的上一级

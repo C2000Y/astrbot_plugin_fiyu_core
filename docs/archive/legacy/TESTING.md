@@ -1,3 +1,5 @@
+> 历史快照，保留当时的结论、版本和章节编号。当前状态见[交付记录](../../RELEASE.md)，旧章节见[历史对照](../legacy/HISTORY.md)。
+
 # Fiyu Core 实机验收
 
 ## v0.3.13 日志诊断（2026-12-09）
@@ -60,7 +62,7 @@
 
 离线预览可以直接在 Chrome/Edge 打开单独的 `Fiyu-Core-WebUI-Preview-v0.3.10.html`，不需要安装 WSL、启动 AstrBot 或连 ECS。要从本包重新生成：`python tests/build_webui_preview.py Fiyu-WebUI-preview.html`（在已安装插件基本Python依赖的环境运行）。预览用正式 HTML/CSS/JS，未实现的接口明确拒绝，不能作为真实后端验收。配置保存和各项管理操作最终还要在实际 AstrBot 验证。
 
-自动化测试执行方式与环境限制见 [RELEASE-0.3.10.md](RELEASE-0.3.10.md)。下列以前版本清单仍是回归参考。
+自动化测试执行方式与环境限制见 [RELEASE-0.3.10.md](../releases/RELEASE-0.3.10.md)。下列以前版本清单仍是回归参考。
 
 ## v0.3.9 优先验收（2026-12-03）
 
@@ -83,7 +85,7 @@
 | CHAT-04 | 对比出装、排名、阵容回复与普通聊天。 | 标题和列表在同一气泡，按阶段/主题自然拆分，简洁说明来源和口径。 |
 | 真实布局 | 桌面、窄屏、390px手机宽：列表、流程、配置弹窗、JSON、人物卡片、认知卡。 | 独立滚动，箭头不截断，工具按钮可用；无常驻轮询、大型动态绘图引擎或全库头像抓取。 |
 
-离线结果：368项 Python（362通过、6项宿主环境相关跳过）；15项新增专项在内。三组管理页 fixture 通过：`node tests/test_identity_dashboard.cjs`、`node tests/test_v036_dashboard.cjs`、`node tests/test_v039_dashboard.cjs`。本环境缺真实 Chromium 可执行文件和 jsdom；可在维护机补跑 `node tests/test_v038_dashboard.cjs` 及 `node tests/test_dashboard.cjs`。见 [RELEASE-0.3.9.md](RELEASE-0.3.9.md)。
+离线结果：368项 Python（362通过、6项宿主环境相关跳过）；15项新增专项在内。三组管理页 fixture 通过：`node tests/test_identity_dashboard.cjs`、`node tests/test_v036_dashboard.cjs`、`node tests/test_v039_dashboard.cjs`。本环境缺真实 Chromium 可执行文件和 jsdom；可在维护机补跑 `node tests/test_v038_dashboard.cjs` 及 `node tests/test_dashboard.cjs`。见 [RELEASE-0.3.9.md](../releases/RELEASE-0.3.9.md)。
 
 ## v0.3.8 历史验收清单
 
@@ -102,7 +104,7 @@
 | 认知卡 | 同一用户不同人格切换、生成、编辑、审核、历史和回滚；未保存编辑时切换。 | 每个人格单独展示与提交；不丢待审/历史，展开会话不再重复认知卡。 |
 | 显示性能 | 桌面、窄窗口、手机宽度，检查流程、每日柱、表情包缩略图及对话框。 | 无重型动态布局、图表轮询或自动播放全库；可滚动/按需加载。 |
 
-自动化：`PYTHONPATH=.. python -m unittest discover -s tests -p 'test_*.py'`、`node tests/test_identity_dashboard.cjs`、`node tests/test_v036_dashboard.cjs`。可用真实浏览器的维护机另外运行 `node tests/test_v038_dashboard.cjs`（Node Playwright + Chromium；可通过 FIYU_CHROMIUM 指定可执行文件）。见 [RELEASE-0.3.8.md](RELEASE-0.3.8.md)。
+自动化：`PYTHONPATH=.. python -m unittest discover -s tests -p 'test_*.py'`、`node tests/test_identity_dashboard.cjs`、`node tests/test_v036_dashboard.cjs`。可用真实浏览器的维护机另外运行 `node tests/test_v038_dashboard.cjs`（Node Playwright + Chromium；可通过 FIYU_CHROMIUM 指定可执行文件）。见 [RELEASE-0.3.8.md](../releases/RELEASE-0.3.8.md)。
 
 2026-12-02离线结果：339项运行（333通过、6项宿主环境相关跳过），22项新增专项包含在内；两组管理页交互脚本、Python编译、前端语法检查通过。完整浏览器布局和真实服务均未在本轮确认。
 
@@ -120,7 +122,7 @@
 | 高分与出装统计 | 先采样，问中路胜率和指定英雄装备 | 返回样本量/patch_id/分路/缺字段；无有效样本不编排名，单物品关联胜率不冒充完整路线 |
 | 认知与界面 | 归档认知来源再重新生成；关闭自动整理后点手动按钮；窄屏检查用户卡片 | 不把旧失效摘要喂回模型；手动可执行；昵称优先，ID在详情，账号绑定仍手动 |
 
-新装默认值和回退步骤见[RELEASE-0.3.7.md](RELEASE-0.3.7.md)。自动化运行命令：`PYTHONPATH=.. python -m unittest discover -s tests -p 'test_*.py'`；前端脚本运行`node tests/test_identity_dashboard.cjs`与`node tests/test_v036_dashboard.cjs`。离线测试不等于实机验收。
+新装默认值和回退步骤见[RELEASE-0.3.7.md](../releases/RELEASE-0.3.7.md)。自动化运行命令：`PYTHONPATH=.. python -m unittest discover -s tests -p 'test_*.py'`；前端脚本运行`node tests/test_identity_dashboard.cjs`与`node tests/test_v036_dashboard.cjs`。离线测试不等于实机验收。
 
 以下保留v0.3.6和v0.3.7验收用例作回归参考，安装包与当前版本号以v0.3.8为准；当前数据库为schema 7。
 
@@ -167,7 +169,7 @@
 | 开放私聊 | 测试实例开启接管与开放私聊，把测试访客的专属日额度设为 0，再恢复小额度 | 0 时不调用模型；恢复额度后允许受限文字聊天，访客不获媒体、私有知识库、转达或长期记忆权限 |
 | 语言学习 | 使用合成群聊证据包含通用词及同一专属简称的明确释义，手工触发学习一批 | 优先少量实际群特有候选，例句来自证据；自动批准需要独立批次，重复证据不算多批 |
 
-具体字段、关联流程及安全边界见 [RELEASE-0.3.5.md](RELEASE-0.3.5.md)。实机账单、网络、客户端附件显示不以连接检测或离线测试代替。先通过本版高优先级用例，再扩大群权限及其他功能。
+具体字段、关联流程及安全边界见 [RELEASE-0.3.5.md](../releases/RELEASE-0.3.5.md)。实机账单、网络、客户端附件显示不以连接检测或离线测试代替。先通过本版高优先级用例，再扩大群权限及其他功能。
 
 ## 2. 人格数据合并
 
