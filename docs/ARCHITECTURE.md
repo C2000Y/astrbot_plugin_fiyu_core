@@ -39,7 +39,8 @@ flowchart TD
     M --> LEDGER["SubmissionLedger · 历史、统计与互动"]
     LEDGER --> AA
     LEDGER --> N
-    I --> N["Store 与主库"]
+    I --> N["Store · 统一访问入口"]
+    N --> DB["Store.connection · RLock 与主库"]
     IN -->|同一事务去重、入库、记 received| N
     O["Dashboard"] --> P["main.py 注册的视图接口"]
     P --> Q["配置、运维与记录查询"]
@@ -79,7 +80,7 @@ flowchart TD
 | 问题 | 首查 | 联动检查 |
 |---|---|---|
 | 消息没有到达、命令被接管 | 仓库根目录 host.py、main.py，engine.py 的 on_event | access.py、mentions.py、groups.py |
-| 入库、引用、接收计数与附件 | [ingress.py](../core/ingress.py) 的 MessageIngress.ingest、prepare | store.py 的 ingest、_count_event，chat_history.py 的 index_for_chat，engine.py 的 _archive_image |
+| 入库、引用、接收计数与附件 | [ingress.py](../core/ingress.py) 的 MessageIngress.ingest、prepare | store.py 的 ingest、store_usage.py 的 _count_event，chat_history.py 的 index_for_chat，engine.py 的 _archive_image |
 | 队列容量、溢出与合批 | [batching.py](../core/batching.py) 的 enqueue、collect_batch | engine.py 的 _enqueue、_worker、_run_batch |
 | 会话状态与任务所有权 | [session_state.py](../core/session_state.py) 的 Pending、SessionState | engine.py 的 spawn、_worker、_recycle_sessions、stop |
 | 停止、补充、在途取消 | [turn_control.py](../core/turn_control.py) 的 track_ingress、instruction_for、_claim_stops、TurnControl、active_turn、interrupt、cancel_and_join | engine.py 的 _enqueue、_handle_batch，reply.py、web.py、conversation_media.py |
@@ -92,6 +93,8 @@ flowchart TD
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
 | 装备、胜率、比赛样本 | dota_query.py、dota.py、dota_public.py、dota_matches.py | dota_items.py、dota_details.py、dota_knowledge.py、opendota_quota.py |
+| 建库、升级、事务与重启恢复 | [Store](../core/store.py) 的 connection、call、[initialize](../core/store_schema.py) | [主库事务边界](#主库事务边界)、identity.py |
+| 认知、学习和用量 | [store_profiles.py](../core/store_profiles.py)、[store_learning.py](../core/store_learning.py)、[store_usage.py](../core/store_usage.py) | cognition.py、memory.py、telemetry.py、media.py |
 | 档案、身份和记忆 | store.py、identity.py、chat_history.py | memory.py、embedding.py、cognition.py、persona_merge.py、habits.py |
 | 图片与音视频 | attachments.py、vision.py、media_ingress.py、media_input.py | media_actions.py、media_jobs.py、media_policy.py、conversation_media.py、media.py、dashscope_media.py |
 | 表情、研究、转达 | stickers.py、research.py、relay.py | research_sources.py、access.py、store.py |
@@ -346,7 +349,7 @@ flowchart TD
 
 **档案与提取。** persona.raw_retention_days 默认 7 天，和日志、长期记忆保留期独立。persona.history_enabled 控制档案与回查，history_cache_mb 默认 512。容量不足可先淘汰旧图。后台 [MemoryService](../core/memory.py) 按可用交流证据整理事实，写入前重新确认模式、开关及权限。表达学习使用独立设置和证据。主动召回会标记实际送出的有效记忆，被动注入不计主动召回。向量索引不能扩大原文可见范围。
 
-**认知卡。** [CognitionService](../core/cognition.py) 根据来源 ID 和修订号计算增量。检查首次门槛、后续增量、时间间隔和应用模式。草稿可审核、拒绝，已有版本可回退。[Store.profile_for_reply](../core/store.py) 逐条检查来源存在、版本、状态、有效期、屏蔽与习惯授权。一条失效就不注入整卡。跨会话例外要求已共享的授权私聊及可用的 profile 或 core 事实，群内事实不能借统一身份跨群传播。
+**认知卡。** [CognitionService](../core/cognition.py) 根据来源 ID 和修订号计算增量。检查首次门槛、后续增量、时间间隔和应用模式。草稿可审核、拒绝，已有版本可回退。[Store.profile_for_reply](../core/store_profiles.py) 逐条检查来源存在、版本、状态、有效期、屏蔽与习惯授权。一条失效就不注入整卡。跨会话例外要求已共享的授权私聊及可用的 profile 或 core 事实，群内事实不能借统一身份跨群传播。
 
 **附件与历史。** [ChatHistory.index_for_chat](../core/chat_history.py) 为聊天流程逐个写历史索引。入站图片和音视频先暂存，索引尝试结束后再同步发布本条消息的短期引用，保留原始编号、来源与顺序。音视频缓存仍受 STT 或 Omni 权限约束。图片索引失败不派发该图的归档，也不改走表情收录。已授权音视频理解成功后，索引或说明写入失败不覆盖已取得的结果，转写仍需原有授权与用户规则复核。历史缺项可能影响后续回查。
 
@@ -356,7 +359,7 @@ flowchart TD
 
 ## 5. 存储、配置与管理页
 
-[Store](../core/store.py) 打开 fiyu.sqlite3，使用 WAL 和 PRAGMA user_version。Schema 7 的建表入口为 store.DDL 与 identity.DDL。版本 0 初始化，1～6 在变更前生成一致性备份并做 quick_check，已有 config.json 随之复制，未知版本拒绝。不要用自动快照代替完整备份。
+[Store](../core/store.py) 打开 fiyu.sqlite3，使用 WAL 和 PRAGMA user_version。Schema 7 的建表入口为 store_schema.DDL 与 identity.DDL。原 store.DDL、store.SCHEMA_VERSION 可继续导入。版本 0 初始化，1～6 在变更前生成一致性备份并做 quick_check，已有 config.json 随之复制，未知版本拒绝。不要用自动快照代替完整备份。
 
 | 数据域 | 主库表 |
 |---|---|
@@ -365,6 +368,42 @@ flowchart TD
 | 记忆与表达 | memories、memory_people、memory_versions、vectors、styles、style_batch_evidence、style_evidence_messages、style_verified_v2、style_versions |
 | 用量与维护 | daily_events、usage、private_usage、image_cache、kv |
 | 关系、研究与转达 | relationship_days、habit_observations、research_runs、research_notes、relay_jobs |
+
+### 主库事务边界
+
+```mermaid
+flowchart TD
+    A["接入、回复、认知、学习、后台及管理页"] --> B["Store.call · 时钟上下文与 to_thread"]
+    B --> C["Store · 单实例方法分派"]
+    C --> P["ProfileMixin · 来源、审核、版本与可见性"]
+    C --> L["LearningMixin · 批次、表达和证据"]
+    C --> U["UsageMixin · 事件、Token 与总计"]
+    C --> T["Store.connection · 实例 RLock"]
+    P --> T
+    L --> T
+    U --> T
+    H["ChatHistory、MediaLedger、PersonaMerge"] --> T
+    T --> D["每次打开一个 SQLite 连接"]
+    D -->|首次构造| S["store_schema.initialize · 备份、升级、重启恢复"]
+    D -->|运行时| W["调用方选定的读写与同连接助手"]
+    S --> R["正常提交或异常回滚，关闭连接"]
+    W --> R
+    R -->|仅成功接入且有 seq| F["ingest 外层锁内公布 seq"]
+```
+
+Store 持有 path 与实例级 RLock。三个无状态混入类只通过 Store 的 connection 和同组方法访问数据库。调用方继续使用 Store 上的原方法名，不另建仓库对象或线程池。连接启用外键，超时 10 秒，busy_timeout 为 10000 毫秒。连接上下文捕获 BaseException，回滚后原样抛出，最终关闭。取消等待 to_thread 的协程可能早于写线程结束，不能据此认定事务已回滚。
+
+| 边界 | 不可分开的操作及外部调用 |
+|---|---|
+| 初始化 | 版本检查、WAL、旧库快照后，executescript 内部执行 BEGIN IMMEDIATE。initialize 接收已有连接、路径和身份回填与别名回调。结构、回填、外键检查、user_version 与转达和研究的重启处理在该事务内完成 |
+| 消息 | ingest 持外层可重入锁。_ingest 的会话更新、作用域去重、人物与身份、消息和按需调用的 UsageMixin._count_event 共用 db。CHAT-09 的 received 或发送的 sent_parts 失败时整笔回滚。CHAT-10 在提交、关闭连接后，外层解锁前发布 seq。重复或被禁用的消息不发布。ChatHistory 附件投影另有边界 |
+| 身份与记忆 | link_identity 在 BEGIN IMMEDIATE 内复核修订号并交给 identity.py 变更绑定、成员、关系和修订号。commit_memory 将记忆、版本、参与者、亲密度、习惯归纳和 LearningMixin.mark_done 放在同一事务。habits.rollup 复用 _insert_memory。persona_merge 复用引用助手，原有同时持锁路径先取配置锁再取 Store 锁。save_embedding_batch 同时写向量与维度 |
+| 认知与学习 | list_identities 在自己的连接上调用 _decode_profile 和 _profile_sources。审核通过沿用先读草稿、退出连接、再由 save_identity_profile 复核 expected 和来源的两阶段逻辑。commit_styles 的证据、防重、状态和消息完成位共用 db |
+| 用量与维护 | add_usage 同时写 usage 和可选 private_usage。telemetry 仍处理预算预留。MediaLedger 独立使用 Store.connection，每次预留、结算或恢复各自用 BEGIN IMMEDIATE 保护 kv。maintenance 保留一次连接内的记忆、消息、用量、关系、习惯、转达与研究清理 |
+
+研究、转达与旧身份回填仍需与启动恢复、保留期清理、证据引用一起审查。完整保留跨表操作有助于追踪回滚范围。新增存储方法应检查三个混入类和 Store 的同名覆盖，传入 db 的助手不得再打开连接。
+
+### 配置与独立账本
 
 ConfigStore 管 config.json、ui-preferences.json 和 timezone-state.json。session_config.py 限定可覆盖项，presets.py 保存可复用设置。Web 请求另有 web_usage.sqlite3 账本。配置、历史附件、数据库与日志的生命周期不同，停机备份应覆盖整个数据目录。
 

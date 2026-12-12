@@ -16,6 +16,32 @@ node astrbot_plugin_fiyu_core/tests/test_preview.cjs
 
 在 Launcher 隔离 4.29.3 或 4.29.4 测试实例、数据目录和测试账号。先核对调用上限，使用合成身份与授权媒体。未经明确授权不触发真实付费调用或外发。记录版本、提交、日期与插件时区、平台、测试编号、前置配置、预期与实际、可复测的脱敏标识。不要上传原始日志、签名地址和身份数据。
 
+### REF-07 存储行为回放
+
+在 R5-A 仓库根目录运行。用同一 Python 和 SQLite 版本、同一份[回放器](../tests/replay_store.py)和[临时库夹具](../tests/test_store_replay.py)加载两个独立源码树。仅在临时合成库建故障触发器。
+
+```sh
+set -e
+work=$(mktemp -d)
+for rev in feea5ee HEAD
+do
+    dir="$work/$rev/astrbot_plugin_fiyu_core"
+    mkdir -p "$dir"
+    git archive "$rev" | tar -x -C "$dir"
+    PYTHONPATH="$work/$rev" python -B tests/verify_store_upgrades.py > "$work/$rev-upgrades.jsonl"
+    PYTHONPATH="$work/$rev" python -B tests/replay_store.py --rounds 20 > "$work/$rev.jsonl"
+done
+cmp "$work/feea5ee-upgrades.jsonl" "$work/HEAD-upgrades.jsonl"
+cmp "$work/feea5ee.jsonl" "$work/HEAD.jsonl"
+sha256sum "$work/"*.jsonl
+```
+
+- 每轮每例新建临时库与事件循环。固定 time.time 为 1750000000 秒，使用合成标识，自增序号和确定性身份 ID 保留。随机备份目录名、路径、耗时不入快照。只按键排序 JSON，方法返回列表维持原顺序。原始全表扫描无顺序契约，按行 repr 排序，保存行数与 SHA-256。双会话并发先核对每条胜出记录的会话与实际 seq，跨轮比较键集合、序号集合、计数和各表行数，不固定线程赢家。
+- [旧库矩阵](../tests/verify_store_upgrades.py)从合成记录按版本移除附件表、认知字段、目录、身份或引用结构，分别设 user_version 1～6。比较升级前后库摘要、恢复备份及二次升级结果。这些是迁移分支夹具，未还原每个历史发行包。
+- 对照 sqlite_master 的表和索引定义、table_info、foreign_key_list、index_list、index_xinfo、user_version 和所有表内容，排除注入的触发器。每次快照要求 quick_check 为 ok、foreign_key_check 为空。确认 Schema 6 缺 chat_assets 时备份库和配置可恢复，恢复后再升级结果相同。未知版本拒绝且不改库。重启处理失败应连同建表与版本号一起回滚。
+- 在身份成员、消息、事件、绑定修订、记忆引用和完成位、编辑、向量维度、表达完成位、私聊用量、媒体结算和清理注入 ABORT，核对 IntegrityError、整库前后相等和撤销触发器后的操作。用独立连接在 seq 公布时核对已提交记录和锁占用。外部 BEGIN IMMEDIATE 阻塞写入时取消等待方，解除竞争后核实写线程完成，重投不重复计数。
+- 另用前一版完整 ZIP 和新版 ZIP 分别在隔离进程打开合成数据目录。旧包写入后停机复制快照，新包打开、切回旧包、旧包恢复快照，逐次比对配置、Schema、索引、sessions、people、messages、memories、daily_events、usage、kv，增加 integrity_check。保留旧版本升级、CHAT-09、CHAT-10 和媒体生命周期专项。
+
 ### 引擎重构的离线对照
 
 - 先在基线和目标版本使用相同解释器、SDK 和配置。用上面的 discover 命令把匹配模式换成 `test_v0314_refactor.py` 或 `test_astrbot4293.py` 可单独排查。前者使用 FakeHost 和临时数据库，后者需真实 SDK，余额读取仍模拟。完整回归保留所有测试。
