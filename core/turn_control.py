@@ -24,6 +24,10 @@ class TurnControl:
     event: asyncio.Event = field(default_factory=asyncio.Event)
     web_turn: WebTurn | None = None
     stop_seq: int = 0
+    # The batch tail fences interruptions. Only the selected request owns its wait.
+    target_seq: int = 0
+    followup_origin: int = 0
+    supplement_origin: int = 0
 
 
 @dataclass(eq=False)
@@ -101,6 +105,23 @@ def _stop(state: SessionState, turn: TurnControl, seq: int, cfg: dict) -> None:
                 and instruction_for(row["text"], cfg) == "stop"):
             seq = row["seq"]
     turn.stop_seq = seq
+    waiting = state.media_clarifications.get(turn.uid)
+    if waiting and waiting.after_seq < seq:
+        origin = waiting.after_seq
+        owns_wait = origin == (turn.target_seq or turn.seq) or (
+            origin > 0 and origin in (turn.followup_origin, turn.supplement_origin)
+        )
+        # A stop may be scanned before its supplement during active_turn.
+        if not owns_wait and not turn.replan_depth and cfg["interrupt"]["supplement_enabled"]:
+            owns_wait = any(
+                item.row["uid"] == turn.uid and not item.denied
+                and item.row["seq"] == origin and origin > turn.seq
+                and instruction_for(item.row["text"], cfg) == "supplement"
+                for item in state.pending
+            )
+        if owns_wait:
+            state.media_clarifications.pop(turn.uid)
+
     if turn.replan_depth:
         return
 
@@ -150,6 +171,10 @@ def interrupt(state: SessionState, pending: Pending, cfg: dict, log: DailyLog) -
         turn.event.set()
         pending.replan_depth = turn.replan_depth + 1
         pending.replan_parent = turn.seq
+        waiting = state.media_clarifications.get(turn.uid)
+        if waiting and waiting.after_seq == row["seq"]:
+            # The pending queue can evict this message before a later stop.
+            turn.supplement_origin = waiting.after_seq
         if turn.web_turn is not None:
             pending.info["_web_turn"] = turn.web_turn
         log.emit("INTERRUPT", "supplement", scope=row["scope"], turn_id=row["seq"],
@@ -165,7 +190,11 @@ def active_turn(state: SessionState, batch: Sequence[Pending], target: Pending,
     uid = target.row["uid"]
     depth = max((p.replan_depth for p in batch if p.row["uid"] == uid), default=0)
     target.replan_depth = max(target.replan_depth, depth)
-    turn = TurnControl(uid, batch[-1].row["seq"], target.replan_depth)
+    prior = target.info.get("pending_media_task")
+    turn = TurnControl(
+        uid, batch[-1].row["seq"], target.replan_depth, target_seq=target.row["seq"],
+        followup_origin=prior.after_seq if prior and prior.after_seq <= target.row["seq"] else 0,
+    )
     state.turn = turn
     try:
         # Decision work can yield before a turn exists. A stop can prune this deque.

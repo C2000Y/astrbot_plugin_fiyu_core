@@ -374,7 +374,7 @@ class SubmissionTests(TurnFixture):
 
 class PublishedWaitingTests(LateSupplementFixture):
     async def test_chat11_published_before_stop(self):
-        # Characterize the existing binding only. Never execute the resulting edit.
+        # A stopped request must not collect a later, unrelated upload.
         await self.start()
         self.engine.media.enabled = lambda *args: True
         await self.engine.on_event(event("supp", "补充一下，等我发两张参考图，帮我改图", direct=True))
@@ -382,15 +382,16 @@ class PublishedWaitingTests(LateSupplementFixture):
         self.assertEqual((original.after_seq, original.expected_count), (2, 2))
         await self.stop_turn()
         await self.check()
-        self.assertIs(self.state.media_clarifications["alice"], original)
+        self.assertNotIn("alice", self.state.media_clarifications)
         upload = event("next", "")
         upload.info["images"] = [object()]
         self.engine._handle_batch = AsyncMock()
         await self.engine.on_event(upload)
         await asyncio.gather(*list(self.engine.tasks))
         pending, = self.engine._handle_batch.await_args.args[2]
-        self.assertTrue(pending.info["pending_media_task"])
-        self.assertTrue(pending.info["media_collecting"])
-        collected = self.state.media_clarifications["alice"].collected_ids
-        self.assertEqual(tuple(collected), ("img-4-1",))
+        self.assertIsNone(pending.info.get("pending_media_task"))
+        self.assertFalse(pending.info.get("media_collecting"))
+        self.assertNotIn("alice", self.state.media_clarifications)
+        collected = original.collected_ids
+        self.assertEqual(tuple(collected), ())
         self.snapshot.update(after_seq=original.after_seq, collected=collected)
