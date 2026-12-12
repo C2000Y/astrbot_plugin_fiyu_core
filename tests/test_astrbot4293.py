@@ -1,5 +1,6 @@
 """Offline host integration smoke tests for the real AstrBot 4.29.x SDK."""
 
+import asyncio
 import json
 import wave
 from pathlib import Path
@@ -215,10 +216,16 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 return json.loads((await handler()).body)
 
         with TemporaryDirectory() as d:
-            with patch.object(StarTools, "get_data_dir", return_value=Path(d)):
-                await plugin.initialize()
+            with patch.object(StarTools, "get_data_dir", return_value=Path(d)) as data_dir:
+                await asyncio.gather(plugin.initialize(), plugin.initialize())
+                data_dir.assert_called_once_with("astrbot_plugin_fiyu_core")
+                tasks = set(plugin.engine.tasks)
                 try:
                     self.assertTrue(plugin.engine.running)
+                    self.assertEqual(len(tasks), 4)
+                    await plugin.initialize()
+                    self.assertEqual(plugin.engine.tasks, tasks)
+                    await self._check_billing_route(plugin, c.routes)
                     for route, method in (
                         ("overview", "GET"), ("config", "GET"), ("config/save", "POST"),
                         ("usage", "GET"), ("logs", "GET"), ("action", "POST"), ("personas/merge_options", "GET"),
@@ -243,6 +250,41 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await plugin.terminate()
                 self.assertFalse(plugin.engine.running)
+                self.assertFalse(plugin.engine.tasks)
+                self.assertTrue(all(task.cancelled() for task in tasks))
+
+    async def _check_billing_route(self, plugin, routes):
+        handler, methods = routes["/astrbot_plugin_fiyu_core/billing/test"]
+        self.assertEqual(methods, ["POST"])
+        engine = plugin.engine
+        account = dict(id="test", name="fixture", provider="mock", enabled=True,
+                       endpoint="/balance", value_path="amount")
+        cfg = engine.config.snapshot()
+        cfg["billing"]["accounts"] = [account]
+        engine.config.save(cfg, engine.config.revision())
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def query(_):
+            entered.set()
+            await release.wait()
+            return {"amount": 1, "currency": "CNY"}
+
+        with patch.object(plugin, "body", return_value={"account": account}), \
+                patch.object(engine.host, "balance_account", side_effect=query) as provider:
+            task = asyncio.create_task(handler())
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                self.assertEqual(await engine.check_balance(), {"state": "检查中"})
+                busy = await handler()
+                self.assertEqual(busy.status_code, 400)
+                self.assertEqual(json.loads(busy.body), {"ok": False, "error": "已有余额查询任务，请稍后"})
+                provider.assert_awaited_once()
+            finally:
+                release.set()
+                response = await task
+        self.assertEqual(json.loads(response.body), {"ok": True, "amount": 1, "currency": "CNY"})
+        self.assertIsNone(engine.store.get_kv("billing_status_v1"))
+        self.assertTrue(engine.balance_due(engine.config.snapshot()))
 
     async def test_native_views_discovery(self):
         from astrbot.dashboard.services.plugin_page_service import PluginPageService
