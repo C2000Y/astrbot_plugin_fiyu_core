@@ -34,7 +34,7 @@ from .routing import ToolPlan
 from .session_config import effective_config
 # Keep the original core.engine imports available to callers.
 from .session_state import Pending, SessionState, TurnControl
-from .turn_control import active_turn, interrupt, interrupted
+from .turn_control import active_turn, interrupt, interrupted, track_ingress
 from .presets import PresetStore
 from .usage_view import today_models, today_media
 from .store import Store
@@ -266,9 +266,6 @@ class Engine:
             if not reply_policy.admit_private_request(queue, limit, time.monotonic()):
                 self.log.emit("DECISION", "private_rate_limit", scope=scope, status="local_skip")
                 return
-        stored = await self.ingress.ingest(meta, state, cfg, info, person, active=active, incoming=incoming)
-        if stored is None:
-            return
 
         def archive(pic):
             capture = self._archive_image(meta, pic, cfg, persona)
@@ -278,12 +275,21 @@ class Engine:
                 capture.close()
                 raise
 
-        with trace_turn(TurnTrace(stored.row["seq"], meta["kind"] == "group")):
-            pending = await self.ingress.prepare(
-                stored, event, info, persona, meta, state, cfg,
-                active=active, incoming=incoming, archive=archive,
+        track = active and cfg["interrupt"]["enabled"]
+        with track_ingress(state, info["uid"], track) as receipt:
+            stored = await self.ingress.ingest(
+                meta, state, cfg, info, person, active=active, incoming=incoming,
+                receipt=receipt,
             )
-            if pending is not None:
+            if stored is None:
+                return
+            with trace_turn(TurnTrace(stored.row["seq"], meta["kind"] == "group")):
+                pending = await self.ingress.prepare(
+                    stored, event, info, persona, meta, state, cfg,
+                    active=active, incoming=incoming, archive=archive, receipt=receipt,
+                )
+                if pending is None:
+                    return
                 self._enqueue(meta, state, pending, cfg, active)
 
     def _enqueue(self, meta, state, pending, cfg, active):
@@ -1577,7 +1583,7 @@ class Engine:
             while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
                 state.media.popleft()
             if (
-                not state.pending
+                not state.pending and not state.inflight
                 and (not state.worker or state.worker.done())
                 and not self.media_jobs.has_scope(scope)
                 and now() - state.last_seen > max(3600, cfg["decision"]["unsolicited_window_seconds"])

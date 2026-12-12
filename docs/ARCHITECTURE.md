@@ -10,8 +10,9 @@ flowchart TD
     B --> C["Engine.on_event"]
     C --> D["AstrHost 读取适配器字段"]
     D --> E["Engine 校验会话和私聊限频"]
-    E --> IN["MessageIngress · 寻址、接收事务与附件"]
-    IN --> ENQ["Engine._enqueue · 媒体取消与 turn_control.interrupt"]
+    E --> REG["track_ingress · 按模式与打断开关登记"]
+    REG --> IN["MessageIngress · 寻址、接收事务与附件"]
+    IN -->|排除旧补充与已归属旧轮的停止| ENQ["Engine._enqueue · 媒体取消与 turn_control.interrupt"]
     ENQ --> QUEUE["batching.enqueue · 容量与入队时间"]
     QUEUE -->|成功后 Engine 复用或创建 worker| S["session_state.py · 各 scope 的 SessionState"]
     S --> WORK["Engine._worker 调用 batching.collect_batch"]
@@ -61,7 +62,7 @@ flowchart TD
 | learning_loop | 12 秒 | 仅 active。先尝试记忆学习，表达学习独立受 learning.enabled 控制。表达与向量分别超过 90 秒再调，自动认知整理还要求 profile_auto_enabled 且超过 180 秒 |
 | external_loop | 45 秒 | 仅 active。依次检查自主研究、Dota 同步、知识、公开样本、余额和 Web 额度。保留研究开关与前台空闲条件，Dota 延迟获取，Web 刷新前再次检查空闲并经 Engine.spawn 派发 |
 
-会话表和私聊频率表由 Engine 持有。维护锁内最后同步调用 Engine._recycle_sessions，淘汰过期附件和音视频，保留有排队消息、未完成 worker 或媒体任务的会话。其余会话空闲超过 3600 秒与主动密度窗口的较大值才移除。私聊频率表只保留最近一次记录距今不足 60 秒的队列。表情收录由 StickerService.loop 单独运行。
+会话表和私聊频率表由 Engine 持有。维护锁内最后同步调用 Engine._recycle_sessions，淘汰过期附件和音视频，保留有在途接入登记、排队消息、未完成 worker 或媒体任务的会话。其余会话空闲超过 3600 秒与主动密度窗口的较大值才移除。私聊频率表只保留最近一次记录距今不足 60 秒的队列。表情收录由 StickerService.loop 单独运行。
 
 ### 修改入口
 
@@ -73,7 +74,7 @@ flowchart TD
 | 入库、引用、接收计数与附件 | [ingress.py](../core/ingress.py) 的 MessageIngress.ingest、prepare | store.py 的 ingest、_count_event，chat_history.py 的 index_for_chat，engine.py 的 _archive_image |
 | 队列容量、溢出与合批 | [batching.py](../core/batching.py) 的 enqueue、collect_batch | engine.py 的 _enqueue、_worker、_run_batch |
 | 会话状态与任务所有权 | [session_state.py](../core/session_state.py) 的 Pending、SessionState | engine.py 的 spawn、_worker、_recycle_sessions、stop |
-| 停止、补充、在途取消 | [turn_control.py](../core/turn_control.py) 的 TurnControl、active_turn、interrupt、interrupted、cancel_and_join | engine.py 的 _enqueue、_handle_batch，reply.py、web.py、conversation_media.py |
+| 停止、补充、在途取消 | [turn_control.py](../core/turn_control.py) 的 track_ingress、instruction_for、_claim_stops、TurnControl、active_turn、interrupt、cancel_and_join | engine.py 的 _enqueue、_handle_batch，reply.py、web.py、conversation_media.py |
 | 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
 | 沉默、候选、普通间隔、关注与冷却 | [reply_policy.py](../core/reply_policy.py) 的 batch_filter、reply_limit、select_candidate、update_attention | decision.py、personality.py，engine.py 的 _handle_batch、_decide |
 | 重复接话与提交 | engine.py 的 _worker、_send、_record_media_submission | reply_policy.py 的 record_submission、interaction.py |
@@ -104,8 +105,10 @@ flowchart TD
     LIVE -->|静默| DROP
     LIVE -->|继续| ASSET["按附件写历史索引"]
     ASSET -->|单项异常| WARN["记录脱敏告警，继续其他项"]
-    WARN --> PREP
-    ASSET -->|成功或无需索引| PREP["发布本轮附件并更新澄清状态"]
+    WARN --> LATE
+    ASSET -->|成功或无需索引| LATE{"已归属停止轮次的补充或重复停止？"}
+    LATE -->|是，保留历史与接收计数| DROP
+    LATE -->|否| PREP["发布本轮附件并更新澄清状态"]
     PREP --> STOP{"媒体取消已处理或命中明确停止？"}
     STOP -->|是| DROP
     STOP -->|否，补充可标记父轮次| ADMIT{"batching.enqueue 接纳？"}
@@ -158,14 +161,24 @@ flowchart TD
 | 所有者 | 生命周期与约束 |
 |---|---|
 | Engine 与会话 worker | Engine 按 scope 持有 SessionState，登记 worker 到任务集合。唯一在途 worker 持有已取出的 batch，串行执行各批。入队到认领任务、最后判空到正常退出均无 await。取消结束的 worker 引用可由下次入队替换 |
+| SessionState.inflight | active 且允许打断时，track_ingress 在异步入库前为每次接入登记独立 IngressReceipt。只在当前会话有效，退出时由 finally 移除，包括重复、失败和取消。规模受并发接入数限制，不累计停止历史 |
 | active_turn | 目标复检通过才登记 TurnControl。uid 来自目标，seq 来自批尾，深度取批中该发送者的最大值。复查读空气期间积压的 pending，再进入 _respond。返回、异常或取消均在 finally 中按对象身份释放本轮 |
-| TurnControl | 每轮独有 event 和 action。仅开关允许、未被拒绝、同发送者且 seq 大于批尾的消息可打断。先按最长匹配去掉人格名前缀，整句停止优先于补充前缀。明确停止设置事件、移除同父补充并消费停止指令。后续补充不能覆盖停止 |
+| TurnControl | 每轮独有 event 和 action。仅开关允许、未被拒绝、同发送者且 seq 大于批尾的消息可打断。先按最长匹配去掉人格名前缀，整句停止优先于补充前缀。首次有效停止设置事件，记录 stop_seq，清理该轮停止前的补充。重复停止仍被消费，边界不后移。后续补充不能覆盖停止 |
 | SessionState.pending | 允许补充且深度为零时，设置旧轮事件，给新消息标记父批尾和深度 1，已有 WebTurn 随补充共享。新消息按原队列容量、排序及候选规则处理。原批不回填。深度 1 时进一步补充按通常消息处理 |
 | 模型与工具 | Engine 在原阶段检查 interrupted，ReplyService 在模型前后和各工具前检查存活。普通停止不会强制取消已发出的主模型调用，ModelGateway 仍在 finally 计量并释放预留。已执行工具不因重排自动重放。工具参数去重仅在本次 ReplyService.run 内有效 |
 | 联网与媒体请求 | WebService._wait_request 按已完成集合处理停止与超时，conversation_media.interruptible 按事件状态丢弃结果。各自创建操作及等待任务，在 finally 调用 cancel_and_join 取消未完成项并等待两者结束。外层 CancelledError 继续传播 |
 | 发送与停机 | _send 持有本次发送的信号，逐段复核。已接受部分保留提交记录。在途适配器调用可能已送达。Engine.stop 先关闭运行标记，再取消并等待受管任务，最后清空会话与缓存 |
 
 TurnControl 在 [轮次模块](../core/turn_control.py)定义，保留 session_state 与 engine 导入路径。轮次模块运行时仅使用标准库，由调用方传入本会话、消息、配置和日志。它不创建 worker，也不持有 Engine。
+
+### CHAT-10 的消息顺序
+
+SQLite 的 messages.seq 决定先后。MessageIngress 在完成接入校验后，按入库文本清理规则与 instruction_for 标记未被拒绝的停止或允许重排的补充。Store.ingest 在 SQLite 成功提交后、释放同一可重入写锁前，通过 concurrent.futures.Future 公布序号。写入线程不修改会话容器。去重、屏蔽和回滚不公布序号。
+
+1. 有效停止到达时立即设置本轮事件。首次处理时，_claim_stops 检查当前会话仍在接入且已提交的有效停止，再检查决策期间已经排队的停止。只认同一发送者、严格晚于批尾的指令。在清队或标记补充前，按这些候选和当前指令的最小序号确定 stop_seq，不等待其他协程。
+2. 只有可重排轮次中满足 `批尾 seq < 补充 seq < stop_seq` 的补充才被清除或标记为已停止。已排队的较新请求若暂挂本轮，撤销临时父标记、深度和继承的 WebTurn，保留正常决策。其他用户、独立请求和其他会话不受影响。
+3. 已提交的在途重复停止绑定原轮。active_turn 释放已停止的轮次前，再认领收尾期间提交的重复停止，不改变既定边界。后继轮次开始后才提交的停止仍可正常打断。登记在采纳前因取消或失败退出则不参与，采纳后的接入异常继续传播，既定停止不撤销。
+4. 授权的历史索引完成后、发布会话附件前复查登记。已停止的补充记 `late_supplement_stopped`，已认领的迟到停止记 `explicit_stop`，均关联原批尾，不再写入实时图片与音视频缓存、更新等待任务或入队。保留历史、received 和已计量用量，不刷新 last_arrival。停止前已经发布的媒体等待任务见 [CHAT-11](BACKLOG.md#chat-11--停止前已发布的媒体等待任务)。
 
 ## 3. 查询、工具与模型
 

@@ -129,6 +129,47 @@ cmp "$out/b772c3e.turns" "$out/HEAD.turns"
 
 补充隔离实验可复用 test_two_live_sessions_stop_only_one 的双屏障。两群同一用户都在生成时直接取消第一群 worker 并等待其抛出 CancelledError。确认第一群 turn 释放，第二群 turn 对象不变且事件未置位。第一群投递普通消息，等待新 worker 退出，再放行第二群。只有第二群提交，记录两次模型请求、一次失败和一次成功，预算预留和任务均清零。
 
+### CHAT-10 补充与停止的入队错序
+
+从插件根目录运行[补充错序专项](../tests/test_chat10.py)。对照时两版使用当前夹具，将源码分别解到临时父目录。基线使用 R4-B 合并点，预期部分新断言失败。逐例保存模型顺序、工具次数、批次、发送目标与文本，禁止对失败用例单独重试。稳定性验证时两版都将下方 unittest 命令各执行 20 轮。
+
+```sh
+out=$(mktemp -d)
+for rev in 25a0d95 HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+    PYTHONPATH="$out/$rev:$PWD/tests" python -B -m unittest -v test_chat10
+done
+```
+
+1. 用 asyncio.Event 暂停首个直接请求的模拟模型。补充消息使用真实临时 SQLite，在 Store.call 完成 ingest 后、把结果交还接入协程前暂停。等待同一发送者的停止处理结束，再依次放行补充和模型。核对 3 条历史、3 次接收、1 次主模型用量、零额外工具和提交。重复投递不重新计数。普通补充将抽样固定为 1，预期也不进入读空气。
+2. 改变屏障，覆盖原 worker 退出、后继轮次运行、两轮均已停止、决策期逆序入队、连续纠正、重复停止、首段提交后、取消与停机。核对后继事件未被旧消息触发、已确认段保留、预算预留清零、会话登记与任务回收。
+3. 反向延迟停止，验证序号更新的直接请求保留且不继承重排。分别改变用户、会话、序号下界、独立请求文本、补充开关和重排深度。暂停实际写入时用最终 seq 判定先后。提交前模拟事务回滚，核对登记释放及重投。
+4. 上述两版另按 R4-B 手册运行轮次回放和 2048 批决策回放。跨 CHAT-10 对照决策时，先断言基线无 state.inflight 且新版每批该字段严格等于空数组，仅移除此新增字段，逐字节核对其余内容。同版对照保留完整字段。决策夹具直接调用 _handle_batch，不经过异步接入，错序行为由本专项验证。
+
+### CHAT-10 重复停止与媒体发布边界
+
+在插件根目录运行[重复停止专项](../tests/test_chat10_stops.py)，两版使用相同的当前夹具和真实临时 SQLite。下列命令记录每轮结果。旧提交预期出现新断言失败，保留首轮与其余各轮结果。修复版要求全部通过。原 24 项 test_chat10 另行完整运行。
+
+```sh
+out=$(mktemp -d)
+for rev in 081320f HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+    for i in $(seq 1 20)
+    do
+        PYTHONPATH="$out/$rev:$PWD/tests" python -B -m unittest -v test_chat10_stops > "$out/$rev-$i.log" 2>&1 || echo "$rev $i failed"
+    done
+done
+```
+
+- 暂停 seq1 的模型返回。seq2 “停”在真实提交后、接入恢复前暂停，seq3 为明确 @ 的“补充一下，是新版”。分别让 seq3 先入队或继续暂停。seq4 再次停止，确认立即设置事件且边界为 2，再恢复早停与补充。应仅给 seq3 提交一次新回复，原用量仍计入。对照正常顺序、三次倒序、决策期积压与跨轮退出。
+- 停止候选在提交前回滚时，将异常返回也暂停，允许后续记录复用序号。禁止、其他发送者、已退出的取消登记均不提供边界。已经被采纳的有效停止随后取消或返回失败，仍须传播异常、保留边界并释放登记。
+- 让较早或较晚的重复停止跨过后继轮次，确认后继事件和媒体等待未改动。后继轮次开始后才提交的有效停止应继续生效。
+- 分别在补充入库后和历史素材索引中暂停。核对历史索引、实时缓存、等待对象身份和已收附件 ID。迟到消息不得创建等待、恢复旧等待、绑定旧附件或取消新任务。另按 CHAT-11 独立复核停止前就已发布的等待状态。
+
 ### CHAT-09 接收事务与附件故障恢复
 
 从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_chat09*.py' -v`。[专项](../tests/test_chat09.py)使用临时 SQLite、合成附件、真实 worker、模拟模型与适配器。触发器仅在各用例私有数据库创建。Store 每次操作新建连接，故障需跨连接生效。严禁在生产库注入故障。

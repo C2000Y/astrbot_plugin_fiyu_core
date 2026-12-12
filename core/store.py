@@ -9,6 +9,7 @@ import sqlite3
 import shutil
 import tempfile
 import threading
+from concurrent.futures import Future
 from datetime import date, timedelta
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -1260,7 +1261,16 @@ class Store:
             return {"changed": len(set(selected)), "display_changed": bool(rename_display)}
 
     def ingest(self, meta: dict, msg: dict, *, count_submission=False,
-               count_received: bool = False) -> dict | None:
+               count_received: bool = False, sequence: Future[int] | None = None) -> dict | None:
+        # connection() commits before returning. Keep its reentrant writer lock
+        # through publication so a later writer cannot announce its sequence first.
+        with self.lock:
+            row = self._ingest(meta, msg, count_submission, count_received)
+            if sequence is not None and row and "seq" in row:
+                sequence.set_result(row["seq"])
+            return row
+
+    def _ingest(self, meta, msg, count_submission, count_received):
         with self.connection() as db:
             db.execute(
                 """INSERT INTO sessions(scope,platform,platform_id,kind,location,persona,umo,last_seen)

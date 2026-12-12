@@ -18,7 +18,8 @@ from .diagnostics import emit_ingress, turn_trace
 from .media_actions import CANCEL_MEDIA, MediaIntent, media_intent
 from .session_state import Pending, SessionState
 from .stickers import explicit_request as sticker_requested
-from .util import entity_key, normalized, now
+from .turn_control import IngressReceipt, instruction_for
+from .util import clean, entity_key, normalized, now
 from .vision import RecentImage
 from .web_content import links_from_text, public_url
 
@@ -52,7 +53,8 @@ class MessageIngress:
         self.log = log
 
     async def ingest(self, meta: dict, state: SessionState, cfg: dict, info: dict,
-                     person: dict | None, *, active: bool, incoming: list | tuple) -> StoredMessage | None:
+                     person: dict | None, *, active: bool, incoming: list | tuple,
+                     receipt: IngressReceipt | None = None) -> StoredMessage | None:
         """Resolve addressing before Store.ingest performs the single deduplication check."""
         scope = meta["scope"]
         if not info["directed"] and info.get("unverified_quotes"):
@@ -98,8 +100,15 @@ class MessageIngress:
         if active and not info["at_others"] and not denied:
             directed = self._media_direction(meta, state, cfg, info, incoming, directed, name_hit)
         payload = self._payload(cfg, info, active, directed, name_hit, denied)
+        # Classify only admitted, unrestricted input. Use the same sanitized
+        # text as the stored inbound row, before yielding to the writer.
+        if receipt and not denied:
+            instruction = instruction_for(clean(payload["text"], 1800), cfg)
+            if instruction == "stop" or cfg["interrupt"]["supplement_enabled"]:
+                receipt.instruction = instruction
         try:
-            row = await self.store.call("ingest", meta, payload, count_received=True)
+            row = await self.store.call("ingest", meta, payload, count_received=True,
+                                        sequence=receipt.sequence if receipt else None)
         except Exception as exc:
             emit_ingress(self.log, "CHAT", "ingest_failed", "WARNING", scope=scope, stage="ingress",
                           exception=type(exc).__name__)
@@ -198,7 +207,8 @@ class MessageIngress:
 
     async def prepare(self, stored: StoredMessage, event: object, info: dict, persona: dict,
                       meta: dict, state: SessionState, cfg: dict, *, active: bool,
-                      incoming: list | tuple, archive: Callable[[RecentImage], None]) -> Pending | None:
+                      incoming: list | tuple, archive: Callable[[RecentImage], None],
+                      receipt: IngressReceipt | None = None) -> Pending | None:
         """Prepare session state under the committed message's trace."""
         row, denied = stored.row, stored.denied
         directed, name_hit = stored.directed, stored.name_hit
@@ -222,7 +232,8 @@ class MessageIngress:
             emit_ingress(self.log, "DECISION", "user_rule_silence", scope=scope, status="local_skip")
             return None
         expire_attachments(state, cfg["media"]["reference_seconds"])
-        await self._attachments(meta, state, cfg, info, stored, persona, incoming, archive)
+        if not await self._attachments(meta, state, cfg, info, stored, persona, incoming, archive, receipt):
+            return None
         info["name_hit"] = name_hit
         bot_at = info.get("direct_reason") == "at" and directed
         info.setdefault("mention_target", "other" if info["at_others"] else "bot" if bot_at else "unknown")
@@ -242,7 +253,7 @@ class MessageIngress:
         for url in list(urls)[:8]:
             state.web_links.append({"message": row["seq"], "uid": row["uid"], "ts": row["ts"], "url": url})
 
-    async def _attachments(self, meta, state, cfg, info, stored, persona, incoming, archive):
+    async def _attachments(self, meta, state, cfg, info, stored, persona, incoming, archive, receipt) -> bool:
         scope = meta["scope"]
         row, denied, directed = stored.row, stored.denied, stored.directed
         retain = not denied and cfg["persona"]["history_enabled"] and trusted_features(meta, cfg)
@@ -263,6 +274,14 @@ class MessageIngress:
                 await self.history.index_for_chat(scope, item, kind)
             if omni_allowed or (kind == "audio" and stt_allowed):
                 media.append(item)
+
+        # Indexing may have yielded to a stop. From here through waiting-state
+        # updates and admission there is no further suspension.
+        if receipt and receipt.stopped_parent:
+            code = "explicit_stop" if receipt.instruction == "stop" else "late_supplement_stopped"
+            emit_ingress(self.log, "INTERRUPT", code, scope=scope, turn_id=row["seq"],
+                         related_turn_id=receipt.stopped_parent)
+            return False
 
         # Publish live references together. Cancellation during indexing must not leave
         # half a message in the session or schedule an archive for an unindexed image.
@@ -295,6 +314,8 @@ class MessageIngress:
                 cached=len(media), directed=directed, at_others=info["at_others"],
                 stt_allowed=bool(stt_allowed), omni_allowed=bool(omni_allowed),
                 turn_id=row["seq"], asset_ids=[item.asset_id for item in media])
+
+        return True
 
     def _update_waiting(self, meta, state, cfg, pending, active, directed):
         scope = meta["scope"]
