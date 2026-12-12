@@ -71,6 +71,33 @@ python -B tests/compare_chat08.py "$out"
 
 [连续会话测试](../tests/test_v0314_decisions.py)补充跨轮验证。实机按 T-04 在新会话分别 @ 或明确点名，随后发送普通话题，核对过滤原因。首次自然接话成功后，在截止前再点名、@ 和发普通消息。直接应答应保留原截止时间，普通消息仍受间隔限制。到达边界时检查其他规则和成功后再次计时。复测等待提示、无提交、部分提交、打断、语音、图片和媒体分析，记录最后确认段和客户端实收情况。通过间隔检查仍可能因其他规则静默。
 
+### REF-05 主模型请求对照
+
+从仓库根目录运行。固定同一解释器、依赖、时区和测试脚本。下例以合并 CHAT-08 的 main 为基线。复核历史 R3 时把 HEAD 替换为相应提交，后续重构则同时替换基线。临时目录只保存合成数据。
+
+```sh
+set -e
+out=$(mktemp -d)
+for rev in 37cec56 HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+    PYTHONPATH="$out/$rev" PYTHONHASHSEED=31405 python -B tests/test_reply_requests.py > "$out/$rev.requests"
+    PYTHONPATH="$out/$rev" python -B tests/replay_reply_policy.py > "$out/$rev.decisions"
+done
+cmp "$out/37cec56.requests" "$out/HEAD.requests"
+cmp "$out/37cec56.decisions" "$out/HEAD.decisions"
+sha256sum "$out"/*.requests "$out"/*.decisions
+PYTHONPATH="$out/HEAD" python -B -S -m unittest discover -s tests -p 'test_reply_context.py' -v
+PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_requests.py' -v
+```
+
+[独立构建测试](../tests/test_reply_context.py)用最小消息和注入的历史渲染函数，标准库环境可运行。[请求快照](../tests/test_reply_requests.py)经过真实的 Engine、ToolPlan、ReplyService 和 ModelGateway，在模拟宿主 generate 的入口立即复制每轮参数，避免共享列表追加结果后污染旧请求。测试复用实际 transcript 和工具定义。记忆、视觉、研究、查询、工具执行、发送及预算预留与记账使用模拟结果，真实预算实现另跑 R-06 和完整回归。
+
+- 时间戳固定为 1800000000，使用插件默认时区。引擎抽样和等待提示选择使用种子 31405。工具调用 ID、身份、素材、服务输出和用量由样本给定。用量记录不比较单调时钟耗时。临时路径、事件对象、日志追踪标识不进入请求。实际传给模拟宿主的字段全部保留。
+- 每行一个场景，按原键顺序写紧凑 UTF-8 JSON。Prompt 和 System 保持字符串原样，不排序、不去空白、不替换分隔符。逐字节比较 Provider、两段正文、示例角色和次序、工具定义、历史结果、图像参数、强制工具标志以及模拟输出和计量事件。差异先按 case 和请求序号定位，再核对权限、历史截断、默认分支和重试路径。
+- 同时重跑决策回放与 CHAT-08 连续会话测试。R3 对合并后的 CHAT-08 要求零差异。实际宿主协议、外部服务和账单按 R-05、R-06、Q01～03 另验。
+
 ## 每次发布的核心检查
 
 | 编号 | 操作 | 通过判据 |

@@ -19,7 +19,10 @@ flowchart TD
     G --> H["公开查询、知识库与 Dota"]
     G --> I["记忆与认知"]
     G --> J["媒体任务与表情包"]
-    G --> K["ModelGateway 预算与调用"]
+    G --> AC["reply_context.py · 话题、参与者与历史"]
+    G --> AD["reply_prompt.py · 系统与条件提示"]
+    G --> AE["ReplyService · 多轮工具和回退"]
+    AE --> K["ModelGateway 预算与调用"]
     K --> L["AstrHost 对接 Provider"]
     G --> M["分段提交给适配器"]
     I --> N["Store 与主库"]
@@ -66,6 +69,7 @@ flowchart TD
 | 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
 | 沉默、候选、普通间隔、关注与冷却 | [reply_policy.py](../core/reply_policy.py) 的 batch_filter、reply_limit、select_candidate、update_attention | decision.py、personality.py，engine.py 的 _handle_batch、_decide |
 | 重复接话、打断和提交 | engine.py 的 _worker、_interrupt、_send、_record_media_submission | reply_policy.py 的 record_submission、interaction.py |
+| 主模型历史、参与者、人格或提示异常 | [reply_context.py](../core/reply_context.py)、[reply_prompt.py](../core/reply_prompt.py) | engine.py 的 _model_reply、memory.py 的 transcript、personality.py、reply.py |
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
 | 装备、胜率、比赛样本 | dota_query.py、dota.py、dota_public.py、dota_matches.py | dota_items.py、dota_details.py、dota_knowledge.py、opendota_quota.py |
@@ -103,7 +107,8 @@ flowchart TD
     Q -->|否| P
     Q -->|是| R{"专用媒体或固定回复？"}
     R -->|是| S["澄清、调度媒体或直接回应"]
-    R -->|否| T["规则与可选辅助查询，主模型及工具"]
+    R -->|否| RC["话题、历史、记忆与多模态上下文"]
+    RC --> T["工具计划和预取 → Prompt 组装 → 主模型与工具"]
     T --> U["逐段检查打断并提交"]
     U -->|普通文本每段确认且非等待提示| GAP["更新本会话 last_ordinary_reply"]
     U -->|发送结束且有非等待提示提交| X["update_attention → 续聊计数落库 → record_submission"]
@@ -123,6 +128,34 @@ flowchart TD
 - **发送。** _respond 可提前处理取消、收集参考图、显式媒体动作和澄清。主回复可能返回 DeferredAction。普通文本经过滤、表情选择提取后分段提交；只记录实际被接受的部分。_interrupt 仅接受同一轮发起人的后续有效指令，补充沿用原查询状态。已提交段无法通过取消未发段收回。适配器接受与用户实际收到是两项证据。
 
 ## 3. 查询、工具与模型
+
+### 主模型请求从哪里来
+
+常规回复从 Engine._respond 进入，音视频观察从 Engine._reply_from_observation 进入。两者共用 _model_reply。观察路径带上 media_observations 并禁用新媒体动作。读空气判断有自己的 Prompt，仍由 Engine._decide 组装。
+
+```mermaid
+flowchart TD
+    A["选定目标或媒体观察"] --> B["reply_context.select_focus · 当前说话人、话题和意图"]
+    B --> C["Engine · 近期用语、示例、可见身份与分享链接"]
+    C --> D["记忆和学习表达 → 打断检查 → 按需识图 → 打断检查"]
+    D --> E["绑定工具权限、网页等待回调及实际媒体输入"]
+    E --> F["reply_context · 参与者、时间与历史消息"]
+    F --> G["行为、反例、补充提示、研究笔记及媒体上下文"]
+    G --> H["Engine._reply_plan · 预取证据、打断检查与能力清单"]
+    H --> I["授权私聊事实、审核画像及表情候选"]
+    I --> J["dump 数据与 reply_prompt.system_prompt"]
+    J --> K["ReplyTurn → ReplyService.run"]
+    K --> L["ModelGateway → AstrHost"]
+    L -->|需要工具| M["复核授权、执行工具并追加结果"]
+    M --> K
+```
+
+- [reply_context.py](../core/reply_context.py) 只处理传入数据。ReplyFocus 保留目标原文和可继承前文的话题，两者分别用于记忆召回和表达选择。引用和提及按原顺序去重。分享链接受可见范围、屏蔽、批次与 180 秒窗口限制，去重后保留末 8 个。参与者按当前、相关、最近 15 行中非机器人逆序排列，别名共用 320 字符预算，输出前 15 人。历史复用 [memory.transcript](../core/memory.py)，保留完整消息优先、最新长消息尾部、时间间隔与批次标记。
+- [reply_prompt.py](../core/reply_prompt.py) 管理系统正文与媒体、补充、证据、表情提示。系统正文依次使用人格或回退、额外指令、CHAT_RULES、独立性、能力边界、话题和参与意图，再按条件追加私聊、风格、分段、反例、静默与表情指令。用户数据按插入顺序序列化。人格示例独立传给 contexts。
+- Engine 持有跨 await 的状态和授权边界，先保存待补充的媒体任务，再读取互动与研究资料。_reply_tool_meta、_bind_reply_web 和 _bind_media_inputs 绑定本轮能力与回调。_add_speaker_context 仅按原条件读取绑定事实与审核画像。两次检索后的打断检查和工具预取后的复核均保留。两个新模块不接收 Engine、宿主、数据库连接或模型服务。
+- [ReplyService](../core/reply.py) 继续在每轮模型调用前复核工具、追加领域规则与重试提示，按原生协议携带工具结果或转入摘要。模型选择、预留、用量与异常分类仍在 [ModelGateway](../core/telemetry.py)。
+
+### 公开查询与工具调用
 
 ```mermaid
 flowchart TD
@@ -149,7 +182,7 @@ flowchart TD
     C --> Q["形成回复或返回媒体动作"]
 ```
 
-1. **规则与权限。** [Engine._model_reply](../core/engine.py) 先构造工具规格和 [ToolPlan](../core/routing.py)。公开网页能力可用且不属于排除的媒体、显式动作或表情轮时才调用 [QueryService.prepare](../core/web_query.py)。规则先识别分享对象、站点和字段。none、possible、required 是判断信号，不能授权工具。prefer_dota 抑制通用辅助规划。Dota 通过自己的工具读取资料、比赛和统计，OpenDota 有独立额度。
+1. **规则与权限。** [Engine._reply_plan](../core/engine.py) 先构造工具规格和 [ToolPlan](../core/routing.py)。公开网页能力可用且不属于排除的媒体、显式动作或表情轮时才调用 [QueryService.prepare](../core/web_query.py)。规则先识别分享对象、站点和字段。none、possible、required 是判断信号，不能授权工具。prefer_dota 抑制通用辅助规划。Dota 通过自己的工具读取资料、比赛和统计，OpenDota 有独立额度。
 2. **辅助规划与复核。** 规则没有计划时，安全检查、意图、models.web_query_provider 与 web.query_helper_calls 共同决定能否调用辅助模型。返回关键词仍需校验。要求评论等字段时可预留读页请求，先搜再跟读；部分搜索结果可触发辅助复核。没有可用计划则回到主回复流程。
 3. **主回复。** 证据按档位裁剪后进入 public_evidence。[ReplyService.run](../core/reply.py) 结合上下文、原生工具协议和当前授权执行多轮调用。[ToolRouter](../core/tools.py) 负责实际分发，工具发现可扩展已授权的集合。主模型网页补查至多一次，仍共享请求数与截止时间。调用失败、覆盖不足、原文缺失都不能视作验证成功。
 
