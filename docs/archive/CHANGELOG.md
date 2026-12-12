@@ -4,7 +4,7 @@
 
 | 版本 | 主要变动 |
 |---|---|
-| [v0.3.13](releases/RELEASE-0.3.13.md) | 轮次、公开查询及图片诊断 |
+| v0.3.13 · [原稿](releases/RELEASE-0.3.13.md) · [验收版](releases/RELEASE-0.3.13-acceptance.md) | 轮次、公开查询及图片诊断。QQ 合批、静态图复用等部分实机通过，T-01～09 续验 |
 | [v0.3.12](releases/RELEASE-0.3.12.md) | 分层查询、等待提示、缓存与供应商管理 |
 | [v0.3.11](releases/RELEASE-0.3.11.md) | 联网降级、B 站解析与表达筛选 |
 | [v0.3.10](releases/RELEASE-0.3.10.md) | Dota 路由、消息间隔和独立预览 |
