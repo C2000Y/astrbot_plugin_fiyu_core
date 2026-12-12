@@ -48,8 +48,8 @@ def reply_limit(state: SessionState, cfg: dict, direct: bool, at: float) -> str:
         return "attention_cooldown"
     if len(state.unsolicited) >= d["max_unsolicited_replies"]:
         return "ordinary_density_limit"
-    # CHAT-08: direct and media submissions also update last_reply in R2.
-    if at - state.last_reply < d["unsolicited_gap_seconds"]:
+    last = state.last_ordinary_reply
+    if last is not None and at - last < d["unsolicited_gap_seconds"]:
         return "ordinary_gap"
     return ""
 

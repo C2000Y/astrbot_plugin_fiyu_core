@@ -1390,12 +1390,16 @@ class Engine:
                     status = "adapter_declined"
                     break
                 accepted.append(part)
+                accepted_at = now()
+                # Later parts can stall or fail. Only a confirmed ordinary part restarts the gap.
+                if ordinary and not status_ack:
+                    state.last_ordinary_reply = accepted_at
                 self.log.emit("REPLY", "part_submitted", "DEBUG", scope=scope, turn_id=turn_id,
                               part=i + 1, chars=len(part), elapsed_ms=round((time.monotonic() - started) * 1000))
                 stage = "history"
                 await self.store.call("ingest", meta, dict(
                     ext_id="bot-" + uuid.uuid4().hex, uid="BOT",
-                    name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=part, ts=now(), bot=True,
+                    name=next(iter(cfg["persona"]["names"]), "肥鱼"), text=part, ts=accepted_at, bot=True,
                     memory_done=not cfg["memory"]["enabled"] or
                     (meta["kind"] == "private" and (not cfg["memory"]["capture_private"]
                      or not private_whitelisted(meta,cfg))), style_done=True,

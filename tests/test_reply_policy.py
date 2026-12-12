@@ -34,7 +34,7 @@ class ReplyPolicyTests(unittest.TestCase):
             social=dict(enabled=True, energy_enabled=False, interests=["刀塔"]),
         )
         self.state = SimpleNamespace(
-            attention_until=0, attention_replies=0, last_reply=0, last_target="",
+            attention_until=0, attention_replies=0, last_reply=0, last_ordinary_reply=None, last_target="",
             replies=deque(), unsolicited=deque(), traffic=DecisionTraffic(),
             energy_at=0, energy=0.65,
         )
@@ -136,11 +136,13 @@ class ReplyPolicyTests(unittest.TestCase):
         named = pending(2, named=True, ts=955)
         batch = [ordinary, named]
         self.state.last_reply = 999
+        self.state.last_ordinary_reply = 999
         self.assertEqual(policy.batch_filter(self.state, self.cfg, batch, clock=self.clock),
                          (True, ""))
         self.assertEqual(policy.batch_filter(self.state, self.cfg, batch, ordinary, clock=self.clock),
                          (False, "ordinary_gap"))
         self.state.last_reply = 988
+        self.state.last_ordinary_reply = 988
         self.assertEqual(policy.batch_filter(self.state, self.cfg, batch, ordinary, clock=self.clock),
                          (False, ""))
         self.clock.return_value += 0.01
@@ -209,7 +211,7 @@ class ReplyPolicyTests(unittest.TestCase):
         self.assertFalse(policy.update_attention(state, self.cfg, pending(3), True, 1005))
         self.assertEqual(state.attention_until, 1105)
 
-    def test_chat_08_direct_submission_refreshes_gap_but_not_density(self):
+    def test_chat_08_direct_submission_leaves_gap_inactive(self):
         self.cfg["social"]["energy_enabled"] = True
         policy.record_submission(self.state, self.cfg, "alice", "收到", 1000,
                                  ordinary=False, clock=lambda: 1001)
@@ -217,5 +219,17 @@ class ReplyPolicyTests(unittest.TestCase):
         self.assertEqual((self.state.last_target, self.state.last_text), ("alice", "收到"))
         self.assertEqual(list(self.state.replies), [1000])
         self.assertFalse(self.state.unsolicited)
-        self.assertEqual(policy.reply_limit(self.state, self.cfg, False, 1011), "ordinary_gap")
+        self.assertIsNone(self.state.last_ordinary_reply)
+        self.assertEqual(policy.reply_limit(self.state, self.cfg, False, 1011), "")
         self.assertEqual(policy.reply_limit(self.state, self.cfg, False, 1012), "")
+
+    def test_gap_outlives_density_history_and_direct_submissions(self):
+        self.d.update(unsolicited_window_seconds=30, unsolicited_gap_seconds=90)
+        self.state.last_ordinary_reply = 0
+        self.state.unsolicited.append(0)
+        policy.record_submission(self.state, self.cfg, "alice", "收到", 80, ordinary=False)
+        self.assertEqual(policy.reply_limit(self.state, self.cfg, True, 89), "")
+        self.assertFalse(self.state.unsolicited)
+        self.assertEqual(self.state.last_ordinary_reply, 0)
+        self.assertEqual(policy.reply_limit(self.state, self.cfg, False, 89), "ordinary_gap")
+        self.assertEqual(policy.reply_limit(self.state, self.cfg, False, 90), "")
