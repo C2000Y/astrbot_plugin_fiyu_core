@@ -10,7 +10,8 @@ flowchart TD
     B --> C["Engine.on_event"]
     C --> D["AstrHost 读取适配器字段"]
     D --> E["会话授权、入库和队列"]
-    E --> F["合批、寻址与接话决策"]
+    E --> S["session_state.py · 各 scope 的 SessionState"]
+    S --> F["合批、寻址与接话决策"]
     F --> G["回复与工具调度"]
     G --> H["公开查询、知识库与 Dota"]
     G --> I["记忆与认知"]
@@ -24,9 +25,32 @@ flowchart TD
     P --> Q["配置、运维与记录查询"]
     Q --> N
     Q --> R["ConfigStore 与独立账本"]
+    P -->|账户测试| T["BalanceService"]
+    T -->|状态与提醒时间| N
+    T -->|账户读取与通知| U["AstrHost"]
+    V["Engine.start / stop"] -->|恢复余额| T
+    V -->|创建与取消任务| W["维护、学习、外部检查和表情收录"]
+    W --> X["MaintenanceService 的三个循环"]
+    W --> Y["StickerService.loop"]
+    X -->|维护| N
+    X -->|学习与整理| I
+    X -->|到期后调度| Z["Engine.start_action"]
+    Z -->|余额检查| T
 ```
 
-[FiyuCore.initialize](../main.py) 在初始化锁内取宿主分配的数据目录，用后台线程构造 [Engine](../core/engine.py)，启动服务后注册管理路由。重复初始化会检查运行状态。适配器差异集中于 [AstrHost](../host.py)。Dota 服务按需获取。引擎启动媒体服务，恢复余额状态并派发维护、学习、外部数据和表情收录循环。循环启动不代表已允许学习或执行付费任务。终止时调用 Engine.stop，取消受管任务。
+[FiyuCore.initialize](../main.py) 在初始化锁内取宿主分配的数据目录，用后台线程构造 [Engine](../core/engine.py)，启动服务后注册管理路由。重复初始化会检查运行状态。适配器差异集中于 [AstrHost](../host.py)。Dota 服务按需获取。并发初始化的防重入口在 FiyuCore.initialize。Engine.start 先启动媒体服务，置 running，再恢复余额，依次派发 maintenance、learning、external 和 sticker_collection。Engine.spawn 绑定插件时钟、登记任务并观察结束异常。Engine.stop 先清除运行标志，取消并等待所有受管任务，再清空任务集、会话和会话媒体缓存。动作去重、取消状态和历史记录仍由 Engine.start_action 维护。
+
+### 后台周期与所有权
+
+[MaintenanceService](../core/maintenance.py) 接收运行状态判断和每个循环所需的服务或回调。循环对本轮普通异常记日志，取消向外传播。下表为每轮处理后的休眠，实际间隔还包括执行耗时。
+
+| 入口 | 休眠 | 顺序与约束 |
+|---|---|---|
+| maintenance_loop | 30 秒 | 首轮即检查，成功后 900 秒到期，异常后约 60 秒再试。与手动维护共用同一把锁，忙时立即返回。按 Store、历史素材、表情库、日志、会话的顺序清理，配置出错时表情库接收 None |
+| learning_loop | 12 秒 | 仅 active。先尝试记忆学习，表达学习独立受 learning.enabled 控制。表达与向量分别超过 90 秒再调，自动认知整理还要求 profile_auto_enabled 且超过 180 秒 |
+| external_loop | 45 秒 | 仅 active。依次检查自主研究、Dota 同步、知识、公开样本、余额和 Web 额度。保留研究开关与前台空闲条件，Dota 延迟获取，Web 刷新前再次检查空闲并经 Engine.spawn 派发 |
+
+会话表和私聊频率表由 Engine 持有。维护锁内最后同步调用 Engine._recycle_sessions，淘汰过期附件和音视频，保留有排队消息、未完成 worker 或媒体任务的会话。其余会话空闲超过 3600 秒与主动密度窗口的较大值才移除。私聊频率表只保留最近一次记录距今不足 60 秒的队列。表情收录由 StickerService.loop 单独运行。
 
 ### 修改入口
 
@@ -35,6 +59,8 @@ flowchart TD
 | 问题 | 首查 | 联动检查 |
 |---|---|---|
 | 消息没有到达、命令被接管 | 仓库根目录 host.py、main.py，engine.py 的 on_event | access.py、mentions.py、groups.py |
+| 合批队列、轮次事件、会话状态 | [session_state.py](../core/session_state.py) 的 Pending、TurnControl、SessionState | engine.py 的 _accept_message、_worker、_interrupt、_recycle_sessions |
+| 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
 | 不接话、重复接话、打断 | engine.py 的 _worker、_handle_batch、_decide、_limits、_send | decision.py、interaction.py、personality.py |
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
@@ -42,7 +68,8 @@ flowchart TD
 | 档案、身份和记忆 | store.py、identity.py、chat_history.py | memory.py、embedding.py、cognition.py、persona_merge.py、habits.py |
 | 图片与音视频 | attachments.py、vision.py、media_ingress.py、media_input.py | media_actions.py、media_jobs.py、media_policy.py、conversation_media.py、media.py、dashscope_media.py |
 | 表情、研究、转达 | stickers.py、research.py、relay.py | research_sources.py、access.py、store.py |
-| 预算、余额、诊断 | telemetry.py、budget.py、billing.py | clock.py、usage_view.py、diagnostics.py |
+| 余额检查、提醒和管理页测试 | [balance_service.py](../core/balance_service.py)、billing.py | main.py 的 api_billing_test、host.py、maintenance.py |
+| 预算与诊断 | telemetry.py、budget.py | clock.py、usage_view.py、diagnostics.py |
 | 配置回显与覆盖 | config.py、session_config.py、presets.py | main.py 视图接口、[app.js](../views/dashboard/app.js) |
 
 ## 2. 一条消息如何成为回复
@@ -55,7 +82,7 @@ flowchart TD
     C -->|否| E["active 接管，过滤自身和屏蔽消息"]
     E --> F["识别私聊、真实 @、引用、点名与第三方"]
     F --> G["入库去重、登记附件和检查打断"]
-    G --> H["按会话短时合批，读取可见上下文"]
+    G --> H["Pending 进入 SessionState 队列，按会话短时合批并读取上下文"]
     H --> I{"拒绝或专用转达分支？"}
     I -->|是| J["按权限和限频单独处理"]
     I -->|否| K["限频、时效检查与视觉观察"]
@@ -78,7 +105,7 @@ flowchart TD
 - **入站。** receive 由宿主事件过滤器调用。on_event 先检查运行状态，随后调用 AstrHost.info。会话未纳管直接返回。active 在命令让行和 AI 开关判断后调用 consume，随后仍可能因自身消息、屏蔽、空内容或重复记录退出。observe 保留原链路，可产生判断开销，在回复前退出。
 - **授权。** [access.py](../core/access.py) 区分 session_managed、allowed 与 trusted_features。群按允许列表中的群标识或 UMO 匹配，也可显式允许全部群。私聊要开启 private_enabled，并满足 private_open 或白名单。开放私聊访客不能由此获得可信功能。微信只允许私聊。身份绑定也不会扩大平台准入。
 - **寻址。** 私聊和对机器人的直接请求优先。点名由 decision.name_mode 等设置决定是否强制指向；第三方 @ 不能仅靠出现机器人名字变为直接请求。未确认的引用需要匹配历史。_solicited 还检查补充深度、读空气给出的意图与称呼位置。
-- **合批。** 每个 scope 有 SessionState。_worker 依据最后到达时间、首条等待上限和 max_batch_messages 取队列，按数据库 seq 排序。关注期采用较长的合并等待且总等待上限为 6 秒。批尾确定追踪轮次，真正回答的消息可以更早。专用拒绝与转达在通用决策之前处理。
+- **合批。** 每个 scope 有独立的 SessionState。Pending 保存单条消息与其视觉和追踪信息，TurnControl 记录进行中的轮次和打断事件。类型由 session_state.py 定义，仍可从 core.engine 导入。_worker 依据最后到达时间、首条等待上限和 max_batch_messages 取队列，按数据库 seq 排序。关注期采用较长的合并等待且总等待上限为 6 秒。批尾确定追踪轮次，真正回答的消息可以更早。专用拒绝与转达在通用决策之前处理。
 - **决策。** _handle_batch 先按可能的直接请求做初检。_decide 优先选直接请求中的靠后非戳一戳消息。点名与关注续聊走候选判断，普通消息还受动态采样、冷却和过期条件影响。[decision.py](../core/decision.py) 解析目标、意图及 query_signal。选中后重新检查模式和限频。
 - **三个独立限制。** 每分钟总上限也约束直接请求。普通接话检查关注期结束冷却、滑动窗口主动密度和普通间隔。当前 ordinary_gap 比较 state.last_reply 与 unsolicited_gap_seconds。成功提交的非等待提示文本会更新 last_reply，只有普通回复追加 unsolicited。媒体提交也有独立的 last_reply 写入点。直接应答因而会影响下一次普通接话。关注期内的普通续聊计数不会不断延长同一窗口。
 - **发送。** _respond 可提前处理取消、收集参考图、显式媒体动作和澄清。主回复可能返回 DeferredAction。普通文本经过滤、表情选择提取后分段提交；只记录实际被接受的部分。_interrupt 仅接受同一轮发起人的后续有效指令，补充沿用原查询状态。已提交段无法通过取消未发段收回。适配器接受与用户实际收到是两项证据。
@@ -185,5 +212,7 @@ ConfigStore 管 config.json、ui-preferences.json 和 timezone-state.json。sess
 1. 有私聊计费账号且 access.private_open 或 access.private_limits_enabled 开启时，校验私聊总量与统一账号的个人上限，个人覆盖优先。
 2. [budget_pool](../core/budget.py) 将 reply 及旧 reply_casual、reply_deep 归入 budget.chat_daily_tokens，其余用途归入 budget.aux_daily_tokens。池上限 0 表示不限，负值表示停用。非优先的后台辅助任务还受 soft_ratio 约束。跳过私聊专属限制仍要检查共享池。
 3. 再检查模块次数及相应的独立限制。供应商余额、Web 手动请求次数与模型 Token 是不同口径。统计日按插件时钟计算。
+
+**余额账户。** [BalanceService](../core/balance_service.py) 持有唯一的余额锁，按 [billing.py](../core/billing.py) 校验账户和匹配指纹，实际读取由 AstrHost 适配。管理页 billing/test 只试读草稿，不改累计状态、检查时间或提醒。手动 balance_check 强制检查启用账户，后台按各账户 attempted_ts 和间隔判断。检查期间再次请求立即返回忙。请求结束后重核启用状态与指纹，再写 billing_status_v1，兼容 legacy-deepseek 的 balance_status。失败保留上次成功值。正常时清除提醒时间，低余额只在 active、目标已授权且冷却结束时尝试通知，提交成功才记录时间。Web 额度刷新及模型 Token 预算走各自入口。
 
 [diagnostics.py](../core/diagnostics.py) 提供轮次上下文和公开内容过滤。DailyLog 按日记录，维护循环按 logs.retention_days 清理。排查时先用 turn_id 定位批次，再按 message_seq、call_id、parent_call_id 和 asset_ids 对齐。具体事件与验收方法见[测试手册](TESTING.md)。
