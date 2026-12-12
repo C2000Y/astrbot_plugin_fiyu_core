@@ -23,7 +23,8 @@ from .dota import DotaService
 from .opendota_quota import request_scope
 from .maintenance import MaintenanceService
 from .memory import MemoryService, protocol_bot_message, safe_identity_links, transcript
-from .personality import behavior, cooling_phrases, energy_value, interested, light_filter, scene_examples
+from .personality import (behavior, cooling_phrases, energy_value, interested, light_filter,
+                          persona_prompt, scene_examples)
 from .relay import RelayService, parse_request
 from .reply import (FINAL_REPLY_RULES, TOOL_PROTOCOL_FALLBACK, TOOL_RETRY_RULES,
                     ReplyService, ReplyTurn)
