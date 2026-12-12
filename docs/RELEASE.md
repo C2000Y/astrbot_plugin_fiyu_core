@@ -1,10 +1,37 @@
 # v0.3.14 · 架构重构交付与验收
 
-**R1、R2、CHAT-08 和 R3 已合并。TEST-01 已完成离线验证，R3 待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+**R1、R2、CHAT-08、R3 和 TEST-01 已合并。R4-A 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+
+## R4-A 交付 · REF-06 第一阶段
+
+2026-12-12 从 [PR #8](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/8) 合并后的 main（`f08cf37`）创建 `refactor/v0.3.14-r4a`。先提交[接入特征测试](../tests/test_v0314_ingress.py)（`12bf6d6`），再拆出入队合批（`0cd93cf`）与接入处理（`980a8ab`）。沿用 v0.3.14、Schema 7，配置、权限、合批参数、回复策略、Prompt、预算和依赖均未变更。R4-B、R4-C 与 R5 未实施。
+
+- [MessageIngress](../core/ingress.py) 在入库前处理寻址、用户规则与媒体追问，复用 Store.ingest 去重。成功写入后，沿用该条消息的追踪上下文处理流量、计数、附件、引用与待补充信息。
+- [batching](../core/batching.py) 处理容量、优先淘汰、实际入队时刻、普通和关注窗口等待、全队排序与限量取批。每个 SessionState 保存自己的队列和 worker 引用。Engine 保留宿主接入、私聊限频、服务与会话生命周期、打断检查、worker 调度及批尾授权复核。两个新模块均不依赖 Engine。
+- engine.py 从 2079 行降至 1832 行，Engine 仍有 47 个方法。on_event 从 186 行降至 77 行，_worker 从 29 行降至 16 行。原 _accept_message 的接收准备进入 ingress.py，Engine._enqueue 负责打断检查、入队和启动 worker。详见[调用图与模块索引](ARCHITECTURE.md)。
+
+### R4-A 离线回归
+
+Linux、Python 3.12.14，使用临时 SQLite、模拟宿主事件和外部服务。稳定性测试、回放与安装包验证分别统计，不合并计入源码用例数。[测试手册](TESTING.md)列出判据。
+
+| 验证 | 结果 |
+|---|---|
+| AstrBot 4.29.4 完整 Python 回归 | 合并基线 479/479，R4-A 490/490，均无跳过 |
+| 11 项新增接入特征 | 拆分前后全部通过。含无屏障双会话 32 次投递、16 条唯一消息（另重复 20 轮均通过），存储返回逆序、附件来源、满队竞争、worker 退出、取消和停机 |
+| TEST-01 | 单进程 20 轮 80/80，四进程各 20 轮 320/320，保留同批屏障与真实跨窗口。十八进程各 3 轮同批压力 108/108 |
+| 回复策略与 CHAT-08 | 2048 批决策逐字节一致。15 项引擎决策与提交测试通过，含两组连续会话 |
+| R3 模型请求 | 19 个场景、23 次请求，263263 字节完全一致，沿用 R3 固定输入及归一化规则 |
+| 安装包 | AstrBot 4.29.4、4.29.3 分别校验并解包，4.29.4 完整回归 490/490，4.29.3 定向回归 83/83，均无跳过 |
+
+**待实机。** 按 R-01、R-03、T-04 核对权限与命令让行、私聊限频、重复投递、入库顺序、流量、附件、溢出、实际入队时间、批尾与目标身份、关注窗口、总等待和任务回收。保留原有实机缺口。故障注入发现计数失败后重投会被去重，已在[待办](BACKLOG.md)登记 CHAT-09。该路径在原实现上复现，本轮保留。未部署，未使用真实 QQ、生产库或付费服务。未改动 WebUI，未重跑其专项，UI-27 仍在 RC 前处理。
+
+### R4-A 安装与回退
+
+`Fiyu-Core-v0.3.14-R4-A.zip` 共 79 个运行文件，SHA-256 为 `f35333981f71267084ebf0c32d97636043d91f1700e42dbccc27e7d2d8d49a3b`。相对 R3 仅更新 core/engine.py，新增 core/ingress.py 和 core/batching.py。按 [README](../README.md) 停机并备份完整插件与数据目录。沿用下方 [R3 回退包](#r3-回退节点)，以文件名和摘要区分同版安装包。用 R3 写入合成数据，分别用 R4-A 打开、切回 R3、用 R3 恢复备份。三次 quick_check 通过，Schema 7、配置及会话、消息、成员、记忆、接收统计、用量、键值状态七张表一致。
 
 ## TEST-01 · 短窗口合批测试可靠性
 
-2026-12-12 从 [PR #7](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/7) 合并后的 main（`cc8665a`）创建 `test/v0.3.14-test-01`。仅更新测试和文档。插件保持 v0.3.14、Schema 7，线上入队、合批、计时、模型调用及任务生命周期均未变更。R4-A、R4-B、R4-C 的分工见[路线](BACKLOG.md)，均待开发。
+2026-12-12 从 [PR #7](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/7) 合并后的 main（`cc8665a`）创建 `test/v0.3.14-test-01`。仅更新测试和文档。插件保持 v0.3.14、Schema 7，线上入队、合批、计时、模型调用及任务生命周期均未变更。R4-A、R4-B、R4-C 的分工见[路线](BACKLOG.md)。
 
 ### 原始现象和证据
 

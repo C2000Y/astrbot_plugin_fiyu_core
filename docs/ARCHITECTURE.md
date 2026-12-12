@@ -9,9 +9,13 @@ flowchart TD
     A["AstrBot 消息事件"] --> B["FiyuCore.receive"]
     B --> C["Engine.on_event"]
     C --> D["AstrHost 读取适配器字段"]
-    D --> E["会话授权、入库和队列"]
-    E --> S["session_state.py · 各 scope 的 SessionState"]
-    S --> F["Engine 合批、寻址与读空气调度"]
+    D --> E["Engine 校验会话和私聊限频"]
+    E --> IN["MessageIngress · 寻址、入库、计数与附件"]
+    IN --> ENQ["Engine._enqueue · 打断检查"]
+    ENQ --> QUEUE["batching.enqueue · 容量与入队时间"]
+    QUEUE -->|成功后 Engine 复用或创建 worker| S["session_state.py · 各 scope 的 SessionState"]
+    S --> WORK["Engine._worker 调用 batching.collect_batch"]
+    WORK --> F["Engine 校验批尾身份与调度读空气"]
     F --> AA["reply_policy.py · 限频、候选和关注窗口"]
     AA --> AB["decision.py · 信号、流量与判断结果类型"]
     F -->|校验模型输出| AB
@@ -26,7 +30,7 @@ flowchart TD
     K --> L["AstrHost 对接 Provider"]
     G --> M["分段提交给适配器"]
     I --> N["Store 与主库"]
-    E --> N
+    IN -->|入库去重与接收计数| N
     O["Dashboard"] --> P["main.py 注册的视图接口"]
     P --> Q["配置、运维与记录查询"]
     Q --> N
@@ -65,7 +69,9 @@ flowchart TD
 | 问题 | 首查 | 联动检查 |
 |---|---|---|
 | 消息没有到达、命令被接管 | 仓库根目录 host.py、main.py，engine.py 的 on_event | access.py、mentions.py、groups.py |
-| 合批队列、轮次事件、会话状态 | [session_state.py](../core/session_state.py) 的 Pending、TurnControl、SessionState | engine.py 的 _accept_message、_worker、_interrupt、_recycle_sessions |
+| 入库、引用、接收计数与附件 | [ingress.py](../core/ingress.py) 的 MessageIngress.ingest、prepare | store.py 的 ingest、event_count，attachments.py，engine.py 的 _archive_image |
+| 队列容量、溢出与合批 | [batching.py](../core/batching.py) 的 enqueue、collect_batch | engine.py 的 _enqueue、_worker、_run_batch |
+| 轮次事件与会话状态 | [session_state.py](../core/session_state.py) 的 Pending、TurnControl、SessionState | engine.py 的 _interrupt、_recycle_sessions、stop |
 | 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
 | 沉默、候选、普通间隔、关注与冷却 | [reply_policy.py](../core/reply_policy.py) 的 batch_filter、reply_limit、select_candidate、update_attention | decision.py、personality.py，engine.py 的 _handle_batch、_decide |
 | 重复接话、打断和提交 | engine.py 的 _worker、_interrupt、_send、_record_media_submission | reply_policy.py 的 record_submission、interaction.py |
@@ -88,9 +94,13 @@ flowchart TD
     B --> C{"命令或宿主关闭 AI？"}
     C -->|是| D["让行"]
     C -->|否| E["active 接管，过滤自身和屏蔽消息"]
-    E --> F["识别私聊、真实 @、引用、点名与第三方"]
-    F --> G["入库去重、登记附件和检查打断"]
-    G --> H["Pending 进入 SessionState 队列，按会话短时合批并读取上下文"]
+    E --> F["私聊限频，识别真实 @、引用、点名与第三方"]
+    F --> G{"Store.ingest 返回新消息？"}
+    G -->|重复或屏蔽| DROP["此条不入队"]
+    G -->|是| PREP["登记链接、群流量、接收次数，按规则处理附件"]
+    PREP -->|通过静默与打断检查| ADMIT{"batching.enqueue 接纳？"}
+    ADMIT -->|否| DROP
+    ADMIT -->|是| H["会话 worker 等待、按 seq 排序取批，再核对批尾身份"]
     H --> I{"拒绝或专用转达分支？"}
     I -->|是| J["按权限和限频单独处理"]
     I -->|否| K{"batch_filter 初检通过？"}
@@ -119,7 +129,9 @@ flowchart TD
 - **入站。** receive 由宿主事件过滤器调用。on_event 先检查运行状态，随后调用 AstrHost.info。会话未纳管直接返回。active 在命令让行和 AI 开关判断后调用 consume，随后仍可能因自身消息、屏蔽、空内容或重复记录退出。observe 保留原链路，可产生判断开销，在回复前退出。
 - **授权。** [access.py](../core/access.py) 区分 session_managed、allowed 与 trusted_features。群按允许列表中的群标识或 UMO 匹配，也可显式允许全部群。私聊要开启 private_enabled，并满足 private_open 或白名单。开放私聊访客不能由此获得可信功能。微信只允许私聊。身份绑定也不会扩大平台准入。
 - **寻址。** 私聊和对机器人的直接请求优先。点名由 decision.name_mode 等设置决定是否强制指向；第三方 @ 不能仅靠出现机器人名字变为直接请求。未确认的引用需要匹配历史。reply_policy.solicited 还检查补充深度、读空气给出的意图与称呼位置。
-- **合批。** 每个 scope 有独立的 SessionState。Pending 保存单条消息与其视觉和追踪信息，TurnControl 记录进行中的轮次和打断事件。类型由 session_state.py 定义，仍可从 core.engine 导入。_worker 依据最后到达时间、首条等待上限和 max_batch_messages 取队列，按数据库 seq 排序。关注期采用较长的合并等待且总等待上限为 6 秒。批尾确定追踪轮次，真正回答的消息可以更早。专用拒绝与转达在通用决策之前处理。
+- **入库与接收。** Engine 持有会话表与私聊限频队列。需要限频时先按统一身份记一次请求，再由 MessageIngress.ingest 处理引用、用户规则和媒体追问，调用 Store.ingest。库内按 scope 与 ext_id 去重。重复或屏蔽记录不进入 prepare。新记录在自己的 TurnTrace 内登记可信链接和符合条件的群聊流量，再写 received，随后检查静默、登记附件和澄清状态。图片索引完成后由 Engine 派发归档任务。入库和计数是两个存储调用，异常沿调用链传播。
+- **队列与任务。** 每个 scope 的 SessionState 持有 pending、last_arrival、worker 引用和 TurnControl。Pending 随消息保留身份、素材与追踪信息。这些类型仍可从 core.engine 导入。Engine._enqueue 先处理媒体取消和原打断规则，再同步调用 batching.enqueue。满队先淘汰最早的非重排普通消息。若全受保护，拒绝新普通消息，直接或重排请求则替换队首。队列丢弃不撤销入库或接收计数。仅追加成功才写单调时钟 last_arrival，至检查并启动 worker 之间没有异步让出点。
+- **合批。** Engine 按会话复用未结束的 worker，每批重新读取有效配置。collect_batch 以实际入队时间计算静默等待，以本次开始等批为总等待起点。唤醒时复查关注状态与容量，关注期取两种静默等待的较大值且总上限 6 秒。达到 max_batch_messages 时不再等待。先按数据库 seq 对整个待处理队列排序，再取至多一批。批尾提供 uid、UMO 和追踪轮次，复核授权后调用 _run_batch，回复目标可以更早。专用拒绝与转达先于通用决策。正常退出清空 worker 引用，异常或取消结束的任务可在下次入队时替换。Engine.spawn 回收任务，stop 取消并等待任务后清理会话。
 - **初检与复检。** Engine._handle_batch 在观察前调用 [batch_filter](../core/reply_policy.py)，批内有可能的直接请求或智能点名时先按直接请求检查。active 模式选中目标后用该消息的真实指向和意图复检。两次均先做限频，再对普通消息检查批尾时效。视觉观察和读空气可能耗时，普通抽样在选候选和判断视觉返回后还会检查过期。
 - **决策优先级。** select_candidate 从直接请求与补充中选最后一条非戳一戳消息，全是戳一戳则选最后一条。其余情况先看智能点名能否通过读空气开关，再按全群关注、智能点名、普通抽样的顺序决定入口。仅普通抽样消耗一次随机数，先考虑精力与兴趣，再按开关使用 DecisionTraffic 计算实际概率。窗口和时效用时间戳，动态流量和私聊请求限频用单调时钟。
 - **模型边界。** 策略返回 DecisionPlan，直接选中或本地过滤时无需读空气。其余情况由 Engine._decide 构造可见历史，按 visible_targets 限定本轮编号。单靠点名进入时排除指向第三方的消息。Engine 负责视觉、模型、用量和异常处理，[decision.py](../core/decision.py) 校验输出，resolve_judgment 只对选中消息绑定意图和 query_signal。第三方消息的 requested 降为 joining。
