@@ -129,6 +129,29 @@ cmp "$out/b772c3e.turns" "$out/HEAD.turns"
 
 补充隔离实验可复用 test_two_live_sessions_stop_only_one 的双屏障。两群同一用户都在生成时直接取消第一群 worker 并等待其抛出 CancelledError。确认第一群 turn 释放，第二群 turn 对象不变且事件未置位。第一群投递普通消息，等待新 worker 退出，再放行第二群。只有第二群提交，记录两次模型请求、一次失败和一次成功，预算预留和任务均清零。
 
+### REF-06 发送与媒体回放
+
+在插件仓库根目录运行。用同一份[发送夹具](../tests/test_delivery.py)和[回放入口](../tests/replay_delivery.py)加载 CHAT-10 合并树与目标树，不复用模块缓存。两版均运行 20 轮，遇到断言失败、跳过或同场景轨迹漂移时脚本报错。另按上节运行轮次回放，基线替换成同一合并点。
+
+```sh
+set -e
+out=$(mktemp -d)
+for rev in 243da71 HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+    PYTHONPATH="$out/$rev" python -B tests/replay_delivery.py --rounds 20 > "$out/$rev.delivery"
+done
+wc -l "$out"/*.delivery
+cmp "$out/243da71.delivery" "$out/HEAD.delivery"
+```
+
+- 文本和运行任务使用种子 31406、合成宿主及真实临时 SQLite。墙钟从 1800000000 起，每次适配器尝试推进 1 秒。用 Event 暂停首段返回、第二段执行或媒体供应商返回，避免猜测调度时间。记录计划段数、尝试与确认顺序、完整标记、历史、计数、互动、精力、关注、间隔、用量、任务和作业。忽略 UUID、日志耗时和对象地址。CHAT-11 复用轮次夹具的时钟归一化，额外记录等待来源和已收编号。
+- 第二段拒绝、异常或抛出 TimeoutError 时仅首段被确认。撤权、禁用、取消与旧轮打断分别核对停止原因，不重复首段，不追加表情。在 messages 为机器人插入设置 ABORT 触发器，确认首段更新普通计时、无历史及段计数、整轮仍记 replied。
+- 网页 status_ack 和正式回复交错时，检查段数和正式回复数分别累计。另验媒体 started 直接提示。图片和语音核对模拟 Delivery 与占位历史，视频观察核对转主模型时禁止媒体动作。运行时取消与停机分别核对已知用量和未知预估、预留清零。旧任务结束时，同一用户的新等待及同群另一人的运行任务应保留。
+- CHAT-11 在停止前发布两张图等待，再发送无关图片，截获 _handle_batch 里的接续标记，禁止执行编辑。该测试保留当前缺陷供独立修复对照。另查 CHAT-12 时，在 schedule 返回后不让出事件循环，立即调用 Engine.stop，分别检查任务取消、active 登记和实际调用。
+- 实机按 R-04、R-09、R-10 分开核对适配器确认、客户端实际收件和供应商用量。离线模拟超时无法判断平台最终是否送达。
+
 ### CHAT-10 补充与停止的入队错序
 
 从插件根目录运行[补充错序专项](../tests/test_chat10.py)。对照时两版使用当前夹具，将源码分别解到临时父目录。基线使用 R4-B 合并点，预期部分新断言失败。逐例保存模型顺序、工具次数、批次、发送目标与文本，禁止对失败用例单独重试。稳定性验证时两版都将下方 unittest 命令各执行 20 轮。
