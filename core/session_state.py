@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from .decision import DecisionTraffic
 from .diagnostics import TurnTrace
 from .vision import VisionTurn
-from .web import WebTurn
+from .turn_control import TurnControl
 
 
 @dataclass
@@ -25,16 +25,6 @@ class Pending:
     cooldown: list[str] = field(default_factory=list)
     vision: VisionTurn = field(default_factory=VisionTurn)
     trace: TurnTrace | None = None
-
-
-@dataclass
-class TurnControl:
-    uid: str
-    seq: int
-    replan_depth: int = 0
-    action: str = ""
-    event: asyncio.Event = field(default_factory=asyncio.Event)
-    web_turn: WebTurn | None = None
 
 
 @dataclass

@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
+from .turn_control import cancel_and_join
 from .access import allowed, trusted_features
 from .util import atomic_json, clean, dump, now, read_json, stamp, unsafe_secret
 from .. import __version__
@@ -688,10 +689,7 @@ class WebService:
                 raise asyncio.TimeoutError()
             return task.result()
         finally:
-            for t in (task,stopper):
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(task,stopper,return_exceptions=True)
+            await cancel_and_join(task, stopper)
 
     @traced_call
     async def _attempt(self,provider,operation,value,key,meta,state,cfg,*,event=None,scene=None):

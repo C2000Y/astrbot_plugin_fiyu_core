@@ -107,6 +107,28 @@ PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_re
 - 可控时钟核对普通和关注窗口、总等待与满批立即取出。满队时区分拒收普通消息、替换最早可淘汰项和全受保护时直接请求替换队首。只入库的消息不计入预期消费集。另核对重排、停止、重复附件与私聊限频先后关系。
 - 分别注入入库及计数异常，核对事务回滚和恢复后的去重。取消等待中的 worker 后，未取出的消息由后续入队重新触发。停机则按原生命周期清空会话和受管任务。
 
+### REF-06 轮次与取消回放
+
+在插件根目录对照 CHAT-09 合并点和目标提交。两次使用同一份[回放程序](../tests/replay_turns.py)和[轮次夹具](../tests/test_turn_control.py)，每个用例重新创建事件循环。脚本只选择两版共用的 TurnTests 和 RaceTests。新模块的所有权和开关单测另随全量回归运行。
+
+```sh
+set -e
+out=$(mktemp -d)
+for rev in b772c3e HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+    PYTHONPATH="$out/$rev" python -B tests/replay_turns.py --rounds 20 > "$out/$rev.turns"
+done
+cmp "$out/b772c3e.turns" "$out/HEAD.turns"
+```
+
+- 使用临时 SQLite、真实入队、决策、工具循环和网关。通过 asyncio.Event 暂停决策返回、模拟宿主生成、工具效果落地、草稿返回和首段入库。等待上限只用于报告卡死。跨会话先确认两次请求均已发起，再分别放行。
+- 固定合成消息与模型返回。按实际顺序记录批次、父轮次、深度、目标、批尾、打断原因、工具效果、发送对象和文本。查询提交计数、用量、失败和预估标记，检查预算预留清零、机器人历史、会话和残留任务。省略墙钟、耗时、随机机器人消息 ID 与任务地址，last_reply 只比较是否设置。SQL 汇总和 JSON 键排序，保留事件先后。
+- 观察显式停止、连续纠正、重复投递、第三方插话、后到先入队、同一用户跨群并发、旧 worker 退出与替换。取消正在执行的工具、联网和媒体子任务或在模型期间停机，检查取消向上传播。已完成的记忆写入只提交一次，已确认的首段保留，后续段不发送。实机继续按 R-03、R-04、Q03 复核。
+
+补充隔离实验可复用 test_two_live_sessions_stop_only_one 的双屏障。两群同一用户都在生成时直接取消第一群 worker 并等待其抛出 CancelledError。确认第一群 turn 释放，第二群 turn 对象不变且事件未置位。第一群投递普通消息，等待新 worker 退出，再放行第二群。只有第二群提交，记录两次模型请求、一次失败和一次成功，预算预留和任务均清零。
+
 ### CHAT-09 接收事务与附件故障恢复
 
 从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_chat09*.py' -v`。[专项](../tests/test_chat09.py)使用临时 SQLite、合成附件、真实 worker、模拟模型与适配器。触发器仅在各用例私有数据库创建。Store 每次操作新建连接，故障需跨连接生效。严禁在生产库注入故障。
