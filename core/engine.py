@@ -8,19 +8,19 @@ import time
 import uuid
 from collections import deque, OrderedDict
 from dataclasses import asdict, replace
-from datetime import datetime
 from pathlib import Path
 
 from .. import __version__
 from .access import allowed, private_whitelisted, session_managed, trusted_features
 from .cognition import CognitionService
 from .config import ConfigStore
-from .clock import app_timezone, clock_scope, engine_clock
+from .clock import clock_scope, engine_clock
 from .balance_service import BalanceService
 from .decision import DECISION_SYSTEM, has_signal, parse_judgment
 from .diagnostics import TurnTrace, trace_turn, traced_call, turn_trace
 from .dota import DotaService
 from .opendota_quota import request_scope
+from .maintenance import MaintenanceService
 from .memory import MemoryService, protocol_bot_message, safe_identity_links, transcript
 from .personality import (INDEPENDENCE, behavior, cooling_phrases, energy_value, familiarity,
                           interested, legacy_reference, light_filter, persona_prompt, scene_for,
@@ -128,7 +128,10 @@ class Engine:
         self.actions = {}
         self.action_history=OrderedDict()
         self.balance = BalanceService(host, self.store, self.config, self.log)
-        self.maintenance_lock = asyncio.Lock()
+        self.maintenance = MaintenanceService(
+            self.config, self.store, self.log, self.history, self.stickers.library,
+            is_running=lambda: self.running,
+        )
         self.rng = random.Random()
 
     def _get_dota(self):
@@ -172,9 +175,20 @@ class Engine:
         await self.media.start()
         self.running = True
         await self.balance.restore()
-        self.spawn(self._maintain_loop(), "maintenance")
-        self.spawn(self._learn_loop(), "learning")
-        self.spawn(self._external_loop(), "external")
+        self.spawn(self.maintenance.maintenance_loop(self.maintain), "maintenance")
+        self.spawn(self.maintenance.learning_loop(self.memory, self.cognition), "learning")
+        self.spawn(
+            self.maintenance.external_loop(
+                research=self.research,
+                get_dota=self._get_dota,
+                balance_due=self.balance_due,
+                web_locked=self.web.refresh_lock.locked,
+                refresh_web=lambda cfg: self.spawn(self.web.refresh(cfg), "web_quota"),
+                foreground_idle=self._foreground_idle,
+                start_action=self.start_action,
+            ),
+            "external",
+        )
         self.spawn(self.stickers.loop(), "sticker_collection")
         self.log.emit(
             "CORE", "started", status=self.config.snapshot()["access"]["mode"]
@@ -2014,73 +2028,32 @@ class Engine:
                     ts=now(),bot=True,image_count=1,memory_done=True,style_done=True),count_submission=True)
 
     @engine_clock
-    async def maintain(self):
-        if self.maintenance_lock.locked():
-            return {"state": "已经正在维护"}
-        async with self.maintenance_lock:
-            cfg = self.config.snapshot()
-            changed = await self.store.call("maintenance", cfg)
-            await asyncio.to_thread(self.history.cleanup, cfg)
-            await asyncio.to_thread(self.stickers.library.cleanup, None if self.config.error else cfg)
-            removed = await asyncio.to_thread(
-                self.log.clean_old, cfg["logs"]["retention_days"]
-            )
-            for scope, state in list(self.states.items()):
-                expire_attachments(state, cfg["media"]["reference_seconds"])
-                while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
-                    state.media.popleft()
-                if (
-                    not state.pending
-                    and (not state.worker or state.worker.done())
-                    and not self.media_jobs.has_scope(scope)
-                    and now() - state.last_seen
-                    > max(3600, cfg["decision"]["unsolicited_window_seconds"])
-                ):
-                    self.states.pop(scope, None)
-            self.private_rate = {k:v for k,v in self.private_rate.items() if v and time.monotonic()-v[-1]<60}
-            self.log.emit("CORE", "maintenance", logs_removed=removed, **changed)
-            return {**changed, "logs_removed": removed}
+    async def maintain(self) -> dict:
+        return await self.maintenance.maintain(self._recycle_sessions)
 
-    async def _maintain_loop(self):
-        last = 0
-        while self.running:
-            if now() - last >= 900:
-                try:
-                    await self.maintain()
-                    last = now()
-                except Exception as e:
-                    self.log.emit(
-                        "CORE",
-                        "maintenance_failed",
-                        "WARNING",
-                        exception=type(e).__name__,
-                    )
-                    last = now() - 840
-            await asyncio.sleep(30)
+    def _recycle_sessions(self, cfg: dict) -> None:
+        # Session and rate maps belong to the ingress path. Recycle without yielding.
+        for scope, state in list(self.states.items()):
+            expire_attachments(state, cfg["media"]["reference_seconds"])
+            while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
+                state.media.popleft()
+            if (
+                not state.pending
+                and (not state.worker or state.worker.done())
+                and not self.media_jobs.has_scope(scope)
+                and now() - state.last_seen > max(3600, cfg["decision"]["unsolicited_window_seconds"])
+            ):
+                self.states.pop(scope, None)
+        self.private_rate = {
+            key: times for key, times in self.private_rate.items()
+            if times and time.monotonic() - times[-1] < 60
+        }
 
-    async def _learn_loop(self):
-        style_at = 0
-        embed_at = 0
-        profile_at = 0
-        while self.running:
-            try:
-                cfg = self.config.snapshot()
-                if cfg["access"]["mode"] == "active":
-                    await self.memory.learn_once(cfg)
-                    if cfg["learning"]["enabled"] and now() - style_at > 90:
-                        style_at = now()
-                        await self.memory.learn_once(cfg, module="style")
-                    if now() - embed_at > 90:
-                        embed_at = now()
-                        await self.memory.embed_once(cfg)
-                    if cfg["memory"].get("profile_auto_enabled") and now() - profile_at > 180:
-                        profile_at = now()
-                        await self.cognition.organize_once(cfg)
-            except Exception as e:
-                self.log.emit(
-                    "LEARNING", "loop_error", "WARNING", exception=type(e).__name__
-                )
-            await asyncio.sleep(12)
+    def _foreground_idle(self) -> bool:
+        return not self.gateway.waiting_foreground and not any(
+            state.pending or (state.worker and not state.worker.done())
+            for state in self.states.values()
+        )
 
     # Compatibility for callers that already coordinate raw reads via Engine.
     @property
@@ -2098,45 +2071,6 @@ class Engine:
 
     async def check_balance(self, force: bool = True) -> dict:
         return await self.balance.check_balance(force=force)
-
-    async def _external_loop(self):
-        while self.running:
-            try:
-                cfg = self.config.snapshot()
-                d = cfg["dota"]
-                if cfg["access"]["mode"] == "active":
-                    research=cfg["research"]
-                    if (research["enabled"] and research["daily_topics"] and
-                        datetime.now(app_timezone()).hour>=research["start_hour"] and
-                        now()-self.research.last_check>=300 and not self.research.lock.locked() and not self.gateway.waiting_foreground and
-                        not any(s.pending or (s.worker and not s.worker.done()) for s in self.states.values())):
-                        self.start_action("research_once",automatic=True)
-                    if (
-                        d["enabled"]
-                        and d["auto_sync"]
-                        and datetime.now(app_timezone()).hour >= d["sync_hour"]
-                        and now() - self.dota.last_sync_attempt > 900
-                    ):
-                        self.dota.last_sync_attempt = now()
-                        if await self.dota.auto_sync_due(d):
-                            self.start_action("dota_sync", automatic=True)
-                    if (d["enabled"] and d["knowledge_auto_sync"]
-                        and now() >= self.dota.knowledge.next_attempt
-                        and not self.dota.knowledge.lock.locked()):
-                        self.start_action("dota_knowledge", automatic=True)
-                    if d["enabled"] and d["sample_enabled"] and self.dota.public_samples.due():
-                        self.start_action("dota_public_collect", automatic=True)
-                    if self.balance_due(cfg):
-                        self.start_action("balance_check", automatic=True)
-                    if (cfg["tools"]["web_enabled"] and cfg["web"]["quota_refresh_minutes"]
-                        and not self.web.refresh_lock.locked() and not self.gateway.waiting_foreground
-                        and not any(s.pending or (s.worker and not s.worker.done()) for s in self.states.values())):
-                        self.spawn(self.web.refresh(cfg),"web_quota")
-            except Exception as e:
-                self.log.emit(
-                    "CORE", "external_loop_error", "WARNING", exception=type(e).__name__
-                )
-            await asyncio.sleep(45)
 
     def start_action(self, name, scope=None, automatic=False):
         if name not in (
