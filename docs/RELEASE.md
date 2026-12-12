@@ -1,6 +1,31 @@
 # v0.3.14 · 架构重构交付与验收
 
-**R1、R2、CHAT-08、R3、TEST-01 和 R4-A 已合并。CHAT-09 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+**R1、R2、CHAT-08、R3、TEST-01、R4-A 和 CHAT-09 已合并。R4-B 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+
+## R4-B · REF-06 第二阶段，轮次、打断、重排与取消
+
+2026-12-12 合并 [PR #10](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/10)。`main` 的 `b772c3e` 与 CHAT-09 视觉追加提交 `a66abba` 文件树一致。从合并点创建 `refactor/v0.3.14-r4b`，先提交轮次特征与回放（`cded585`），再提取轮次控制并验证所有权（`077960c`）。版本、Schema 7、配置、权限、合批、决策、Prompt、预算和工具路由不变。
+
+- [turn_control.py](../core/turn_control.py) 负责 TurnControl、有效停止和补充判定、复查排队期间到达的消息、轮次释放及子任务回收。保留从 session_state 和 engine 导入 TurnControl。Engine 仍负责会话、worker、各阶段检查和整体停机。engine.py 从 1836 行、47 个方法变为 1795 行、45 个方法，原 19 处打断状态检查保留。
+- 目标决定发起人，批尾决定序号边界。补充继承已有 WebTurn，最多重排一层。普通停止不强制取消在途主模型请求，已计用量与已提交分段保留。联网和媒体保留各自的停止判据，仅共用取消、等待清理逻辑。旧轮退出仅释放自己，另用人工替换引用验证。正常路径每个会话只有一个 worker。详见[架构与生命周期](ARCHITECTURE.md#轮次所有权与取消边界)。
+
+### R4-B 离线回归
+
+Linux、Python 3.12.14，临时 SQLite 与模拟外部服务。[测试手册](TESTING.md)给出回放步骤。专项、重复和安装包测试单独统计。
+
+| 验证 | 结果 |
+|---|---|
+| AstrBot 4.29.4 源码 | 合并点 515/515，R4-B 531/531，无跳过 |
+| [异步轮次](../tests/test_turn_control.py) | 两版各 14 个场景 × 20 轮，280 条轨迹逐字节相同，179500 字节。SHA-256 为 `ff62d63d97d338fdc59442679638f08c32da7fcf1b42d1276548461352c1393c`。另有 2 项新模块单测 |
+| 定向 | 轮次 16、CHAT-09 25、R4-A 11、含 CHAT-08 的决策组 15，合计 67/67。额外无屏障并发与 worker 退出交接各 20 轮，40/40 |
+| 额外取消实验 | 两群主模型同时在途，直接取消一群的 worker，验证原会话重新入队及另一群正常提交。两版各 20 轮逐字节相同，无残留任务 |
+| TEST-01 | 单进程 20 轮 80/80，四进程各 20 轮 320/320，十八进程各 3 轮同批压力 108/108 |
+| 决策与请求 | 相对合并点，2048 批决策、R3 的 19 个场景 23 次模型请求完整快照（263263 字节）分别逐字节一致 |
+| 安装包 | SDK 校验、提取后，4.29.4 全量 531/531，4.29.3 定向 137/137，均无跳过。CHAT-09 → R4-B → CHAT-09 及备份恢复，三次 quick_check、配置、Schema 7 和七张合成数据表一致 |
+
+**回退。** `Fiyu-Core-v0.3.14-R4-B.zip` 包含 80 个运行文件，SHA-256 为 `da08f6c3bde9ff87f0d6d24b6a9f4bacb6f6b17eea1c489852822728bbc05d89`。按 [README](../README.md) 先停机备份插件和数据目录。开发回退选用与 `a66abba` 逐文件核对的 [CHAT-09 完整包](https://github.com/C2000Y/astrbot_plugin_fiyu_core/raw/6f7aa51642dafc063742df0ad6fd2a5bb018e832/Fiyu-Core-v0.3.14-CHAT-09.zip)及 [SHA-256](https://github.com/C2000Y/astrbot_plugin_fiyu_core/blob/6f7aa51642dafc063742df0ad6fd2a5bb018e832/Fiyu-Core-v0.3.14-CHAT-09.zip.sha256)。保留 R4-A 历史节点及 R3 稳定节点，三包均通过摘要复核。
+
+**待实机。** 按 T-04、R-03、R-04、Q03 核对跨成员发言、慢查询提示、补充共享预算、分段中停发、工具效果、停机与实际送达。回放覆盖已提交记忆未重放和模拟用量结算，不能证明外部系统跨请求幂等或实际账单。未连接真实 QQ、付费供应商或生产库，未部署。R4-C、R5 留待后续。VIS-05 在 RC 前独立评估处理，UI-27 按原计划在 RC 前解决，本轮未改动或复跑 WebUI。
 
 ## CHAT-09 · 入库后的消息漏处理（P1）
 
