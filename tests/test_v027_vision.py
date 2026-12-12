@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from astrbot_plugin_fiyu_core.core.engine import Engine
+from batch_sync import across_window, enqueue_together
 from test_core import FakeHost, event
 
 
@@ -70,7 +71,10 @@ class VisionStrategyTests(unittest.IsolatedAsyncioTestCase):
         self.cfg["reply"]["vision_strategy"] = "balanced"
         self.save()
         self.host.responses.extend(['["合成截图"]', self.judge, "截图里有测试内容。"])
-        await self.send(self.pictured("one"), self.pictured("two"), event("text", "这是什么？"))
+        await enqueue_together(
+            self.engine, self.pictured("one"), self.pictured("two"), event("text", "这是什么？"),
+        )
+        self.assertEqual(json.loads(self.host.calls[1]["prompt"])["new_ids"], [1, 2, 3])
         self.assertEqual(self.providers(), ["vision", "judge", "chat"])
         self.assertEqual(len(self.host.calls[0]["images"]), 1)
         decision = json.loads(self.host.calls[1]["prompt"])["image_descriptions"]
@@ -78,6 +82,26 @@ class VisionStrategyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({entry["message"] for entry in decision}), 2)
         self.assertEqual(decision, reply)
         self.assertEqual(self.host.reads, ["one", "two"])
+
+    async def test_duplicate_pictures_across_merge_window(self):
+        self.cfg["reply"]["vision_strategy"] = "balanced"
+        self.save()
+        silence = json.dumps({"reply": False, "confidence": 0.99, "target": None})
+        self.host.responses.extend(['["合成截图"]', self.judge, "截图里有测试内容。", '["合成截图"]', silence])
+        batches = await across_window(
+            self.engine, self.pictured("one"), self.pictured("two"), event("text", "这是什么？"),
+            gap=0.230,
+        )
+        # The bot's first answer can take a database sequence number before the second image.
+        self.assertEqual([len(batch) for batch in batches], [1, 2])
+        self.assertEqual(batches[0], [1])
+        self.assertLess(batches[0][0], batches[1][0])
+        self.assertEqual(self.providers(), ["vision", "judge", "chat", "vision", "judge"])
+        prompts = [json.loads(self.host.calls[i]["prompt"]) for i in (1, 4)]
+        self.assertEqual([p["new_ids"] for p in prompts], batches)
+        self.assertEqual([len(self.host.calls[i]["images"]) for i in (0, 3)], [1, 1])
+        self.assertEqual(len(self.host.sent), 1)
+        self.assertEqual(self.engine.log.list(module="DECISION")["items"][0]["reason"], "model_silent")
 
     async def test_economy_and_balanced_skip_media_on_unsampled_batches(self):
         self.cfg["decision"]["ordinary_check_probability"] = 0

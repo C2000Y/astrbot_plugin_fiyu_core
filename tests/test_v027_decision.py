@@ -10,6 +10,7 @@ from unittest.mock import patch
 from astrbot_plugin_fiyu_core.core.engine import Engine
 from astrbot_plugin_fiyu_core.core.telemetry import ModelFailure
 from astrbot_plugin_fiyu_core.core.util import day_key
+from batch_sync import across_window, enqueue_together
 from test_core import FakeHost, event
 
 
@@ -114,8 +115,28 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
         second = event("second-addressed", "@小周 别忘了上次的", uid="bob")
         second.info["at_others"] = True
         self.host.responses.append(choose_silence)
-        await self.process(event("open", "刚才那波挺有意思"), second)
+        await enqueue_together(self.engine, event("open", "刚才那波挺有意思"), second)
+        self.assertEqual([call["provider"] for call in self.host.calls], ["judge"])
         self.assertEqual(len(self.host.calls), 1)
+        payload = json.loads(self.host.calls[0]["prompt"])
+        self.assertEqual(payload["new_ids"], [2, 3])
+        self.assertEqual(payload["chat"][-1]["mention_target"], "other")
+        self.assertFalse(self.host.sent)
+        self.assertEqual(self.decision_logs()[0]["reason"], "model_silent")
+
+    async def test_other_mentions_across_merge_window(self):
+        second = event("second-addressed", "@小周 别忘了上次的", uid="bob")
+        second.info["at_others"] = True
+        silence = json.dumps({"reply": False, "confidence": 0.99, "target": None})
+        self.host.responses.extend([silence, silence])
+        batches = await across_window(
+            self.engine, event("open", "刚才那波挺有意思"), second, gap=0.080,
+        )
+        self.assertEqual(batches, [[1], [2]])
+        self.assertEqual([call["provider"] for call in self.host.calls], ["judge", "judge"])
+        prompts = [json.loads(call["prompt"]) for call in self.host.calls]
+        self.assertEqual([p["new_ids"] for p in prompts], batches)
+        self.assertEqual(prompts[1]["chat"][-1]["mention_target"], "other")
         self.assertFalse(self.host.sent)
         self.assertEqual(self.decision_logs()[0]["reason"], "model_silent")
 

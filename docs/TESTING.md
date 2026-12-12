@@ -98,6 +98,42 @@ PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_re
 - 每行一个场景，按原键顺序写紧凑 UTF-8 JSON。Prompt 和 System 保持字符串原样，不排序、不去空白、不替换分隔符。逐字节比较 Provider、两段正文、示例角色和次序、工具定义、历史结果、图像参数、强制工具标志以及模拟输出和计量事件。差异先按 case 和请求序号定位，再核对权限、历史截断、默认分支和重试路径。
 - 同时重跑决策回放与 CHAT-08 连续会话测试。R3 对合并后的 CHAT-08 要求零差异。实际宿主协议、外部服务和账单按 R-05、R-06、Q01～03 另验。
 
+### TEST-01 合批时序和并行回归
+
+两个原始用例要求所有相关消息处在同一批。[入队屏障](../tests/batch_sync.py)只用于单会话、无在途 worker 的夹具。消息逐条经过 on_event、真实临时库和入队流程。核对队列中的事件对象及顺序后放行原 worker，不手工构造批次。原有调用次数、寻址、识图复用、发送与静默断言全部保留。
+
+| 场景 | 同批输入 | 跨窗口输入 | 模型调用顺序 |
+|---|---|---|---|
+| [第三方提及](../tests/test_v027_decision.py) | 普通发言和第三方提及同批，先前概率为零的样本不调用模型 | 50 ms 窗口，间隔至少 80 ms，两批各一条 | 同批 judge，跨窗 judge → judge |
+| [重复图片](../tests/test_v027_vision.py) | 两图和提问同批，图像内容只识别一次，判断与回复共享描述 | 180 ms 窗口，首图后间隔至少 230 ms，第二张图与提问同批 | 同批 vision → judge → chat，跨窗 vision → judge → chat → vision → judge |
+
+跨窗口用例让原 worker 使用真实单调时钟、等待和取批。先确认首次取批未提前，再投递后续消息。即使调度器唤醒晚于预期，也以已取批事件为界。首批模型调用结束后，只有后续输入尚未全部入队才等候屏障。首轮机器人回复可能占用数据库序号，按实际批次核对 new_ids。80 和 230 ms 是注入的消息间隔，不调整合批配置。保留 3 秒任务超时。
+
+从插件父目录运行下列命令。每个进程使用独立的临时目录，每轮执行四个用例各一次，失败计入退出状态，不重试。先独立运行，再以四个进程并行。替换并发数时记录进程数、每个进程轮数和运行环境。
+
+```sh
+out=$(mktemp -d)
+export PYTHONPATH="$PWD:$PWD/astrbot_plugin_fiyu_core/tests"
+python -B -m trace_batch_timing --rounds 20 > "$out/solo.jsonl"
+pids=""
+for n in 1 2 3 4
+do
+    python -B -m trace_batch_timing --rounds 20 > "$out/parallel-$n.jsonl" 2> "$out/parallel-$n.log" &
+    pids="$pids $!"
+done
+status=0
+for pid in $pids
+do
+    wait "$pid" || status=1
+done
+wc -l "$out"/*.jsonl
+test "$status" = 0
+```
+
+[时序记录器](../tests/trace_batch_timing.py)仅在单个测试期间包裹异步入口。每个 JSON 行标记用例、轮次和结果，events 以执行顺序记录相对毫秒数和任务编号。arrival 是进入 on_event，ingest 与 received_count 是异步存储调用边界，queued 的 enqueued_ms 取自入队后写入的 last_arrival。worker_enter、batch、model 和 worker_exit 分别标记原 worker 入口、取批后的实际组成、模拟宿主调用与任务结束。不记录正文、账号或模型内容。
+
+idle_deadline_ms 按最近入队时刻与有效等待计算。max_wait_ms 为本批从开始等待起算的总上限时长。两者共同约束等待，达到容量也会提前取批。实际取批还受任务唤醒顺序影响。比较下一条消息的到达、实际入队和前批取批时刻，不能仅凭调用次数推断具体调度原因。诊断旧版时把该版插件父目录和该版 tests 依次放在 PYTHONPATH 前面，本版 tests 放最后，用 `python -B -m trace_batch_timing --same-only` 运行原有两项。
+
 ## 每次发布的核心检查
 
 | 编号 | 操作 | 通过判据 |
