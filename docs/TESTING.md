@@ -109,12 +109,14 @@ PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_re
 
 ### CHAT-09 接收事务与附件故障恢复
 
-从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_chat09.py' -v`。[专项](../tests/test_chat09.py)使用临时 SQLite、合成附件、真实 worker、模拟模型与适配器。触发器仅在各用例私有数据库创建。Store 每次操作新建连接，故障需跨连接生效。严禁在生产库注入故障。
+从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_chat09*.py' -v`。[专项](../tests/test_chat09.py)使用临时 SQLite、合成附件、真实 worker、模拟模型与适配器。触发器仅在各用例私有数据库创建。Store 每次操作新建连接，故障需跨连接生效。严禁在生产库注入故障。
 
 1. 分别在 messages 插入、daily_events 的 received 插入及冲突更新时用 SQLite 触发器中止语句。核对消息与成员写入回滚、原计数不变、无新增群流量、链接、附件、worker、模型调用或发送。移除故障后并发重投同一 scope 和 ext_id，核对消息、计数、消费、模拟调用与提交各一次。
 2. 在 chat_assets 的图片、语音和视频插入时逐一中止，再测试一条消息多个附件部分失败。核对索引成功集合、原始序号、引用来源、缓存权限、归档任务和真实取批。恢复后重投应被去重。禁用媒体、开放私聊访客和屏蔽发送者均不得借降级取得新权限。
 3. 持续阻断语音索引或仅阻断说明更新。检查合成转写进入请求，转写、计量、模型、适配器均各一次。另测链接、表情候选、图片归档调度、流量和诊断写入故障。日志禁止含原始异常内容、路径和消息正文。
 4. 用事件同步，在一条消息的第二个索引执行中取消 on_event。断言取消传播，释放并等待线程结束。允许已提交消息、接收计数及已完成索引保留，不允许半组附件进入本轮缓存、调度归档、入队或发送。再次投递仍去重。
+5. 按[视觉专项](../tests/test_chat09_vision.py)在临时 chat_assets 上设置 BEFORE UPDATE 触发器，限定 `NEW.observation_type='vision'`，执行 `RAISE(ABORT, ...)`。保留成功的入站 INSERT。核对直接请求 vision → chat，普通群聊和主动观察 vision → judge → chat，读字请求 ocr → judge → chat。模型请求应包含真实模拟描述，适配器只收到预期回复，usage 中相应识别模块仅一次成功计费。
+6. 跨轮复用同内容图片，第二轮不再请求视觉模型。两张图片只让第一条历史更新失败，第二条仍写入，原归档状态不变。经 inspect_image 工具核对结果与缺失编号，不额外调用 index。关闭历史、屏蔽来源、取消写入分别核对无写回、无越权和取消传播。检查 asset_caption_failed 的阶段和素材编号，禁止出现识别内容、异常原文及文件路径。
 
 ### TEST-01 合批时序和并行回归
 

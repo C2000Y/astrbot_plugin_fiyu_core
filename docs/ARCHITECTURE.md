@@ -243,7 +243,9 @@ flowchart TD
     N --> P["授权历史回查"]
     O --> Q["视觉观察、缓存或 inspect_image 复查"]
     P --> Q
-    Q --> K
+    Q -->|已授权描述| K
+    Q -->|历史开启| CAP["ChatHistory.save_vision 逐图更新已有记录"]
+    CAP -->|单项失败| WARN["记录脱敏诊断，继续其他描述"]
 ```
 
 **身份。** [identity.py](../core/identity.py) 保留 scope 与人物 ref 作为证据键。统一身份以平台、实例和 UID 区分，同名用户不会自动合并。关系按人格保存。跨账号绑定、共享私聊和当前会话权限独立核对。转达由 relay.py 单独处理，不借助记忆绕过会话授权。
@@ -253,6 +255,8 @@ flowchart TD
 **认知卡。** [CognitionService](../core/cognition.py) 根据来源 ID 和修订号计算增量。检查首次门槛、后续增量、时间间隔和应用模式。草稿可审核、拒绝，已有版本可回退。[Store.profile_for_reply](../core/store.py) 逐条检查来源存在、版本、状态、有效期、屏蔽与习惯授权。一条失效就不注入整卡。跨会话例外要求已共享的授权私聊及可用的 profile 或 core 事实，群内事实不能借统一身份跨群传播。
 
 **附件与历史。** [ChatHistory.index_for_chat](../core/chat_history.py) 为聊天流程逐个写历史索引。入站图片和音视频先暂存，索引尝试结束后再同步发布本条消息的短期引用，保留原始编号、来源与顺序。音视频缓存仍受 STT 或 Omni 权限约束。图片索引失败不派发该图的归档，也不改走表情收录。已授权音视频理解成功后，索引或说明写入失败不覆盖已取得的结果，转写仍需原有授权与用户规则复核。历史缺项可能影响后续回查。
+
+**视觉结果写回。** [Engine._describe_vision 与 _inspect_images](../core/engine.py) 在原有素材授权和可见性复核后使用识别结果。历史开启时，[ChatHistory.save_vision](../core/chat_history.py) 对普通识图、主动观察、OCR、缓存复用和工具复查的描述按 scope 与 asset_id 逐项 UPDATE。图片不补建索引，不覆盖后台归档维护的文件状态。图片与音视频共用说明写入的异常隔离逻辑。单项失败记录 asset_caption_failed 和原阶段，当前结果仍可用于判断、回复和工具返回，取消继续向上传播。独立的 image_cache 由 VisionService 管理。
 
 **媒体。** 图片入站后用 asset_ids 追踪关联、下载、归档和复查。前台取图与后台持久化有各自的结果，归档成功无法证明本轮已看图。近期素材按会话和请求对象筛选，inspect_image 按编号及关注点复查。历史回查还受文件存在与原会话权限约束。音视频入口在显式请求、普通观察和转写之间选择。生成或编辑可以经历多轮素材收集，最终动作由 MediaJobs 调度，取消、过期及撤权均须检查。
 

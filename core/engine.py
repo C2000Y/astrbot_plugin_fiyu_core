@@ -635,8 +635,7 @@ class Engine:
                 if item["description"] not in seen_direct:
                     descriptions.append(item)
         if cfg["persona"]["history_enabled"]:
-            for item in descriptions:
-                await asyncio.to_thread(self.history.update,meta["scope"],item["asset_id"],caption=item["description"],observation_type="vision")
+            await self.history.save_vision(meta["scope"], descriptions, stage=stage)
         return descriptions
 
     async def _inspect_images(self, meta, cfg, asset_ids, *, mode="normal", focus=""):
@@ -702,8 +701,8 @@ class Engine:
             force_refresh=bool(mode == "detail" and focus),
             association="tool_inspect",
         )
-        for item in results:
-            await asyncio.to_thread(self.history.update, scope, item["asset_id"], caption=item["description"],observation_type="vision")
+        if cfg["persona"]["history_enabled"]:
+            await self.history.save_vision(scope, results, stage="tool")
         found_ids = {item["asset_id"] for item in results}
         for pic in chosen:
             if pic.asset_id not in found_ids and pic.asset_id not in missing:

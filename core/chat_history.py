@@ -37,21 +37,39 @@ class ChatHistory:
     async def index_for_chat(self, scope: str, item, kind: str, *,
                              caption: str | None = None, observation_type: str | None = None) -> bool:
         """Project one authorized attachment into history without gating the live turn."""
-        code = "asset_index_failed"
+        stage = "ingress" if caption is None else "reply"
         try:
             await asyncio.to_thread(self.index, scope, item, kind)
-            if caption is not None:
-                code = "asset_caption_failed"
-                await asyncio.to_thread(self.update, scope, item.asset_id, caption=caption,
-                                        status="understood", observation_type=observation_type)
         except Exception as exc:
-            if self.log:
-                emit_ingress(self.log, "MEDIA", code, "WARNING", scope=scope,
-                              stage="ingress" if caption is None else "reply",
-                              media_type=kind, asset_ids=[item.asset_id], turn_id=item.message,
-                              exception=type(exc).__name__)
+            self._write_failed("asset_index_failed", scope, item.asset_id, item.message, kind, stage, exc)
+            return False
+        if caption is None:
+            return True
+        return await self._save_caption(scope, item.asset_id, item.message, kind, stage, caption,
+                                        observation_type, status="understood")
+
+    async def save_vision(self, scope: str, descriptions: list[dict], *, stage: str) -> None:
+        """Update existing rows only. An individual failure must not hide other results."""
+        for item in descriptions:
+            await self._save_caption(scope, item["asset_id"], item["message"], "image", stage,
+                                     item["description"], "vision")
+
+    async def _save_caption(self, scope, asset_id, message, kind, stage, caption,
+                            observation_type, *, status=None):
+        try:
+            # Image availability is owned by the archive task, independently of recognition.
+            await asyncio.to_thread(self.update, scope, asset_id, caption=caption,
+                                    status=status, observation_type=observation_type)
+        except Exception as exc:
+            self._write_failed("asset_caption_failed", scope, asset_id, message, kind, stage, exc)
             return False
         return True
+
+    def _write_failed(self, code, scope, asset_id, message, kind, stage, exc):
+        if self.log:
+            emit_ingress(self.log, "MEDIA", code, "WARNING", scope=scope, stage=stage,
+                         media_type=kind, asset_ids=[asset_id], turn_id=message,
+                         exception=type(exc).__name__)
 
     def update(self, scope, asset_id, *, caption=None, path=None, size=0, status=None, observation_type=None):
         with self.store.connection() as db:
