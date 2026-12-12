@@ -1,6 +1,6 @@
 # v0.3.14 · 架构重构交付与验收
 
-**当前为内部迭代 R1，待实机，整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R2～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+**内部迭代 R1 已合并，待实机，整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R2～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
 
 ## R1 交付
 
@@ -12,11 +12,13 @@
 | REF-02 | [balance_service.py](../core/balance_service.py) 持有余额锁和状态，管理恢复、检查、通知。管理页试读走同一把锁 | R-06、R-12。试读不写状态、不提醒，手动强制与后台到期分开。检查中不重复查询，账户变更丢弃旧结果，重启、通知权限和冷却正常 | 待实机 |
 | REF-03 | [maintenance.py](../core/maintenance.py) 执行清理和三个周期循环。Engine 保留启停、任务管理、动作去重及会话表写入 | R-01、R-02、R-08、R-09、R-11。重复初始化不多开任务，顺序和间隔保持，异常可恢复，停止能取消并等待，清理不误删活跃会话，各学习和研究开关独立 | 待实机 |
 
-沿用配置键及默认值、数据目录、API、权限、时钟、预算和供应商计算。无新迁移或运行依赖。回复判断、Prompt、模型选择、工具路由、合批与发送链路未改。CHAT-08 仍按 last_reply 判断普通间隔，后续拆分须保留该基线。
+沿用配置键及默认值、数据目录、API、权限、时钟、预算和供应商计算。无新迁移或运行依赖。回复判断、Prompt、模型选择、工具路由、合批与发送链路未改。CHAT-08 仍按 last_reply 判断普通间隔，R2 拆分保留该基线。
 
 ### 安装与回退
 
-内部验证包为 `Fiyu-Core-v0.3.14-R1.zip`。按 [README](../README.md) 停机备份整套 v0.3.13 代码和宿主分配的完整数据目录。升级后核对版本、Schema 7、账户、授权、用量与记忆，再按[回归手册](TESTING.md)分模式验证。回退前另存升级后的数据，恢复同一时点的旧包及完整快照。
+[PR #4](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/4) 已合并至 main（`61a4a93`）。重构期间保留 [Fiyu-Core-v0.3.14-R1.zip](https://github.com/C2000Y/astrbot_plugin_fiyu_core/raw/6261a073f7bd0d75b2036964da5e97901307a5dc/Fiyu-Core-v0.3.14-R1.zip) 作为 R1 回退包。[SHA-256 校验文件](https://github.com/C2000Y/astrbot_plugin_fiyu_core/blob/6261a073f7bd0d75b2036964da5e97901307a5dc/Fiyu-Core-v0.3.14-R1.zip.sha256) 与安装包一起归档在 release-assets 分支。各迭代版本号相同，回退时按文件名和校验值识别安装包，并恢复与其对应的完整数据快照。
+
+从 v0.3.13 升级时，按 [README](../README.md) 停机备份整套 v0.3.13 代码和宿主分配的完整数据目录。升级后核对版本、Schema 7、账户、授权、用量与记忆，再按[回归手册](TESTING.md)分模式验证。回退前另存升级后的数据，恢复同一时点的旧包及完整快照。
 
 ### 离线回归
 
