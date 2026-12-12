@@ -1,6 +1,6 @@
 """Correlation for a chat turn and bounded projections of public web data."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -21,6 +21,12 @@ class TurnTrace:
 
 turn_trace = ContextVar("fiyu_turn_trace", default=None)
 call_trace = ContextVar("fiyu_call_trace", default=(0, 0))
+
+
+def emit_ingress(log, module: str, code: str, *args, **fields) -> None:
+    """A broken log sink cannot undo a committed receipt or interrupt queue mutation."""
+    with suppress(Exception):
+        log.emit(module, code, *args, **fields)
 
 
 @contextmanager

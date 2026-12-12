@@ -105,7 +105,18 @@ PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_re
 - 无屏障并发投递两个群，每群 8 个外部编号，各投两次。允许批数不同，按会话和外部编号比较消费多重集。核对入库、接收计数、群流量、批内顺序、批尾身份和任务回收。
 - 故意延迟首条入库后的返回，让后写消息先入队。同批用例在 worker 取批前同步，核对 last_arrival、按 seq 排序、发送者与追踪轮次。分别在最后一批处理时和正常退出后投递，检查任务复用与替换。
 - 可控时钟核对普通和关注窗口、总等待与满批立即取出。满队时区分拒收普通消息、替换最早可淘汰项和全受保护时直接请求替换队首。只入库的消息不计入预期消费集。另核对重排、停止、重复附件与私聊限频先后关系。
-- 分开注入入库前和计数时的存储异常。后者保留 [CHAT-09](BACKLOG.md) 现象，不能当成正常规则丢弃。取消等待中的 worker 后，未取出的消息由后续入队重新触发。停机则按原生命周期清空会话和受管任务。
+- 分别注入入库及计数异常，核对事务回滚和恢复后的去重。取消等待中的 worker 后，未取出的消息由后续入队重新触发。停机则按原生命周期清空会话和受管任务。
+
+### CHAT-09 接收事务与附件故障恢复
+
+从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_chat09*.py' -v`。[专项](../tests/test_chat09.py)使用临时 SQLite、合成附件、真实 worker、模拟模型与适配器。触发器仅在各用例私有数据库创建。Store 每次操作新建连接，故障需跨连接生效。严禁在生产库注入故障。
+
+1. 分别在 messages 插入、daily_events 的 received 插入及冲突更新时用 SQLite 触发器中止语句。核对消息与成员写入回滚、原计数不变、无新增群流量、链接、附件、worker、模型调用或发送。移除故障后并发重投同一 scope 和 ext_id，核对消息、计数、消费、模拟调用与提交各一次。
+2. 在 chat_assets 的图片、语音和视频插入时逐一中止，再测试一条消息多个附件部分失败。核对索引成功集合、原始序号、引用来源、缓存权限、归档任务和真实取批。恢复后重投应被去重。禁用媒体、开放私聊访客和屏蔽发送者均不得借降级取得新权限。
+3. 持续阻断语音索引或仅阻断说明更新。检查合成转写进入请求，转写、计量、模型、适配器均各一次。另测链接、表情候选、图片归档调度、流量和诊断写入故障。日志禁止含原始异常内容、路径和消息正文。
+4. 用事件同步，在一条消息的第二个索引执行中取消 on_event。断言取消传播，释放并等待线程结束。允许已提交消息、接收计数及已完成索引保留，不允许半组附件进入本轮缓存、调度归档、入队或发送。再次投递仍去重。
+5. 按[视觉专项](../tests/test_chat09_vision.py)在临时 chat_assets 上设置 BEFORE UPDATE 触发器，限定 `NEW.observation_type='vision'`，执行 `RAISE(ABORT, ...)`。保留成功的入站 INSERT。核对直接请求 vision → chat，普通群聊和主动观察 vision → judge → chat，读字请求 ocr → judge → chat。模型请求应包含真实模拟描述，适配器只收到预期回复，usage 中相应识别模块仅一次成功计费。
+6. 跨轮复用同内容图片，第二轮不再请求视觉模型。两张图片只让第一条历史更新失败，第二条仍写入，原归档状态不变。经 inspect_image 工具核对结果与缺失编号，不额外调用 index。关闭历史、屏蔽来源、取消写入分别核对无写回、无越权和取消传播。检查 asset_caption_failed 的阶段和素材编号，禁止出现识别内容、异常原文及文件路径。
 
 ### TEST-01 合批时序和并行回归
 
@@ -139,7 +150,7 @@ wc -l "$out"/*.jsonl
 test "$status" = 0
 ```
 
-[时序记录器](../tests/trace_batch_timing.py)仅在单个测试期间包裹异步入口。每个 JSON 行标记用例、轮次和结果，events 以执行顺序记录相对毫秒数和任务编号。arrival 是进入 on_event，ingest 与 received_count 是异步存储调用边界，queued 的 enqueued_ms 取自入队后写入的 last_arrival。worker_enter、batch、model 和 worker_exit 分别标记原 worker 入口、取批后的实际组成、模拟宿主调用与任务结束。不记录正文、账号或模型内容。
+[时序记录器](../tests/trace_batch_timing.py)仅在单个测试期间包裹异步入口。每个 JSON 行标记用例、轮次和结果，events 以执行顺序记录相对毫秒数和任务编号。arrival 是进入 on_event，ingest_start 的 count_received 标记是否请求同事务计数，ingest_end 的 received_committed 标记新消息与计数均已提交。仅旧版独立计数会出现 received_count 事件，queued 的 enqueued_ms 取自入队后写入的 last_arrival。worker_enter、batch、model 和 worker_exit 分别标记原 worker 入口、取批后的实际组成、模拟宿主调用与任务结束。不记录正文、账号或模型内容。
 
 idle_deadline_ms 按最近入队时刻与有效等待计算。max_wait_ms 为本批从开始等待起算的总上限时长。两者共同约束等待，达到容量也会提前取批。实际取批还受任务唤醒顺序影响。比较下一条消息的到达、实际入队和前批取批时刻，不能仅凭调用次数推断具体调度原因。诊断旧版时把该版插件父目录和该版 tests 依次放在 PYTHONPATH 前面，本版 tests 放最后，用 `python -B -m trace_batch_timing --same-only` 运行原有两项。
 

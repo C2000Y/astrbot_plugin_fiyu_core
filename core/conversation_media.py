@@ -232,11 +232,11 @@ class ConversationMedia:
         try:
             answer = await interruptible(execute(), interrupt)
             if answer and cfg["persona"]["history_enabled"]:
-                history = ChatHistory(self.store)
-                await asyncio.to_thread(history.index, meta["scope"], item, item.kind)
-                await asyncio.to_thread(history.update, meta["scope"], item.asset_id,
-                                        caption=answer, status="understood",
-                                        observation_type="transcript" if kind=="stt" else "model_observation")
+                history = ChatHistory(self.store, self.log)
+                await history.index_for_chat(
+                    meta["scope"], item, item.kind, caption=answer,
+                    observation_type="transcript" if kind == "stt" else "model_observation",
+                )
             return answer
         except BudgetExceeded:
             self.log.emit("MEDIA", "input_budget", scope=meta["scope"], task=kind, backend=backend)

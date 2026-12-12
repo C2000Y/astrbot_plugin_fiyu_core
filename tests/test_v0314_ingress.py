@@ -259,30 +259,27 @@ class IngressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.batches[-1][2], count)
                 self.assertEqual(self.batches[-1][0]["umo"], "tail")
 
-    async def test_storage_error_before_and_after_commit(self):
-        call = self.engine.store.call
-        fail = "ingest"
-
-        async def broken(method, *args, **kwargs):
-            if method == fail:
-                raise sqlite3.OperationalError(method)
-            return await call(method, *args, **kwargs)
-
-        self.engine.store.call = broken
+    async def test_storage_error_rolls_back_before_redelivery(self):
         message = event("db", "存储边界")
-        with self.assertRaisesRegex(sqlite3.OperationalError, "ingest"):
-            await self.engine.on_event(message)
+        with patch.object(self.engine.store, "ingest", side_effect=sqlite3.OperationalError("ingest")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "ingest"):
+                await self.engine.on_event(message)
         self.assertFalse(self.engine.store.context(self.scope, 5))
-        fail = "event_count"
-        with self.assertRaisesRegex(sqlite3.OperationalError, "event_count"):
-            await self.engine.on_event(message)
-        self.assertEqual(len(self.state.traffic.messages), 1)
-        self.assertEqual(len(self.engine.store.context(self.scope, 5)), 1)
-        fail = None
-        await self.engine.on_event(message)
+        with patch.object(self.engine.store, "_count_event", side_effect=sqlite3.OperationalError("count")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "count"):
+                await self.engine.on_event(message)
+        self.assertFalse(self.state.traffic.messages)
+        self.assertFalse(self.engine.store.context(self.scope, 5))
         self.assertEqual(self.received(self.scope), 0)
         self.assertFalse(self.state.pending)
         self.assertIsNone(self.state.worker)
+        await self.engine.on_event(message)
+        await self.engine.on_event(message)
+        await self.drain()
+        self.assertEqual(self.consumed(), ["db"])
+        self.assertEqual(self.received(self.scope), 1)
+        self.assertEqual(len(self.state.traffic.messages), 1)
+        self.assertEqual(len(self.engine.store.context(self.scope, 5)), 1)
 
     async def test_cancel_before_dequeue_and_stop_do_not_consume_pending(self):
         self.cfg["decision"].update(merge_wait_seconds=2, merge_max_wait_seconds=3)
