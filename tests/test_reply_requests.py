@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from astrbot_plugin_fiyu_core.core.attachments import WaitingTask
 from astrbot_plugin_fiyu_core.core.config import defaults
 from astrbot_plugin_fiyu_core.core.engine import Engine, Pending, SessionState, TurnControl
 from astrbot_plugin_fiyu_core.core.media_actions import MediaIntent
@@ -119,6 +120,9 @@ async def capture(case, root):
 
     async def read(name, *args):
         events.append(["read", name, args])
+        if name == "recent_interactions" and case == "edit":
+            # The task captured before relationship retrieval must survive a concurrent update.
+            target.info.pop("pending_media_task")
         return {
             "recent_bot_messages": [rows[1]],
             "recent_interactions": {"alice": 3},
@@ -164,6 +168,9 @@ async def capture(case, root):
         target.info["media_input_status"] = [{"kind": "audio", "text": "语音转写"}]
     elif case == "edit":
         target.info["media_intent"] = MediaIntent(kind="image", operation="edit", needs_details=True)
+        target.info["pending_media_task"] = WaitingTask(
+            "image", "edit", "帮我改图", "", "reference", 3, NOW + 90,
+        )
     elif case == "observe":
         observations = [{"asset_id": "vid-4-1", "message": 4, "observation": "海浪"}]
     elif case == "web":
@@ -222,6 +229,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(data["target_message"], 4)
                 self.assertEqual(first["provider"], "fixed-chat" if case == "private" else "chat")
                 if case == "tools":
+                    self.assertTrue(all("recall_memory" in [t["name"] for t in r["tools"]] for r in requests))
                     self.assertEqual([len(r["tool_results"]) for r in requests], [0, 1, 2])
                     self.assertIn("call-2", encode(requests[2]["tool_results"]))
                 if case in ("summary", "web"):
@@ -231,6 +239,8 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(first["tools"])
                     self.assertFalse(data["related_memories"])
                     self.assertNotIn("reviewed_speaker_profile", data)
+                if case == "edit":
+                    self.assertEqual(data["pending_media_task"]["request"], "帮我改图")
                 if case == "private":
                     self.assertIn("bound_personal_facts", data)
                 if case == "truncated":
