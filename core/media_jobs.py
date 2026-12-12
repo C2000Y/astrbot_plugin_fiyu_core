@@ -94,13 +94,40 @@ class MediaJobs:
                       provider=job.provider, backend=job.backend, job=job.id,
                       turn_id=target.row["seq"], asset_ids=asset_ids,
                       mode=action.args.get("detail", ""))
-        task = spawn(self._run(job, definition, action.args, {**meta, "job": job.id},
-                               state, target, cfg, send, record, input_item, ordinary, on_observation), "media")
+        operation = self._run(
+            job, definition, action.args, {**meta, "job": job.id}, state, target, cfg,
+            send, record, input_item, ordinary, on_observation,
+        )
+        task = None
+        try:
+            task = spawn(operation, "media")
+        finally:
+            # A failed or refused spawn never transferred ownership to a task.
+            if task is None:
+                operation.close()
+                if self.active.get(key) is job:
+                    self.active.pop(key)
         if task is None:
-            self.active.pop(key, None)
             return None
         job.task = task
+
+        def completed(done):
+            # Cancellation before the first coroutine step bypasses _run's finally.
+            if done is job.task and job.status == "queued" and done.cancelled():
+                self._finish(job)
+
+        task.add_done_callback(completed)
         return job
+
+    def _finish(self, job: MediaJob) -> None:
+        if job.interruption.is_set() or job.status in ("preparing", "queued", "running"):
+            job.status = "cancelled"
+        key = job.scope, job.uid
+        if self.active.get(key) is job:
+            self.active.pop(key)
+        self.recent.append(job.public())
+        self.log.emit("MEDIA", "job_finished", scope=job.scope, task=job.kind, job=job.id,
+                      status=job.status, reason=job.reason, backend=job.backend)
 
     async def _run(self, job, definition, args, meta, state, target, cfg, send, record,
                    input_item, ordinary, on_observation=None):
@@ -245,11 +272,4 @@ class MediaJobs:
             else:
                 await status(failure.category)
         finally:
-            if interrupt.is_set():
-                job.status = "cancelled"
-            if job.status in ("preparing", "queued", "running"):
-                job.status = "cancelled"
-            self.active.pop((job.scope, job.uid), None)
-            self.recent.append(job.public())
-            self.log.emit("MEDIA", "job_finished", scope=job.scope, task=kind, job=job.id,
-                          status=job.status, reason=job.reason, backend=job.backend)
+            self._finish(job)
