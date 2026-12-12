@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from collections import deque, OrderedDict
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 
 from .. import __version__
@@ -17,10 +17,11 @@ from .cognition import CognitionService
 from .config import ConfigStore
 from .clock import clock_scope, engine_clock
 from .balance_service import BalanceService
-from .decision import DECISION_SYSTEM, has_signal, parse_judgment
-from .diagnostics import TurnTrace, trace_turn, traced_call, turn_trace
+from .decision import DECISION_SYSTEM, parse_judgment
+from .diagnostics import TurnTrace, trace_turn, traced_call
 from .dota import DotaService
 from .opendota_quota import request_scope
+from .ingress import MessageIngress
 from .maintenance import MaintenanceService
 from .memory import MemoryService, protocol_bot_message, safe_identity_links, transcript
 from .personality import (behavior, cooling_phrases, energy_value, interested, light_filter,
@@ -41,13 +42,12 @@ from .stickers import StickerService, extract_choice, explicit_request as sticke
 from .telemetry import BudgetExceeded, DailyLog, ModelFailure, ModelGateway, _model_failure
 from .tools import ToolRouter
 from .media import MediaGateway
-from .conversation_media import (ConversationMedia, RecentMedia, RECENT_MEDIA_SECONDS, VOICE_REQUEST,
+from .conversation_media import (ConversationMedia, RECENT_MEDIA_SECONDS,
                                  explicit_request, media_question, request_text)
 from .media_policy import media_target
 from .interaction import InteractionResponder, fallback_reply
-from .media_actions import MediaActions, MediaIntent, DEFINITIONS, media_intent, legacy_action, CANCEL_MEDIA
-from .attachments import (DONE_SENDING_RE, current_task, wait_for_task, recent_pictures,
-                          expire_attachments, session_assets)
+from .media_actions import MediaActions, MediaIntent, DEFINITIONS, media_intent, legacy_action
+from .attachments import current_task, wait_for_task, expire_attachments, session_assets
 from .capabilities import CapabilityManager
 from .dependencies import DependencyManager
 from .tool_contracts import DeferredAction
@@ -56,7 +56,6 @@ from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .web import WebService, WebTurn
 from .web_query import QueryService, dota_lookup
-from .web_content import links_from_text, public_url
 from .util import (
     clean,
     contains_dsml,
@@ -64,7 +63,6 @@ from .util import (
     dump,
     entity_key,
     limit_reply,
-    normalized,
     now,
     plain_reply_text,
     qq_literal_ordered_lists,
@@ -72,9 +70,6 @@ from .util import (
     split_reply,
     stamp,
 )
-
-
-REMEMBER_RE = re.compile(r"记住|记得我|别忘了|不要忘记|请记下|记一下|记好了|牢记")
 
 
 class Engine:
@@ -114,6 +109,7 @@ class Engine:
         self.reply_service = ReplyService(
             host, self.store, self.config, self.gateway, self.tools, self.log,
         )
+        self.ingress = MessageIngress(self.store, self.media, self.history, self.stickers, self.log)
         self.states = {}
         self.private_rate = {}
         self.tasks = set()
@@ -259,7 +255,8 @@ class Engine:
         person = await self.store.call("person", scope, info["uid"])
         if person and person["blocked"]:
             return
-        if active and info["kind"]=="private" and (cfg["access"]["private_open"] or cfg["access"]["private_limits_enabled"]):
+        if active and info["kind"] == "private" and (
+                cfg["access"]["private_open"] or cfg["access"]["private_limits_enabled"]):
             from .identity import global_id
             account = global_id(info["platform"], info["platform_id"], info["uid"])
             key = await self.store.call("canonical_id", account)
@@ -268,248 +265,30 @@ class Engine:
             if not reply_policy.admit_private_request(queue, limit, time.monotonic()):
                 self.log.emit("DECISION", "private_rate_limit", scope=scope, status="local_skip")
                 return
-        if not info["directed"] and info.get("unverified_quotes"):
-            # The official adapter may deliver the quoted text without an author ID.
-            # Only infer a reply when a recent, unambiguous text matches our own submitted message.
-            recent = await self.store.call("context", scope, 50)
-            for quote in info["unverified_quotes"]:
-                qkey = entity_key(quote)
-                if len(qkey) < 6:
-                    continue
-                matches = [r for r in recent if entity_key(r["text"]) == qkey]
-                if matches and all(r["bot"] for r in matches):
-                    info["directed"] = True
-                    info["direct_reason"] = "quote_text_match"
-                    break
-        denied = ""
-        name_hit = any(
-            normalized(n) in normalized(info["original"])
-            for n in cfg["persona"]["names"]
-            if n.strip()
-        )
-        # Confirmed third-party addressing never upgrades a name mention or a
-        # textual quotation into a direct bot request. A real bot @ remains valid.
-        if info["at_others"] and not (info.get("directed") and info.get("direct_reason") == "at"):
-            info["directed"] = False
-        if person:
-            try:
-                keywords = json.loads(person["deny_keywords"])
-            except ValueError:
-                keywords = []
-            if any(normalized(k) in normalized(info["text"]) for k in keywords if k):
-                denied = person["deny_reply"] or "这个我就不回答啦。"
-        directed = bool(
-            info["directed"] or (info["poke"] and cfg["decision"]["poke_reply"])
-        )
-        if info["poke"] and not cfg["decision"]["poke_reply"]:
-            directed = False
-        if cfg["decision"]["name_mode"] == "force" and name_hit and not info["at_others"] and not directed:
-            directed = True
-            info["direct_reason"] = "name"
-        if info["poke"] and not cfg["decision"]["poke_reply"]:
+        stored = await self.ingress.ingest(meta, state, cfg, info, person, active=active, incoming=incoming)
+        if stored is None:
             return
-        if active and not info["at_others"] and not denied:
-            sticker_turn=sticker_requested(info["text"]) and not info["images"] and not incoming
-            prior = None if sticker_turn else current_task(state, info["uid"])
-            details = prior and prior.waiting_for == "details" and not info["images"] and not incoming
-            intent = MediaIntent() if sticker_turn else media_intent(info, cfg, prior.kind if details else "", prior.operation if details else "")
-            # The next actual attachment from the requester is a continuation,
-            # not an unrelated ordinary image/audio message.
-            if prior and not CANCEL_MEDIA.fullmatch(request_text(info, cfg)):
-                supplied = (prior.waiting_for == "reference" and bool(info["images"])
-                    or prior.waiting_for in ("audio", "video") and any(k == prior.waiting_for for k, _ in incoming))
-                done_sending = (prior.waiting_for == "reference" and bool(prior.collected_ids)
-                                and bool(DONE_SENDING_RE.fullmatch(request_text(info, cfg))))
-                if (supplied or done_sending) and not intent.kind:
-                    intent = MediaIntent(prior.kind, followup=True, operation=prior.operation,
-                                         expected_count=prior.expected_count,
-                                         multi_ref=prior.expected_count > 1 or len(prior.collected_ids) > 1)
-                    info["pending_media_task"] = prior
-                    info["direct_reason"] = "media_followup"
-                    if done_sending:
-                        info["media_done_sending"] = True
-                elif intent.followup:
-                    info["pending_media_task"] = prior
-            info["media_intent"] = intent
-            media_request = explicit_request(info, cfg)
-            if ((media_request and self.media.enabled(media_request[0], meta, cfg))
-                    or (VOICE_REQUEST.match(request_text(info, cfg)) and self.media.enabled("tts", meta, cfg))):
-                directed = True
-                info["direct_reason"] = "media_request"
-            elif (intent.kind or intent.inquiry) and (directed or name_hit or intent.followup):
-                # Addressed media requests are not ordinary read-air samples.
-                directed = True
-                info["direct_reason"] = "media_intent"
-            if directed and (intent.kind or intent.inquiry):
-                self.log.emit("MEDIA", "intent_detected", scope=scope, task=intent.kind or "inquiry",
-                    status="clarify" if intent.needs_details else "inquiry" if intent.inquiry else "direct",
-                    platform=meta["platform"], session_kind=meta["kind"], count=len(incoming),
-                    components=info.get("media_components", []))
-        explicit = bool(
-            cfg["memory"]["enabled"]
-            and cfg["memory"]["explicit_immediate"]
-            and (info["kind"] == "group" or cfg["memory"]["capture_private"] and private_whitelisted(info,cfg))
-            and (directed or (name_hit and not info["at_others"] and reply_policy.vocative(info, cfg)))
-            and REMEMBER_RE.search(info["original"])
-        )
-        capt = (
-            active
-            and cfg["memory"]["enabled"]
-            and (info["kind"] == "group" or cfg["memory"]["capture_private"] and private_whitelisted(info,cfg))
-            and not denied
-        )
-        learning = (
-            active
-            and cfg["learning"]["enabled"]
-            and info["kind"] == "group"
-            and not denied
-        )
-        row = await self.store.call(
-            "ingest",
-            meta,
-            dict(
-                ext_id=info["ext_id"],
-                uid=info["uid"],
-                name=info["name"],
-                avatar_url=info.get("avatar_url","") if not denied else "",
-                mentioned_uids=[uid for uid in info.get("mentioned_uids", []) if uid not in cfg["access"]["blocked_users"]] if not denied else [],
-                quoted_uids=[uid for uid in info.get("quoted_uids", []) if uid not in cfg["access"]["blocked_users"]] if not denied else [],
-                text="[受限请求]" if denied else info["text"],
-                ts=now(),
-                directed=directed,
-                image_count=0 if denied else len(info["images"]),
-                explicit=explicit and not denied,
-                memory_done=not capt,
-                style_done=not learning,
-            ),
-        )
-        if not row:
-            self.log.emit("CHAT", "duplicate_message", "DEBUG", scope=scope)
-            return
-        if row.get("blocked"):
-            return
-        trace = TurnTrace(row["seq"], meta["kind"] == "group")
-        with trace_turn(trace):
-            await self._accept_message(event, info, persona, meta, state, cfg, row, directed,
-                                       name_hit, denied, active, incoming)
 
-    async def _accept_message(self, event, info, persona, meta, state, cfg, row, directed,
-                              name_hit, denied, active, incoming):
-        scope = meta["scope"]
-        self.log.emit("CHAT", "message_received", scope=scope, platform=meta["platform"],
-                      session_kind=meta["kind"], directed=directed, images=row["image_count"],
-                      media_count=len(incoming) if not denied else 0, has_text=bool(info["text"] and not denied))
-        if not denied and cfg["tools"]["web_enabled"] and trusted_features(meta,cfg):
-            # Only safe canonical references, kept in the same session's bounded
-            # recent index. The ordinary transcript still redacts URLs.
-            supplied=info.get("web_links")
-            if supplied is None:
-                supplied=links_from_text(info.get("original",""))
-            for url in list(dict.fromkeys(u for raw in supplied if (u:=public_url(raw))))[:8]:
-                state.web_links.append({"message":row["seq"],"uid":row["uid"],"ts":row["ts"],"url":url})
-        if meta["kind"] == "group" and not denied and has_signal(row):
-            state.traffic.record(time.monotonic(), row["uid"])
-        await self.store.call("event_count", scope, "received")
-        if denied and not (directed or (name_hit and not info["at_others"])):
-            self.log.emit("DECISION", "user_rule_silence", scope=scope, status="local_skip")
-            return
-        expire_attachments(state, cfg["media"]["reference_seconds"])
-        if info["images"] and not denied:
-            senders = info.get("image_senders", [row["uid"]] * len(info["images"]))
-            received_ids = []
-            for ordinal, (component, source) in enumerate(zip(info["images"], senders)):
-                pic = RecentImage(row["seq"], row["uid"], row["ts"], component, source, ordinal=ordinal)
-                state.images.append(pic)
-                if cfg["persona"]["history_enabled"] and trusted_features(meta, cfg):
-                    await asyncio.to_thread(self.history.index, scope, pic, "image")
-                    self.spawn(self._archive_image(meta, pic, cfg, persona), "archive_image")
-                else:
-                    self.stickers.offer(meta,pic,persona,cfg)
-                received_ids.append(pic.asset_id)
-            self.log.emit("MEDIA", "image_received", scope=scope, stage="ingress",
-                          count=len(info["images"]), input_count=len(info["images"]),
-                          cached=len(state.images), turn_id=row["seq"], asset_ids=received_ids)
-        while state.media and state.media[0].timestamp < now() - RECENT_MEDIA_SECONDS:
-            state.media.popleft()
-        cached = 0
-        media_ids = []
-        stt_allowed = not denied and self.media.enabled("stt", meta, cfg)
-        omni_allowed = not denied and self.media.enabled("omni", meta, cfg)
-        for ordinal, (kind, component) in enumerate(incoming[:4]):
-            if not denied and cfg["persona"]["history_enabled"] and trusted_features(meta, cfg):
-                await asyncio.to_thread(self.history.index, scope,
-                    RecentMedia(row["seq"], row["uid"], row["ts"], kind, component, ordinal), kind)
-            if omni_allowed or (kind == "audio" and stt_allowed):
-                rm = RecentMedia(row["seq"], row["uid"], row["ts"], kind, component, ordinal)
-                state.media.append(rm)
-                media_ids.append(rm.asset_id)
-                cached += 1
-        if incoming or any(c in ("Record", "Video", "File") for c in info.get("media_components", [])):
-            self.log.emit("MEDIA", "input_received", scope=scope, stage="ingress",
-                platform=meta["platform"], session_kind=meta["kind"],
-                components=info.get("media_components", []), count=len(incoming),
-                input_count=len(incoming),
-                audio_count=sum(kind == "audio" for kind, _ in incoming),
-                video_count=sum(kind == "video" for kind, _ in incoming),
-                cached=cached, directed=directed, at_others=info["at_others"],
-                stt_allowed=bool(stt_allowed), omni_allowed=bool(omni_allowed),
-                turn_id=row["seq"], asset_ids=media_ids)
-        info["name_hit"] = name_hit
-        info.setdefault("mention_target", "other" if info["at_others"] else "bot" if info.get("direct_reason") == "at" and directed else "unknown")
-        self.log.emit("DECISION", "addressing", "DEBUG", scope=scope, turn_id=row["seq"],
-                      mention_target=info["mention_target"], name_hit=name_hit,
-                      mention_verified=bool(info.get("mention_verified", False)), directed=directed)
-        pending = Pending(event, row, info, persona, denied, trace=turn_trace.get())
-        if active and directed and not denied and not info["at_others"]:
-            intent = info.get("media_intent") or MediaIntent()
-            prior_task = info.get("pending_media_task")
-            # Collect multi-turn sequential mobile uploads when waiting for >1 reference image.
-            if (prior_task and prior_task.waiting_for == "reference"
-                    and prior_task.expected_count > 1 and info["images"]):
-                collected = list(prior_task.collected_ids)
-                for pic in recent_pictures(state, pending, cfg["media"]["reference_seconds"], after_seq=prior_task.after_seq):
-                    if pic.asset_id not in collected:
-                        collected.append(pic.asset_id)
-                updated_task = replace(prior_task, collected_ids=tuple(collected[:4]),
-                                       expires=now() + cfg["media"]["task_wait_seconds"])
-                state.media_clarifications[row["uid"]] = updated_task
-                info["pending_media_task"] = updated_task
-                if len(updated_task.collected_ids) < updated_task.expected_count:
-                    info["media_collecting"] = True
-                    self.log.emit("MEDIA", "reference_collected", scope=scope, task="image",
-                                  turn_id=row["seq"], input_count=len(updated_task.collected_ids),
-                                  asset_ids=list(updated_task.collected_ids))
-            # Prepare the waiting state at ingress, before the next separate
-            # QQ attachment event can arrive or an earlier turn starts.
-            if intent.kind and not intent.inquiry and self.media.enabled(intent.kind, meta, cfg):
-                waiting = intent.awaiting or ("details" if intent.needs_details else "")
-                if intent.operation == "edit" and not waiting and not intent.followup and not recent_pictures(
-                        state, pending, cfg["media"]["reference_seconds"]):
-                    waiting = "reference"
-                if waiting:
-                    explicit = explicit_request(info, cfg)
-                    content = explicit[1] if explicit and not intent.needs_details and not intent.awaiting else ""
-                    task = wait_for_task(state, row["uid"], cfg, kind=intent.kind, operation=intent.operation,
-                        request=request_text(info, cfg), waiting_for=waiting, after_seq=row["seq"],
-                        content=content, expected_count=intent.expected_count)
-                    info["pending_media_task"] = task
-                    self.log.emit("MEDIA", "awaiting_input", scope=scope, task=intent.kind, status=waiting,
-                                  turn_id=row["seq"], count=task.expected_count)
-        cancelling = CANCEL_MEDIA.fullmatch(request_text(info, cfg))
-        if active and not denied and not info["at_others"] and cancelling:
-            waiting = state.media_clarifications.pop(info["uid"], None)
-            state.media_cancelled_before[info["uid"]] = row["seq"]
-            while len(state.media_cancelled_before) > 80:
-                state.media_cancelled_before.pop(next(iter(state.media_cancelled_before)))
-            if waiting:
-                info["media_cancelled"] = True
-                self.log.emit("MEDIA", "waiting_cancelled", scope=scope, task=waiting.kind, turn_id=row["seq"])
-        if active and not denied and not info["at_others"] and self.media_jobs.cancel(
+        def archive(pic):
+            self.spawn(self._archive_image(meta, pic, cfg, persona), "archive_image")
+
+        with trace_turn(TurnTrace(stored.row["seq"], meta["kind"] == "group")):
+            pending = await self.ingress.prepare(
+                stored, event, info, persona, meta, state, cfg,
+                active=active, incoming=incoming, archive=archive,
+            )
+            if pending is not None:
+                self._enqueue(meta, state, pending, cfg, active)
+
+    def _enqueue(self, meta, state, pending, cfg, active):
+        # No await between interruption, queue admission and claiming the worker.
+        scope, info = meta["scope"], pending.info
+        if active and not pending.denied and not info["at_others"] and self.media_jobs.cancel(
                 scope, info["uid"], request_text(info, cfg)):
             state.media_clarifications.pop(info["uid"], None)
             self._interrupt(state, pending, cfg)
             return
-        if active and self._interrupt(state,pending,cfg)=="stop":
+        if active and self._interrupt(state, pending, cfg) == "stop":
             return
         if not batching.enqueue(state, pending, cfg["decision"]["max_pending_messages"],
                                 scope=scope, log=self.log, monotonic=time.monotonic):
