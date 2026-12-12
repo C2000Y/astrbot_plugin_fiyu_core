@@ -1,6 +1,32 @@
 # v0.3.14 · 架构重构交付与验收
 
-**R1、R2 已合并。CHAT-08 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R3～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+**R1、R2、CHAT-08 已合并。R3 完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+
+## R3 交付 · REF-05
+
+2026-12-12 从 [PR #6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/6) 合并后的 main（[37cec56](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/37cec56d3c477694f13eddd1397254aee72e3dd7)）建立 `refactor/v0.3.14-r3`。交付范围为主模型上下文与 Prompt 组装。保留 CHAT-08 独立计时，版本 v0.3.14、Schema 7、配置、权限、数据目录与依赖不变。未进入 R4、R5，UI-27 继续按原计划在 RC 前解决。
+
+- [reply_context.py](../core/reply_context.py) 负责话题与应答意图、相关身份、分享链接、参与者与有序上下文。复用原历史渲染和截断规则。
+- [reply_prompt.py](../core/reply_prompt.py) 负责系统正文、人格和独立性约束、按条件追加的媒体与行为指令。未改写 Prompt 内容。
+- Engine 保留检索和跨异步操作的顺序与中断点，分出工具元数据、网页回调、媒体输入、预取与工具计划、授权画像五个内部方法。_model_reply 从 316 行降至 128 行，保留常规回复和媒体观察两条入口的调度。Engine 从 42 个方法变为 47 个，engine.py 从 2144 行变为 2079 行。两个新增模块分别为 143 和 118 行。
+- [架构说明](ARCHITECTURE.md)记录依赖方向。ReplyService 执行多轮工具追加和异常回退，ModelGateway 负责模型选择和预算记账。记忆检索、工具规格、路由、用量规则、消息合批和发送均沿用原实现。
+
+### R3 请求一致性和回归
+
+固定合成输入，按[测试手册](TESTING.md)复用同一份脚本对照两棵源码树。19 个场景产生 23 次模拟宿主请求，合计 249604 字节。请求、服务事件和状态的完整快照共 263263 字节，两版逐字节相同，SHA-256 为 `78196ab07791a8d9b53feec7abb04ecfeb134f32cfe03f65644d4d5a7cf03781`。打断场景未发起请求。未归一化任何请求字段，仅在外围计量记录中排除实际耗时。
+
+覆盖群聊、主动接话和纠错、私聊白名单与访客、明确记忆、历史截断、引用、图像描述、语音转写、视频观察、待补充改图任务、表情、网页和 Dota 证据、工具历史追加、摘要、重试、预算拒绝、撤权及打断。比较入口是模拟宿主 generate。没有访问真实 QQ、付费模型或生产库。
+
+R2 决策回放相对合并后的 CHAT-08 共 2048 批，差异为 0，SHA-256 为 `8b45fff13f1de1812c9980789e1489839ff214e9d2efc53954acd3d73a035508`。首次回归发现移除 persona_prompt 导入会影响读空气判断，已恢复并重新验证。
+
+- Python 3.12.14 配合 AstrBot 4.29.4，基线 470 项、R3 477 项全部通过。6 项独立构建测试也在 python -S 下通过。无 SDK 环境与其他回归并行时 2 项合批测试失败，单独重跑完整 477 项后 471 项通过，6 项宿主测试按原条件跳过。保留原断言和时间窗口，负载相关性待查，见 [TEST-01](BACKLOG.md)。
+- Node 24.22.3 构建独立预览通过。8 个脚本中 5 个通过。test_dashboard 与 test_dashboard_dom 仍找不到 models.memory_provider，test_v038_dashboard 仍预期 0 个子导航按钮、实际 8 个。UI-27 后续步骤未验证。
+- 安装包在 AstrBot 4.29.3、4.29.4 分别校验、解包并加载包内模块，各 56 项定向回归通过。4.29.3 只运行定向组。
+- **REF-05 待实机。** 按 R-05、R-06、Q01～03 复核真实工具授权与中途撤权、模型和调用次数、预留释放与供应商用量、查询辅助开关、等待提示与失败回退。结合 T-04、T-05、T-08 核对跨轮会话、媒体、记忆和画像。离线一致性不能证明客户端送达、真实模型回答或账单一致。
+
+### R3 安装与回退
+
+`Fiyu-Core-v0.3.14-R3.zip` 共 77 个运行文件，SHA-256 为 `96a6ac45796deddba204cfb9ae93718d8bc0999d365860d96b0dca453be9af5a`。与 CHAT-08 安装包相比，新增两个模块，仅改动原有 engine.py。安装前按 [README](../README.md) 停机并备份完整插件和数据目录。相同版本按文件名与校验值区分。回退时另存升级后的数据，再恢复 [CHAT-08 完整安装包](https://github.com/C2000Y/astrbot_plugin_fiyu_core/raw/29525e061e4aab381fa199d45f77317c04459704/Fiyu-Core-v0.3.14-CHAT-08.zip) 和对应数据快照。安装包与 [SHA-256](https://github.com/C2000Y/astrbot_plugin_fiyu_core/blob/29525e061e4aab381fa199d45f77317c04459704/Fiyu-Core-v0.3.14-CHAT-08.zip.sha256) 已归档至 release-assets（`29525e0`）。
 
 ## CHAT-08 · 自然接话独立计时
 
@@ -87,7 +113,7 @@ Linux、Python 3.12.14，测试使用合成数据和模拟外部调用。11 项�
 
 ## 跨版本实机验收
 
-以下状态沿用 [v0.3.13 验收版](archive/releases/RELEASE-0.3.13-acceptance.md) 截至 2026-12-10 的证据，R1、R2 和 CHAT-08 均没有新增实机结论。首次列指可追溯的任务版本，较早的混合项目以 v0.3.13 首次按 T 编号汇总为界。缺少版本证据时标明未知。原始交付范围见 [v0.3.13 原稿](archive/releases/RELEASE-0.3.13.md)。
+以下状态沿用 [v0.3.13 验收版](archive/releases/RELEASE-0.3.13-acceptance.md) 截至 2026-12-10 的证据，R1、R2、CHAT-08 和 R3 均没有新增实机结论。首次列指可追溯的任务版本，较早的混合项目以 v0.3.13 首次按 T 编号汇总为界。缺少版本证据时标明未知。原始交付范围见 [v0.3.13 原稿](archive/releases/RELEASE-0.3.13.md)。
 
 | 编号与手册入口 | 首次 / 最近实机 | 继承状态 | 证据和仍需验证的范围 |
 |---|---|---|---|
