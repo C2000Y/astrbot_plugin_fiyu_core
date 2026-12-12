@@ -6,13 +6,13 @@ import unittest
 import test_turn_control
 
 
-def main():
+def main(classes=(test_turn_control.TurnTests, test_turn_control.RaceTests)):
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
     baseline = {}
     for _ in range(args.rounds):
-        for cls in (test_turn_control.TurnTests, test_turn_control.RaceTests):
+        for cls in classes:
             for name in unittest.defaultTestLoader.getTestCaseNames(cls):
                 case = cls(name)
                 result = unittest.TestResult()
