@@ -48,12 +48,13 @@ from .conversation_media import (ConversationMedia, RECENT_MEDIA_SECONDS,
                                  explicit_request, media_question, request_text)
 from .media_policy import media_target
 from .interaction import InteractionResponder, fallback_reply
-from .media_actions import MediaActions, MediaIntent, DEFINITIONS, media_intent, legacy_action
-from .attachments import current_task, wait_for_task, expire_attachments, session_assets
+from .media_actions import MediaActions, MediaIntent, media_intent, legacy_action
+from .attachments import current_task, expire_attachments, session_assets
 from .capabilities import CapabilityManager
 from .dependencies import DependencyManager
 from .tool_contracts import DeferredAction
 from .media_jobs import MediaJobs
+from .media_scheduler import MediaScheduler
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .web import WebService, WebTurn
@@ -126,6 +127,11 @@ class Engine:
         # Shared callbacks also used by the R2 decision replay.
         self._send = self.sender.send
         self._record_media_submission = ledger.media
+        self.media_scheduler = MediaScheduler(
+            self.media_jobs, spawn=self.spawn, send=self._send, record=self._record_media_submission,
+            on_observation=self._reply_from_observation,
+        )
+        self._schedule_media = self.media_scheduler.schedule
 
     def _get_dota(self):
         if self._dota is None:
@@ -1053,117 +1059,6 @@ class Engine:
                 return
             await self._respond(meta, state, batch, target, cfg, rows, people, direct)
 
-    def _bind_queued_attachment(self, state, target, task):
-        """Handle attachments received while an earlier model was planning.
-
-        The queued event is still the real adapter event. Do not replace a
-        different, more recent explicit request or another person's media.
-        """
-        matched=False
-        for item in state.pending:
-            if (item.row["uid"]!=target.row["uid"] or item.row["seq"]<=task.after_seq
-                    or item.denied or item.info["at_others"]):
-                continue
-            existing=item.info.get("media_intent") or MediaIntent()
-            if existing.inquiry or existing.kind and not existing.followup:
-                continue
-            supplied=(task.waiting_for=="reference" and bool(item.info["images"])
-                or task.waiting_for in ("audio","video") and any(
-                    k==task.waiting_for for k,_ in item.info.get("media",())))
-            if not supplied:
-                continue
-            item.row["directed"]=True
-            item.info["media_intent"]=MediaIntent(task.kind,followup=True,operation=task.operation)
-            item.info["pending_media_task"]=task
-            item.info["direct_reason"]="media_followup"
-            matched=True
-        if matched:
-            self.log.emit("MEDIA","attachment_matched",scope=target.row["scope"],task=task.kind,
-                          turn_id=target.row["seq"])
-        return matched
-
-    async def _schedule_media(self, action, meta, state, target, cfg, *, input_item=None, ordinary=False):
-        if interrupted(state) or target.row["seq"] <= state.media_cancelled_before.get(meta["uid"], 0):
-            return
-        pending = target.info.get("pending_media_task")
-        live_task = current_task(state, meta["uid"])
-        if pending and (not live_task or live_task.after_seq != pending.after_seq):
-            return
-        if live_task and live_task.after_seq > target.row["seq"]:
-            return
-        definition = DEFINITIONS.get(action.name)
-        kind = definition.kind if definition else DEFINITIONS[action.args["operation"]].kind
-        if not await self.media.authorized(kind, meta):
-            state.media_clarifications.pop(meta["uid"],None)
-            if not ordinary:
-                await self._send(meta, state, target, fallback_reply(cfg, "media_permission_denied"), cfg, False)
-            return
-        if action.name == "await_media":
-            definition = DEFINITIONS[action.args["operation"]]
-            task = wait_for_task(state, meta["uid"], cfg, kind=definition.kind, operation=definition.operation,
-                          request=request_text(target.info, cfg) or action.args["request_quote"],
-                          waiting_for=action.args["wait_for"], after_seq=target.row["seq"],
-                          content=action.args["content"],
-                          expected_count=action.args.get("expected_count", 1))
-            if self._bind_queued_attachment(state,target,task):
-                return
-            reason = {"reference": "image_input_missing", "audio": "media_input_missing",
-                      "video": "media_input_missing", "details": "edit_details" if definition.operation == "edit" else
-                      "draw_details" if definition.operation == "draw" else "media_details"}[action.args["wait_for"]]
-            notice = await self.interactions.render(meta, target.persona, reason, kind=definition.kind,
-                task=definition.feedback({"prompt": action.args["content"]}, inputs_ready=False))
-            await self._send(meta, state, target, notice, cfg, False, model_reply=True)
-            return
-        if definition.operation == "caption" and input_item is None:
-            input_item = self.conversation_media.related_audio(
-                state, target, kind, action.args.get("media_type", "auto"),
-                asset_id=action.args.get("asset_id", ""))
-            if input_item is None:
-                waiting = "audio" if kind == "stt" or action.args.get("media_type") == "audio" or (
-                    "视频" not in request_text(target.info, cfg) and any(
-                        word in request_text(target.info, cfg) for word in ("音频", "语音", "录音"))) else "video"
-                task = wait_for_task(state, meta["uid"], cfg, kind=kind, operation="caption",
-                              request=request_text(target.info, cfg), waiting_for=waiting,
-                              after_seq=target.row["seq"], content=action.args.get("question", ""))
-                if self._bind_queued_attachment(state,target,task):
-                    return
-                self.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task=kind,
-                              status=waiting, turn_id=target.row["seq"])
-                if not ordinary:
-                    notice = await self.interactions.render(meta, target.persona, "media_input_missing",
-                        kind=kind, task=definition.feedback(action.args, inputs_ready=False))
-                    await self._send(meta, state, target, notice, cfg, False, model_reply=True)
-                return
-        if action.name == "edit_image" and not self.conversation_media.related_pictures(
-                state, target, cfg, reference_ids=action.args.get("reference_ids")):
-            if not self.media.enabled("image", meta, cfg):
-                reason = "media_permission_denied"
-            else:
-                task = wait_for_task(state, meta["uid"], cfg, kind="image", operation="edit",
-                              request=request_text(target.info, cfg), waiting_for="reference",
-                              after_seq=target.row["seq"], content=action.args["prompt"])
-                if self._bind_queued_attachment(state,target,task):
-                    return
-                reason = "image_input_missing"
-                self.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task="image",
-                              status="reference", turn_id=target.row["seq"])
-            notice = await self.interactions.render(meta, target.persona, reason, kind="image",
-                task=DEFINITIONS[action.name].feedback(action.args, inputs_ready=False))
-            await self._send(meta, state, target, notice, cfg, False, model_reply=True)
-            return
-        on_obs = self._reply_from_observation if (
-            definition.kind == "omni" and action.args.get("detail") == "observe"
-        ) else None
-        job = self.media_jobs.schedule(action, meta, state, target, cfg, self.spawn,
-                                       self._send, self._record_media_submission,
-                                       input_item=input_item, ordinary=ordinary,
-                                       on_observation=on_obs)
-        if job:
-            state.media_clarifications.pop(meta["uid"], None)
-        elif not ordinary:
-            text = await self.interactions.render(meta, target.persona, "media_job_busy")
-            await self._send(meta, state, target, text, cfg, False, model_reply=True)
-
     async def _reply_from_observation(self, meta, state, target, item, observation, cfg, ordinary, interrupt):
         """AV-01: Hand an Omni media observation to the main chat model for a natural reply."""
         if interrupt.is_set() or cfg["access"]["mode"] != "active" or not allowed(meta, cfg):
@@ -1402,7 +1297,7 @@ class Engine:
             return
         waiting=current_task(state,meta["uid"])
         if (waiting and waiting.after_seq==target.row["seq"] and
-                self._bind_queued_attachment(state,target,waiting)):
+                self.media_scheduler.bind_queued_attachment(state, target, waiting)):
             return
         if (
             not direct
