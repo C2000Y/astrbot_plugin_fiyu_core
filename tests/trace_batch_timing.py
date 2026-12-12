@@ -65,9 +65,10 @@ class Timeline:
                 return result
             if name != "ingest":
                 return await store_call(db, name, *args, **kwargs)
-            self.mark("ingest_start")
+            self.mark("ingest_start", count_received=kwargs.get("count_received", False))
             result = await store_call(db, name, *args, **kwargs)
-            self.mark("ingest_end")
+            self.mark("ingest_end", received_committed=bool(
+                kwargs.get("count_received") and result and not result.get("blocked")))
             return result
 
         async def consume(engine, meta, state):
