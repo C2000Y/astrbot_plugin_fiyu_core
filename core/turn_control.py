@@ -31,6 +31,7 @@ class IngressReceipt:
     """One live ingress. Only the scalar sequence crosses the SQLite thread boundary."""
     uid: str
     sequence: Future[int] = field(default_factory=Future)
+    instruction: str = ""
     stopped_parent: int = 0
 
 
@@ -60,8 +61,8 @@ def interrupted(state: SessionState) -> bool:
     return bool(state.turn and state.turn.event.is_set())
 
 
-def _instruction(row: dict, cfg: dict) -> str:
-    text = str(row["text"]).strip()
+def instruction_for(text: str, cfg: dict) -> str:
+    text = str(text).strip()
     for name in sorted(cfg["persona"]["names"], key=len, reverse=True):
         if text.startswith(name):
             text = text[len(name):].lstrip(" ，,：:、")
@@ -72,11 +73,17 @@ def _instruction(row: dict, cfg: dict) -> str:
     return "supplement" if _SUPPLEMENT.match(text) else ""
 
 
-def stopped_supplement(item: IngressReceipt, pending: Pending, cfg: dict) -> bool:
-    """A later turn may already own state.turn when this receipt returns."""
-    if not item.stopped_parent or pending.denied:
-        return False
-    return _instruction(pending.row, cfg) == "supplement"
+def _claim_stops(state: SessionState, turn: TurnControl, seq: int) -> int:
+    """Bind committed stops to this turn before another turn can receive them."""
+    for receipt in state.inflight:
+        if (receipt.uid != turn.uid or receipt.instruction != "stop"
+                or receipt.stopped_parent or not receipt.sequence.done()):
+            continue
+        number = receipt.sequence.result()
+        if number > turn.seq:
+            seq = min(seq, number)
+            receipt.stopped_parent = turn.seq
+    return seq
 
 
 def _stop(state: SessionState, turn: TurnControl, seq: int, cfg: dict) -> None:
@@ -84,15 +91,23 @@ def _stop(state: SessionState, turn: TurnControl, seq: int, cfg: dict) -> None:
     turn.event.set()
     if turn.stop_seq:
         return
+
+    # Decide the boundary before discarding anything. A committed stop can
+    # be waiting on either side of admission while the decision model runs.
+    seq = _claim_stops(state, turn, seq)
+    for item in state.pending:
+        row = item.row
+        if (turn.seq < row["seq"] < seq and row["uid"] == turn.uid and not item.denied
+                and instruction_for(row["text"], cfg) == "stop"):
+            seq = row["seq"]
     turn.stop_seq = seq
     if turn.replan_depth:
         return
 
-    # An ingress may still be awaiting the committed row or preparing attachments.
-    # Keep the association on that ingress only, independent of subsequent turns.
     for receipt in state.inflight:
-        if (receipt.uid == turn.uid and receipt.sequence.done()
-                and turn.seq < receipt.sequence.result() < seq and not receipt.stopped_parent):
+        if (receipt.uid == turn.uid and receipt.instruction == "supplement"
+                and not receipt.stopped_parent and receipt.sequence.done()
+                and turn.seq < receipt.sequence.result() < seq):
             receipt.stopped_parent = turn.seq
 
     kept = deque()
@@ -107,7 +122,7 @@ def _stop(state: SessionState, turn: TurnControl, seq: int, cfg: dict) -> None:
             if item.info.get("_web_turn") is turn.web_turn:
                 item.info.pop("_web_turn", None)
         elif (turn.seq < row["seq"] < seq and row["uid"] == turn.uid and not item.denied
-              and cfg["interrupt"]["supplement_enabled"] and _instruction(row, cfg) == "supplement"):
+              and cfg["interrupt"]["supplement_enabled"] and instruction_for(row["text"], cfg) == "supplement"):
             # The decision-time queue snapshot can contain the stop before its supplement.
             continue
         kept.append(item)
@@ -122,7 +137,7 @@ def interrupt(state: SessionState, pending: Pending, cfg: dict, log: DailyLog) -
             or row["uid"] != turn.uid or row["seq"] <= turn.seq):
         return ""
 
-    instruction = _instruction(row, cfg)
+    instruction = instruction_for(row["text"], cfg)
     if instruction == "stop":
         _stop(state, turn, row["seq"], cfg)
         log.emit("INTERRUPT", "explicit_stop", scope=row["scope"], turn_id=row["seq"],
@@ -160,6 +175,9 @@ def active_turn(state: SessionState, batch: Sequence[Pending], target: Pending,
         yield turn
     finally:
         if state.turn is turn:
+            # Repeats can also commit while the interrupted model is winding down.
+            if turn.stop_seq:
+                _claim_stops(state, turn, turn.stop_seq)
             state.turn = None
 
 

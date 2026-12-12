@@ -10,7 +10,7 @@ from test_turn_control import Gate, TurnFixture
 from test_v0314_decisions import judgment
 
 
-class LateSupplementTests(TurnFixture):
+class LateSupplementFixture(TurnFixture):
     def setUp(self):
         super().setUp()
         self.model = Gate()
@@ -79,6 +79,8 @@ class LateSupplementTests(TurnFixture):
         for state in self.engine.states.values():
             self.assertFalse(getattr(state, "inflight", ()))
 
+
+class LateSupplementTests(LateSupplementFixture):
     async def test_normal_order(self):
         await self.start()
         await self.engine.on_event(event("b", "补充一下，是新版", direct=True))

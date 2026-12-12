@@ -18,7 +18,7 @@ from .config import ConfigStore
 from .clock import clock_scope, engine_clock
 from .balance_service import BalanceService
 from .decision import DECISION_SYSTEM, parse_judgment
-from .diagnostics import TurnTrace, emit_ingress, trace_turn, traced_call
+from .diagnostics import TurnTrace, trace_turn, traced_call
 from .dota import DotaService
 from .opendota_quota import request_scope
 from .ingress import MessageIngress
@@ -34,7 +34,7 @@ from .routing import ToolPlan
 from .session_config import effective_config
 # Keep the original core.engine imports available to callers.
 from .session_state import Pending, SessionState, TurnControl
-from .turn_control import active_turn, interrupt, interrupted, stopped_supplement, track_ingress
+from .turn_control import active_turn, interrupt, interrupted, track_ingress
 from .presets import PresetStore
 from .usage_view import today_models, today_media
 from .store import Store
@@ -275,24 +275,20 @@ class Engine:
                 capture.close()
                 raise
 
-        track = active and cfg["interrupt"]["enabled"] and cfg["interrupt"]["supplement_enabled"]
+        track = active and cfg["interrupt"]["enabled"]
         with track_ingress(state, info["uid"], track) as receipt:
             stored = await self.ingress.ingest(
                 meta, state, cfg, info, person, active=active, incoming=incoming,
-                sequence=receipt.sequence if receipt else None,
+                receipt=receipt,
             )
             if stored is None:
                 return
             with trace_turn(TurnTrace(stored.row["seq"], meta["kind"] == "group")):
                 pending = await self.ingress.prepare(
                     stored, event, info, persona, meta, state, cfg,
-                    active=active, incoming=incoming, archive=archive,
+                    active=active, incoming=incoming, archive=archive, receipt=receipt,
                 )
                 if pending is None:
-                    return
-                if receipt and stopped_supplement(receipt, pending, cfg):
-                    emit_ingress(self.log, "INTERRUPT", "late_supplement_stopped", scope=scope,
-                                 turn_id=stored.row["seq"], related_turn_id=receipt.stopped_parent)
                     return
                 self._enqueue(meta, state, pending, cfg, active)
 
