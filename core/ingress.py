@@ -320,9 +320,18 @@ class MessageIngress:
     def _update_waiting(self, meta, state, cfg, pending, active, directed):
         scope = meta["scope"]
         row, info, denied = pending.row, pending.info, pending.denied
+        if row["seq"] <= state.media_cancelled_before.get(row["uid"], 0):
+            return
         if active and directed and not denied and not info["at_others"]:
             intent = info.get("media_intent") or MediaIntent()
             prior_task = info.get("pending_media_task")
+            if prior_task:
+                # The lookup preceded SQLite and indexing. Only the same live request
+                # can still accept this upload, possibly with more parts collected.
+                live = current_task(state, row["uid"])
+                if not live or live.after_seq != prior_task.after_seq:
+                    return
+                prior_task = info["pending_media_task"] = live
             # Collect multi-turn sequential mobile uploads when waiting for >1 reference image.
             if (prior_task and prior_task.waiting_for == "reference"
                     and prior_task.expected_count > 1 and info["images"]):
@@ -358,8 +367,15 @@ class MessageIngress:
                                   turn_id=row["seq"], count=task.expected_count)
         cancelling = CANCEL_MEDIA.fullmatch(request_text(info, cfg))
         if active and not denied and not info["at_others"] and cancelling:
-            waiting = state.media_clarifications.pop(info["uid"], None)
-            state.media_cancelled_before[info["uid"]] = row["seq"]
+            uid = info["uid"]
+            waiting = state.media_clarifications.get(uid)
+            if waiting and waiting.after_seq >= row["seq"]:
+                waiting = None
+            if waiting:
+                state.media_clarifications.pop(uid)
+            state.media_cancelled_before[uid] = max(
+                state.media_cancelled_before.get(uid, 0), row["seq"],
+            )
             while len(state.media_cancelled_before) > 80:
                 state.media_cancelled_before.pop(next(iter(state.media_cancelled_before)))
             if waiting:

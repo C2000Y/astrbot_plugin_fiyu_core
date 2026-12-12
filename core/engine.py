@@ -305,8 +305,7 @@ class Engine:
         # No await between interruption, queue admission and claiming the worker.
         scope, info = meta["scope"], pending.info
         if active and not pending.denied and not info["at_others"] and self.media_jobs.cancel(
-                scope, info["uid"], request_text(info, cfg)):
-            state.media_clarifications.pop(info["uid"], None)
+                scope, info["uid"], request_text(info, cfg), seq=pending.row["seq"]):
             interrupt(state, pending, cfg, self.log)
             return
         if active and interrupt(state, pending, cfg, self.log) == "stop":

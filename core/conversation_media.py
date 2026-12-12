@@ -216,7 +216,7 @@ class ConversationMedia:
 
                     reserve = prepared.seconds if kind == "stt" else settings["max_units"]
                     answer = await self.meter.run(kind, meta, reserve, analyze, before=before,
-                                                  expected=settings, backend=backend)
+                                                  expected=settings, backend=backend, interruption=interrupt)
                 answer = plain_reply_text(clean(answer, 4000))
                 if not answer or contains_dsml(answer):
                     raise ModelFailure("invalid_response")
@@ -333,19 +333,21 @@ class ConversationMedia:
         settings = self.config.snapshot()["media"]["image"]
         model, api = self.api("image", settings["provider"], meta)
 
-        async def generate(live):
-            if references:
-                profiles = await self.store.call("scope_people", meta["scope"])
-                blocked = {person["uid"] for person in profiles if person["blocked"]}
-                blocked.update(self.config.snapshot()["access"]["blocked_users"])
-                if any(source in blocked for source, _ in references):
-                    raise ModelFailure("provider_unavailable")
-            if interruption.is_set():
+        async def check_sources():
+            profiles = await self.store.call("scope_people", meta["scope"])
+            blocked = {person["uid"] for person in profiles if person["blocked"]}
+            blocked.update(self.config.snapshot()["access"]["blocked_users"])
+            if any(source in blocked for source, _ in references):
                 raise ModelFailure("provider_unavailable")
+
+        async def generate(live):
             return await api.draw(model, prompt, count, live["size"],
                                          [file for _, file in references])
 
-        generated = await interruptible(self.meter.run("image", meta, count, generate, before=before, expected=settings), interruption)
+        generated = await interruptible(self.meter.run(
+            "image", meta, count, generate, before=before, expected=settings,
+            interruption=interruption, preflight=check_sources if references else None,
+        ), interruption)
         if not generated:
             return Delivery()
         return await self.deliver("image", meta, target, generated, interruption)
@@ -385,7 +387,7 @@ class ConversationMedia:
 
         units = speech_characters(text) if direct else len(text)
         audio = await interruptible(self.meter.run("tts", meta, units, synthesize,
-            expected=settings, backend="native" if direct else "astrbot"), interruption)
+            expected=settings, backend="native" if direct else "astrbot", interruption=interruption), interruption)
         if audio is None:
             return Delivery()
         return await self.deliver("tts", meta, target, [audio], interruption)
@@ -404,11 +406,20 @@ class ConversationMedia:
                              else (item[0], ".wav" if item[1] == "audio/wav" else ".mp3"))
                 path = Path(directory) / (str(index) + ext)
                 path.write_bytes(data)
-                attempted = True
-                self.log.emit("MEDIA", "adapter_submit", scope=meta["scope"], task=kind,
-                              job=meta.get("job", ""), stage="deliver", count=index+1)
+
+                async def submit():
+                    nonlocal attempted
+                    if interruption.is_set() or not self.meter.enabled(kind, meta, self.config.snapshot()):
+                        return None
+                    attempted = True
+                    self.log.emit("MEDIA", "adapter_submit", scope=meta["scope"], task=kind,
+                                  job=meta.get("job", ""), stage="deliver", count=index+1)
+                    return bool(await self.host.send_media(target.event, format_hint, str(path)))
+
                 try:
-                    ok = await asyncio.wait_for(self.host.send_media(target.event, format_hint, str(path)), timeout=20)
+                    ok = await asyncio.wait_for(submit(), timeout=20)
+                    if ok is None:
+                        break
                 except Exception as exc:
                     self.log.emit("MEDIA", "submission_unknown", "WARNING", scope=meta["scope"],
                                   task=kind, job=meta.get("job", ""), **_model_failure(exc).log_fields())

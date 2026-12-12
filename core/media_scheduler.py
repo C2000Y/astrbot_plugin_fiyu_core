@@ -54,6 +54,21 @@ class MediaScheduler:
                                task=task.kind, turn_id=target.row["seq"])
         return matched
 
+    @staticmethod
+    def _valid(state, uid, target, turn, waiting):
+        # Neither a released turn nor a newer upload may be claimed by a stale await.
+        return (
+            state.turn is turn and not interrupted(state)
+            and target.row["seq"] > state.media_cancelled_before.get(uid, 0)
+            and current_task(state, uid) is waiting
+        )
+
+    async def _notice(self, meta, state, target, cfg, reason, waiting, **kwargs):
+        turn = state.turn
+        notice = await self.jobs.interactions.render(meta, target.persona, reason, **kwargs)
+        if self._valid(state, meta["uid"], target, turn, waiting):
+            await self.send(meta, state, target, notice, cfg, False, model_reply=True)
+
     async def _await_media(self, args, meta, state, target, cfg):
         definition = DEFINITIONS[args["operation"]]
         task = wait_for_task(
@@ -71,11 +86,10 @@ class MediaScheduler:
             "video": "media_input_missing",
             "details": details.get(definition.operation, "media_details"),
         }[args["wait_for"]]
-        notice = await self.jobs.interactions.render(
-            meta, target.persona, reason, kind=definition.kind,
+        await self._notice(
+            meta, state, target, cfg, reason, task, kind=definition.kind,
             task=definition.feedback({"prompt": args["content"]}, inputs_ready=False),
         )
-        await self.send(meta, state, target, notice, cfg, False, model_reply=True)
 
     async def _await_recording(self, definition, args, meta, state, target, cfg, ordinary):
         kind = definition.kind
@@ -93,11 +107,10 @@ class MediaScheduler:
         self.jobs.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task=kind,
                            status=waiting, turn_id=target.row["seq"])
         if not ordinary:
-            notice = await self.jobs.interactions.render(
-                meta, target.persona, "media_input_missing", kind=kind,
+            await self._notice(
+                meta, state, target, cfg, "media_input_missing", task, kind=kind,
                 task=definition.feedback(args, inputs_ready=False),
             )
-            await self.send(meta, state, target, notice, cfg, False, model_reply=True)
 
     async def _await_reference(self, action, meta, state, target, cfg):
         if not self.jobs.meter.enabled("image", meta, cfg):
@@ -113,11 +126,10 @@ class MediaScheduler:
             reason = "image_input_missing"
             self.jobs.log.emit("MEDIA", "awaiting_input", scope=meta["scope"], task="image",
                                status="reference", turn_id=target.row["seq"])
-        notice = await self.jobs.interactions.render(
-            meta, target.persona, reason, kind="image",
+        await self._notice(
+            meta, state, target, cfg, reason, current_task(state, meta["uid"]), kind="image",
             task=DEFINITIONS[action.name].feedback(action.args, inputs_ready=False),
         )
-        await self.send(meta, state, target, notice, cfg, False, model_reply=True)
 
     async def schedule(
         self, action: DeferredAction, meta: dict, state: SessionState, target: Pending, cfg: dict,
@@ -133,7 +145,17 @@ class MediaScheduler:
             return
         definition = DEFINITIONS.get(action.name)
         kind = definition.kind if definition else DEFINITIONS[action.args["operation"]].kind
-        if not await self.jobs.meter.authorized(kind, meta):
+        turn = state.turn
+        authorized = await self.jobs.meter.authorized(kind, meta)
+        if not self._valid(state, meta["uid"], target, turn, live_task):
+            return
+        if authorized:
+            # The previous lookup may have completed before a concurrent block.
+            person = await self.jobs.meter.store.call("person", meta["scope"], meta["uid"])
+            if not self._valid(state, meta["uid"], target, turn, live_task):
+                return
+            authorized = not (person and person["blocked"])
+        if not authorized or not self.jobs.meter.enabled(kind, meta, self.jobs.config.snapshot()):
             state.media_clarifications.pop(meta["uid"], None)
             if not ordinary:
                 await self.send(meta, state, target, fallback_reply(cfg, "media_permission_denied"), cfg, False)
@@ -163,5 +185,4 @@ class MediaScheduler:
         if job:
             state.media_clarifications.pop(meta["uid"], None)
         elif not ordinary:
-            text = await self.jobs.interactions.render(meta, target.persona, "media_job_busy")
-            await self.send(meta, state, target, text, cfg, False, model_reply=True)
+            await self._notice(meta, state, target, cfg, "media_job_busy", live_task)

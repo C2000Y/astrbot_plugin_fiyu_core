@@ -176,7 +176,13 @@ class MediaGateway:
             self.inflight -= 1
             self.condition.notify_all()
 
-    async def run(self, kind, meta, reserve, operation, *, before=None, expected=None, backend=None):
+    async def run(self, kind, meta, reserve, operation, *, before=None, expected=None,
+                  backend=None, interruption: asyncio.Event | None = None, preflight=None):
+        def check_cancelled():
+            if interruption is not None and interruption.is_set():
+                raise asyncio.CancelledError
+
+        check_cancelled()
         job = meta.get("job", "")
         try:
             await self._acquire()
@@ -192,6 +198,7 @@ class MediaGateway:
         try:
             if not await self.authorized(kind, meta):
                 raise ModelFailure("media_permission_denied")
+            check_cancelled()
             cfg = self.config.snapshot()
             settings = cfg["media"][kind]
             if not self.enabled(kind, meta, cfg):
@@ -220,19 +227,34 @@ class MediaGateway:
                 if not await self.authorized(kind, meta) or settings != self.config.snapshot()["media"][kind]:
                     outcome = "cancelled"
                     raise ModelFailure("media_permission_denied")
+                check_cancelled()
                 if before:
                     await before()
                 if not await self.authorized(kind, meta) or settings != self.config.snapshot()["media"][kind]:
                     outcome = "cancelled"
                     raise ModelFailure("media_permission_denied")
-                entered = True
-                self.log.emit("MEDIA", "provider_call", scope=meta["scope"], task=kind, job=job,
-                              provider=provider, backend=backend, stage="submit")
-                marker = _receipt.set(receipt)
-                try:
-                    result = await asyncio.wait_for(operation(settings), timeout=settings["timeout_seconds"])
-                finally:
-                    _receipt.reset(marker)
+
+                async def submit():
+                    # wait_for schedules a child. Cancellation can win before its
+                    # first step or while edit references are being rechecked.
+                    nonlocal entered
+                    check_cancelled()
+                    if preflight:
+                        await preflight()
+                    check_cancelled()
+                    live = self.config.snapshot()
+                    if settings != live["media"][kind] or not self.enabled(kind, meta, live):
+                        raise ModelFailure("media_permission_denied")
+                    entered = True
+                    self.log.emit("MEDIA", "provider_call", scope=meta["scope"], task=kind,
+                                  job=job, provider=provider, backend=backend, stage="submit")
+                    marker = _receipt.set(receipt)
+                    try:
+                        return await operation(settings)
+                    finally:
+                        _receipt.reset(marker)
+
+                result = await asyncio.wait_for(submit(), timeout=settings["timeout_seconds"])
                 if not isinstance(result, MeteredResult) or type(result.units) is not int or result.units < 0:
                     raise ModelFailure("invalid_response")
                 actual, estimated, outcome = result.units, result.estimated, "success"
