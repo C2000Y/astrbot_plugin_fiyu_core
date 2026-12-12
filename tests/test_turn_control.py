@@ -26,7 +26,7 @@ class Gate:
         await asyncio.wait_for(self.started.wait(), 5)
 
 
-class TurnTests(unittest.IsolatedAsyncioTestCase):
+class TurnFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -125,6 +125,8 @@ class TurnTests(unittest.IsolatedAsyncioTestCase):
                              sent=[(e.info["ext_id"], t) for e, t in self.host.sent],
                              counts=counts, usage=usage, states=states, remaining=len(engine.tasks))
 
+
+class TurnTests(TurnFixture):
     async def test_stop_queued_during_decision(self):
         gate = Gate()
         self.hold(self.engine, "_decide", gate)
