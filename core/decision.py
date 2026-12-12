@@ -6,7 +6,6 @@ from collections import deque
 from dataclasses import dataclass, field
 from math import exp
 
-from .telemetry import ModelFailure
 from .util import entity_key, json_value, number
 
 
@@ -36,6 +35,9 @@ class Judgment:
 
 
 def parse_judgment(text, offered_targets, threshold):
+    # Sampling and policy tests can use the value types without loading the model gateway.
+    from .telemetry import ModelFailure
+
     try:
         value = json_value(text)
     except (ValueError, RecursionError):

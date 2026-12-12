@@ -11,7 +11,10 @@ flowchart TD
     C --> D["AstrHost 读取适配器字段"]
     D --> E["会话授权、入库和队列"]
     E --> S["session_state.py · 各 scope 的 SessionState"]
-    S --> F["合批、寻址与接话决策"]
+    S --> F["Engine 合批、寻址与读空气调度"]
+    F --> AA["reply_policy.py · 限频、候选和关注窗口"]
+    AA --> AB["decision.py · 信号、流量与判断结果类型"]
+    F -->|校验模型输出| AB
     F --> G["回复与工具调度"]
     G --> H["公开查询、知识库与 Dota"]
     G --> I["记忆与认知"]
@@ -61,7 +64,8 @@ flowchart TD
 | 消息没有到达、命令被接管 | 仓库根目录 host.py、main.py，engine.py 的 on_event | access.py、mentions.py、groups.py |
 | 合批队列、轮次事件、会话状态 | [session_state.py](../core/session_state.py) 的 Pending、TurnControl、SessionState | engine.py 的 _accept_message、_worker、_interrupt、_recycle_sessions |
 | 周期任务、清理和停机 | [maintenance.py](../core/maintenance.py) 的三个循环和 maintain | engine.py 的 start、spawn、start_action、stop，stickers.py 的 loop |
-| 不接话、重复接话、打断 | engine.py 的 _worker、_handle_batch、_decide、_limits、_send | decision.py、interaction.py、personality.py |
+| 沉默、候选、普通间隔、关注与冷却 | [reply_policy.py](../core/reply_policy.py) 的 batch_filter、reply_limit、select_candidate、update_attention | decision.py、personality.py，engine.py 的 _handle_batch、_decide |
+| 重复接话、打断和提交 | engine.py 的 _worker、_interrupt、_send、_record_media_submission | reply_policy.py 的 record_submission、interaction.py |
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
 | 装备、胜率、比赛样本 | dota_query.py、dota.py、dota_public.py、dota_matches.py | dota_items.py、dota_details.py、dota_knowledge.py、opendota_quota.py |
@@ -85,29 +89,35 @@ flowchart TD
     G --> H["Pending 进入 SessionState 队列，按会话短时合批并读取上下文"]
     H --> I{"拒绝或专用转达分支？"}
     I -->|是| J["按权限和限频单独处理"]
-    I -->|否| K["限频、时效检查与视觉观察"]
-    K --> L{"直接请求或补充重排？"}
+    I -->|否| K{"batch_filter 初检通过？"}
+    K -->|否| P["本批不发送"]
+    K -->|是| K1["Engine 视觉观察"]
+    K1 --> L{"select_candidate 命中直接请求或补充重排？"}
     L -->|是| M["选择请求目标"]
-    L -->|否| N["点名、关注窗口或普通抽样"]
-    N --> O["通过筛选后读空气"]
+    L -->|否| N{"关注、点名或普通抽样通过？"}
+    N -->|否| P
+    N -->|是| O["过滤可见目标，Engine 读空气并校验结果"]
     O -->|选中| M
-    O -->|沉默| P["本批不发送"]
-    M --> Q{"active 且目标复核通过？"}
+    O -->|沉默或失败| P
+    M --> Q{"active 且 batch_filter 按目标复检通过？"}
     Q -->|否| P
     Q -->|是| R{"专用媒体或固定回复？"}
     R -->|是| S["澄清、调度媒体或直接回应"]
     R -->|否| T["规则与可选辅助查询，主模型及工具"]
     T --> U["逐段检查打断并提交"]
+    U -->|有提交且非等待提示| X["update_attention → 续聊计数落库 → record_submission"]
     U -->|完整且选中表情| V["复核并提交表情"]
     U -->|停止或补充| W["取消未发段，补充最多重排一次"]
 ```
 
 - **入站。** receive 由宿主事件过滤器调用。on_event 先检查运行状态，随后调用 AstrHost.info。会话未纳管直接返回。active 在命令让行和 AI 开关判断后调用 consume，随后仍可能因自身消息、屏蔽、空内容或重复记录退出。observe 保留原链路，可产生判断开销，在回复前退出。
 - **授权。** [access.py](../core/access.py) 区分 session_managed、allowed 与 trusted_features。群按允许列表中的群标识或 UMO 匹配，也可显式允许全部群。私聊要开启 private_enabled，并满足 private_open 或白名单。开放私聊访客不能由此获得可信功能。微信只允许私聊。身份绑定也不会扩大平台准入。
-- **寻址。** 私聊和对机器人的直接请求优先。点名由 decision.name_mode 等设置决定是否强制指向；第三方 @ 不能仅靠出现机器人名字变为直接请求。未确认的引用需要匹配历史。_solicited 还检查补充深度、读空气给出的意图与称呼位置。
+- **寻址。** 私聊和对机器人的直接请求优先。点名由 decision.name_mode 等设置决定是否强制指向；第三方 @ 不能仅靠出现机器人名字变为直接请求。未确认的引用需要匹配历史。reply_policy.solicited 还检查补充深度、读空气给出的意图与称呼位置。
 - **合批。** 每个 scope 有独立的 SessionState。Pending 保存单条消息与其视觉和追踪信息，TurnControl 记录进行中的轮次和打断事件。类型由 session_state.py 定义，仍可从 core.engine 导入。_worker 依据最后到达时间、首条等待上限和 max_batch_messages 取队列，按数据库 seq 排序。关注期采用较长的合并等待且总等待上限为 6 秒。批尾确定追踪轮次，真正回答的消息可以更早。专用拒绝与转达在通用决策之前处理。
-- **决策。** _handle_batch 先按可能的直接请求做初检。_decide 优先选直接请求中的靠后非戳一戳消息。点名与关注续聊走候选判断，普通消息还受动态采样、冷却和过期条件影响。[decision.py](../core/decision.py) 解析目标、意图及 query_signal。选中后重新检查模式和限频。
-- **三个独立限制。** 每分钟总上限也约束直接请求。普通接话检查关注期结束冷却、滑动窗口主动密度和普通间隔。当前 ordinary_gap 比较 state.last_reply 与 unsolicited_gap_seconds。成功提交的非等待提示文本会更新 last_reply，只有普通回复追加 unsolicited。媒体提交也有独立的 last_reply 写入点。直接应答因而会影响下一次普通接话。关注期内的普通续聊计数不会不断延长同一窗口。
+- **初检与复检。** Engine._handle_batch 在观察前调用 [batch_filter](../core/reply_policy.py)，批内有可能的直接请求或智能点名时先按直接请求检查。active 模式选中目标后用该消息的真实指向和意图复检。两次均先做限频，再对普通消息检查批尾时效。视觉观察和读空气可能耗时，普通抽样在选候选和判断视觉返回后还会检查过期。
+- **决策优先级。** select_candidate 从直接请求与补充中选最后一条非戳一戳消息，全是戳一戳则选最后一条。其余情况先看智能点名能否通过读空气开关，再按全群关注、智能点名、普通抽样的顺序决定入口。仅普通抽样消耗一次随机数，先考虑精力与兴趣，再按开关使用 DecisionTraffic 计算实际概率。窗口和时效用时间戳，动态流量和私聊请求限频用单调时钟。
+- **模型边界。** 策略返回 DecisionPlan，直接选中或本地过滤时无需读空气。其余情况由 Engine._decide 构造可见历史，按 visible_targets 限定本轮编号。单靠点名进入时排除指向第三方的消息。Engine 负责视觉、模型、用量和异常处理，[decision.py](../core/decision.py) 校验输出，resolve_judgment 只对选中消息绑定意图和 query_signal。第三方消息的 requested 降为 joining。
+- **限频与关注。** 私聊请求队列满 60 秒即淘汰，回复历史超过 60 秒才淘汰。每分钟总上限也约束直接请求。普通接话检查关注期结束冷却、滑动窗口主动密度和普通间隔。当前 ordinary_gap 比较 state.last_reply 与 unsolicited_gap_seconds。成功提交的非等待提示文本会更新 last_reply，只有普通回复追加 unsolicited。媒体提交也有独立的 last_reply 写入点。直接应答因而会影响下一次普通接话。关注期内的普通续聊计数不会不断延长同一窗口。文本提交后 update_attention 先更新窗口或计数，如需写入续聊事件，Engine 等待写入后才调用 record_submission。媒体提交只走后者。
 - **发送。** _respond 可提前处理取消、收集参考图、显式媒体动作和澄清。主回复可能返回 DeferredAction。普通文本经过滤、表情选择提取后分段提交；只记录实际被接受的部分。_interrupt 仅接受同一轮发起人的后续有效指令，补充沿用原查询状态。已提交段无法通过取消未发段收回。适配器接受与用户实际收到是两项证据。
 
 ## 3. 查询、工具与模型

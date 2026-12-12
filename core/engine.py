@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .. import __version__
+from . import reply_policy
 from .access import allowed, private_whitelisted, session_managed, trusted_features
 from .cognition import CognitionService
 from .config import ConfigStore
@@ -271,13 +272,10 @@ class Engine:
             account = global_id(info["platform"], info["platform_id"], info["uid"])
             key = await self.store.call("canonical_id", account)
             queue = self.private_rate.setdefault(key, deque())
-            tick = time.monotonic()
-            while queue and tick - queue[0] >= 60:
-                queue.popleft()
-            if len(queue) >= cfg["access"]["private_requests_per_minute"]:
-                self.log.emit("DECISION","private_rate_limit",scope=scope,status="local_skip")
+            limit = cfg["access"]["private_requests_per_minute"]
+            if not reply_policy.admit_private_request(queue, limit, time.monotonic()):
+                self.log.emit("DECISION", "private_rate_limit", scope=scope, status="local_skip")
                 return
-            queue.append(tick)
         if not info["directed"] and info.get("unverified_quotes"):
             # The official adapter may deliver the quoted text without an author ID.
             # Only infer a reply when a recent, unambiguous text matches our own submitted message.
@@ -359,7 +357,7 @@ class Engine:
             cfg["memory"]["enabled"]
             and cfg["memory"]["explicit_immediate"]
             and (info["kind"] == "group" or cfg["memory"]["capture_private"] and private_whitelisted(info,cfg))
-            and (directed or (name_hit and not info["at_others"] and self._vocative(info, cfg)))
+            and (directed or (name_hit and not info["at_others"] and reply_policy.vocative(info, cfg)))
             and REMEMBER_RE.search(info["original"])
         )
         capt = (
@@ -637,67 +635,8 @@ class Engine:
     def _interrupted(state):
         return bool(state.turn and state.turn.event.is_set())
 
-    @staticmethod
-    def _attention_cooldown(state, cfg, t=None):
-        d=cfg["decision"]
-        t=now() if t is None else t
-        if d["continuation_seconds"] and state.attention_until and t>=state.attention_until:
-            return max(0, state.attention_until+d.get("attention_cooldown_seconds",20)-t)
-        return 0
-
-    def _limits(self, state, cfg, direct):
-        d = cfg["decision"]
-        t = now()
-        while state.replies and t - state.replies[0] > 60:
-            state.replies.popleft()
-        while (
-            state.unsolicited
-            and t - state.unsolicited[0] > d["unsolicited_window_seconds"]
-        ):
-            state.unsolicited.popleft()
-        if len(state.replies) >= d["max_replies_per_minute"]:
-            return "hard_rate_limit"
-        if not direct:
-            if self._attention_cooldown(state,cfg,t):
-                return "attention_cooldown"
-            if len(state.unsolicited) >= d["max_unsolicited_replies"]:
-                return "ordinary_density_limit"
-            if t - state.last_reply < d["unsolicited_gap_seconds"]:
-                return "ordinary_gap"
-        return ""
-
-    @staticmethod
-    def _continuation(state, cfg, pending):
-        return bool(
-            cfg["decision"]["continuation_seconds"] > 0
-            and now() < state.attention_until
-        )
-
-    @staticmethod
-    def _vocative(info, cfg):
-        """Compatibility for older judge responses without an intent field.
-
-        This is only an addressing hint, never a platform identity inference.
-        """
-        text = str(info.get("original") or "")
-        return any(re.search(re.escape(name) + r"(?:[，,：:、\s]+|(?:你|请|帮我|怎么|如何|能不能|查一下|说说|在吗|记住|记得|记一下))", text)
-                   for name in cfg["persona"]["names"] if name)
-
-    @staticmethod
-    def _name_candidate(cfg, pending):
-        return bool(not pending.info["at_others"] and pending.info["name_hit"]
-                    and cfg["decision"]["name_mode"] == "smart")
-
-    def _solicited(self, state, cfg, pending):
-        return bool(
-            pending.row["directed"]
-            or pending.replan_depth
-            or (
-                self._name_candidate(cfg, pending)
-                and (pending.info.get("reply_intent") == "requested"
-                     or (not pending.info.get("reply_intent") and self._vocative(pending.info, cfg)))
-            )
-        )
+    # Preserve the original cooldown lookup used by existing integrations and tests.
+    _attention_cooldown = staticmethod(reply_policy.attention_cooldown)
 
     @staticmethod
     def _media_solicited(meta, target, direct):
@@ -720,49 +659,21 @@ class Engine:
 
     async def _decide(self, meta, state, batch, cfg, rows, people=None):
         d = cfg["decision"]
-        direct = [p for p in batch if p.row["directed"] or p.replan_depth]
-        if direct:
-            selected = next(
-                (p for p in reversed(direct) if not p.info["poke"]), direct[-1]
+        plan = reply_policy.select_candidate(
+            state, batch, cfg, kind=meta["kind"], people=people,
+            draw=self.rng.random, monotonic=time.monotonic, clock=now,
+        )
+        activity = plan.activity
+        if activity:
+            self.log.emit(
+                "DECISION", "dynamic_sampling", "DEBUG", scope=meta["scope"],
+                status=activity.activity, probability=round(activity.probability, 4),
+                short_rate=round(activity.short_rate, 2), rolling_rate=round(activity.rolling_rate, 2),
+                speakers=activity.speakers, sampled=plan.mode == "sampled",
             )
-            return selected, ("supplement" if selected.replan_depth else selected.info["direct_reason"])
-        candidates = list(batch)
-        named = [p for p in candidates if self._name_candidate(cfg, p)]
-        continuation = any(self._continuation(state, cfg, p) for p in candidates)
-        if not named and not d["enabled"]:
-            return None, "read_air_disabled"
-        ordinary = not named and not continuation
-        if ordinary:
-            if self._attention_cooldown(state,cfg):
-                return None, "attention_cooldown"
-            if now() - batch[-1].row["ts"] > d["stale_seconds"]:
-                return None, "stale_batch"
-            if not any(has_signal(p.row) for p in candidates):
-                return None, "empty_chatter"
-            probability = d["ordinary_check_probability"]
-            social = cfg["social"]
-            if 0 < probability < 1 and social["enabled"] and social["energy_enabled"]:
-                energy = energy_value(state, social)
-                boost = 0.12 if interested(social, " ".join(p.row["text"] for p in candidates)) else 0
-                probability *= min(1.0, 0.65 + energy * 0.5 + boost)
-            activity = None
-            if meta["kind"] == "group" and d["dynamic_enabled"]:
-                excluded = set(cfg["access"]["blocked_users"])
-                excluded.update(p["uid"] for p in people or () if p["blocked"])
-                activity = state.traffic.sample(d, probability, time.monotonic(), excluded)
-                probability = activity.probability
-            elif state.traffic.latest is not None:
-                state.traffic.reset_sampling()
-            selected = self.rng.random() < probability
-            if activity:
-                self.log.emit(
-                    "DECISION", "dynamic_sampling", "DEBUG", scope=meta["scope"],
-                    status=activity.activity, probability=round(probability, 4),
-                    short_rate=round(activity.short_rate, 2), rolling_rate=round(activity.rolling_rate, 2),
-                    speakers=activity.speakers, sampled=selected,
-                )
-            if not selected:
-                return None, "ordinary_sample_skipped"
+        if plan.mode in ("direct", "skip"):
+            return plan.target, plan.reason
+        continuation = plan.mode == "attention"
         chat = json.loads(
             transcript(
                 rows[-d["decision_messages"] :],
@@ -773,10 +684,7 @@ class Engine:
             )
         )
         visible_ids = {message["n"] for message in chat}
-        # A name elsewhere in the batch can't waive the sampling gate for
-        # a separately addressed third-party message.
-        targets = {p.row["seq"]: p for p in candidates if p.row["seq"] in visible_ids
-                   and (ordinary or continuation or not p.info["at_others"])}
+        targets = plan.visible_targets(batch, visible_ids)
         if not targets:
             return None, "no_visible_candidate"
         payload = {
@@ -799,10 +707,9 @@ class Engine:
             failure = exc if isinstance(exc, ModelFailure) else ModelFailure("unknown")
             self.log.emit("VISION", "analysis_failed", "WARNING", scope=meta["scope"],
                           stage="pre-decision", **failure.log_fields())
-        if ordinary and now() - batch[-1].row["ts"] > d["stale_seconds"]:
+        if plan.mode == "sampled" and reply_policy.is_stale(batch, cfg, now()):
             return None, "stale_batch"
         recorded = False
-        decision_mode = "attention" if continuation else "sampled" if ordinary else "named"
         try:
             resp = await self.gateway.generate(
                 "decision",
@@ -819,10 +726,16 @@ class Engine:
             usage = getattr(resp, "usage", None)
             in_tokens = sum(max(0, int(getattr(usage, k, 0) or 0)) for k in ("input_other", "input_cached"))
             out_tokens = max(0, int(getattr(usage, "output", 0) or 0))
-            await self.store.call("record_decision_usage",meta["scope"],decision_mode,
-                input_other=max(0,int(getattr(usage,"input_other",0) or 0)) if in_tokens else max(1,len(dump(payload))//2),
-                input_cached=max(0,int(getattr(usage,"input_cached",0) or 0)),
-                output=out_tokens or max(1,len(getattr(resp,"completion_text",""))//2),estimated=not bool(in_tokens+out_tokens))
+            await self.store.call(
+                "record_decision_usage", meta["scope"], plan.mode,
+                input_other=(
+                    max(0, int(getattr(usage, "input_other", 0) or 0))
+                    if in_tokens else max(1, len(dump(payload)) // 2)
+                ),
+                input_cached=max(0, int(getattr(usage, "input_cached", 0) or 0)),
+                output=out_tokens or max(1, len(getattr(resp, "completion_text", "")) // 2),
+                estimated=not bool(in_tokens + out_tokens),
+            )
             recorded = True
             if continuation:
                 state.attention_calls += 1
@@ -831,15 +744,7 @@ class Engine:
             judgment = parse_judgment(
                 getattr(resp, "completion_text", ""), targets, d["confidence_threshold"],
             )
-            target = targets.get(judgment.target)
-            intent = judgment.intent
-            if target:
-                if target.info["at_others"] and intent == "requested":
-                    intent = "joining"
-                if not intent:
-                    intent = "requested" if self._name_candidate(cfg,target) and self._vocative(target.info,cfg) else "joining"
-                target.info["reply_intent"] = intent
-                target.info["query_signal"] = judgment.query_signal
+            target, intent = reply_policy.resolve_judgment(targets, judgment, cfg)
             self.log.emit(
                 "DECISION",
                 "model_decision",
@@ -849,7 +754,7 @@ class Engine:
                 reply=judgment.reply,
                 confidence=judgment.confidence,
                 turn_id=judgment.target,
-                mode="attention" if continuation else "sampled" if ordinary else "named",
+                mode=plan.mode,
                 intent=intent,
                 query_signal=judgment.query_signal,
                 input=in_tokens, output=out_tokens, estimated=not bool(in_tokens + out_tokens),
@@ -864,8 +769,10 @@ class Engine:
             return None, "decision_budget"
         except Exception as e:
             if not recorded:
-                await self.store.call("record_decision_usage",meta["scope"],decision_mode,
-                                      input_other=max(1,len(dump(payload))//2),estimated=True,failed=True)
+                await self.store.call(
+                    "record_decision_usage", meta["scope"], plan.mode,
+                    input_other=max(1, len(dump(payload)) // 2), estimated=True, failed=True,
+                )
             failure = e if isinstance(e, ModelFailure) else ModelFailure("unknown")
             self.log.emit(
                 "DECISION",
@@ -1517,18 +1424,10 @@ class Engine:
                 self.log.emit("WEB","ack_submitted",scope=scope,turn_id=turn_id,parts=sent)
             if sent and not status_ack:
                 t = now()
-                if not ordinary or (not target.info["at_others"] and t >= state.attention_until and not target.info.get("attention_candidate")):
-                    state.attention_until = t + cfg["decision"]["continuation_seconds"]
-                elif ordinary and target.info.get("attention_candidate"):
-                    state.attention_replies += 1
-                    await self.store.call("event_count",scope,"decision_attention_replies")
-                state.last_reply = t
-                state.last_target = uid
-                state.last_text = content if sent == len(parts) else "\n".join(accepted)
-                state.replies.append(t)
-                if ordinary:
-                    state.unsolicited.append(t)
-                energy_value(state, cfg["social"], spent=1)
+                if reply_policy.update_attention(state, cfg, target, ordinary, t):
+                    await self.store.call("event_count", scope, "decision_attention_replies")
+                submitted = content if sent == len(parts) else "\n".join(accepted)
+                reply_policy.record_submission(state, cfg, uid, submitted, t, ordinary=ordinary)
                 try:
                     await self.store.call("event_count", scope, "replied")
                     if cfg["social"]["relationships_enabled"]:
@@ -1553,7 +1452,7 @@ class Engine:
         denied = [p for p in batch if p.denied]
         if denied:
             target = denied[-1]
-            limit = self._limits(state, cfg, True)
+            limit = reply_policy.reply_limit(state, cfg, True, now())
             self.log.emit("DECISION", "user_rule_denied", scope=scope, status="local_skip")
             if cfg["access"]["mode"] == "active" and not limit:
                 await self._send(meta, state, target, target.denied, cfg, False)
@@ -1564,19 +1463,15 @@ class Engine:
             last=batch[-1]
             relay_request=parse_request(last.info["text"],cfg["relay"],cfg["persona"]["names"])
             if relay_request is not None:
-                if not self._limits(state,cfg,True):
+                if not reply_policy.reply_limit(state, cfg, True, now()):
                     own={**meta,"uid":last.row["uid"],"umo":last.info["umo"]}
                     answer=await self.relay.handle(own,last.row,relay_request,cfg)
                     if answer:
                         await self._send(own,state,last,answer,cfg,False)
                 return
-        potential_direct = any(self._solicited(state, cfg, p) or self._name_candidate(cfg,p) for p in batch)
-        limit = self._limits(state, cfg, potential_direct)
+        _, limit = reply_policy.batch_filter(state, cfg, batch, clock=now)
         if limit:
             self.log.emit("DECISION", limit, scope=scope, status="local_skip")
-            return
-        if not potential_direct and now() - batch[-1].row["ts"] > cfg["decision"]["stale_seconds"]:
-            self.log.emit("DECISION", "stale_batch", scope=scope, status="local_skip")
             return
         await self._observe_vision(meta, state, batch, cfg, people)
         target, reason = await self._decide(meta, state, batch, cfg, rows, people)
@@ -1600,16 +1495,9 @@ class Engine:
         if cfg["access"]["mode"] != "active":
             return
         # Semantic attention is still a passive group interruption, not a direct invitation.
-        direct = self._solicited(state, cfg, target)
-        limit = self._limits(state, cfg, direct)
+        direct, limit = reply_policy.batch_filter(state, cfg, batch, target, clock=now)
         if limit:
             self.log.emit("DECISION", limit, scope=scope, status="local_skip")
-            return
-        if (
-            not direct
-            and now() - batch[-1].row["ts"] > cfg["decision"]["stale_seconds"]
-        ):
-            self.log.emit("DECISION", "stale_batch", scope=scope, status="local_skip")
             return
         # Keep routing and provider lookup tied to the selected real event, not a synthetic virtual message.
         meta = {**meta, "umo": target.info["umo"], "uid": target.row["uid"]}
@@ -1630,11 +1518,7 @@ class Engine:
         sent_at = now()
         scope, uid = meta["scope"], target.row["uid"]
         history = ("[语音回复] " + plain_reply_text(spoken)) if spoken else "[图片回复]"
-        state.last_reply = sent_at
-        state.last_target = uid
-        state.last_text = history
-        state.replies.append(sent_at)
-        energy_value(state, cfg["social"], spent=1)
+        reply_policy.record_submission(state, cfg, uid, history, sent_at, ordinary=False)
         try:
             await self.store.call("event_count", scope, "replied")
             await self.store.call("event_count", scope, "sent_parts", parts)

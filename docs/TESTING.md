@@ -24,6 +24,31 @@ node astrbot_plugin_fiyu_core/tests/test_preview.cjs
 - 有 jsdom、Playwright 和 Chromium 时，在插件目录逐个运行 `tests/*.cjs`，保留每项退出码和首个失败点。独立预览按 [README](../README.md) 构建。遇到分类或搜索差异，核对初始分类、偏好和脚本操作顺序，保留前后对照。
 - 安装包用匹配版本的 AstrBot 在临时目录校验并解包副本，用解包后的模块复跑两组测试。按 R-02 以旧包写合成数据，升级副本并执行 SQLite quick_check，再单独恢复升级前的快照。检查版本、主库 user_version、配置、权限、身份、记忆、用量和余额状态。
 
+### 回复策略的独立测试与批次回放
+
+从插件父目录执行下列命令。第一组只用标准库，构造最小会话、候选和已解析的判断，注入时间戳、单调时钟和随机采样值。第二组以合成数据和模拟服务检查 Engine 的两次过滤、视觉等待、决策用量和提交状态。
+
+```sh
+python -B -S -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_reply_policy.py' -v
+python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_v0314_decisions.py' -v
+```
+
+从插件仓库根目录执行以下命令，以 R2 拆分前的 d599198 为参照。取两个版本相同的测试脚本和样本，分别从临时副本加载插件。使用同一 Python 环境，输出放在仓库外。后续比较其他重构时按实际基线替换提交。
+
+```sh
+out=$(mktemp -d)
+for rev in d599198 HEAD
+do
+    mkdir -p "$out/$rev/astrbot_plugin_fiyu_core"
+    git archive "$rev" | tar -x -C "$out/$rev/astrbot_plugin_fiyu_core"
+    PYTHONPATH="$out/$rev" python -B tests/replay_reply_policy.py > "$out/$rev.jsonl" || exit 1
+done
+wc -l "$out/d599198.jsonl" "$out/HEAD.jsonl"
+cmp "$out/d599198.jsonl" "$out/HEAD.jsonl"
+```
+
+[回放脚本](../tests/replay_reply_policy.py) 用种子 31404 生成 2048 批，每批按编号重置引擎随机数，模拟视觉与模型的等待。两份结果应各有 2048 行。行为保持型重构要求逐行一致。差异按 case 核对本地过滤原因、提交给判断模型的内容、入选编号和直接性、计数事件、消息字段、会话状态与下次随机值。脚本以假服务代替实际模型、发送和事件落库，真实宿主与客户端仍按 R-01、R-03、R-04 复验。
+
 ## 每次发布的核心检查
 
 | 编号 | 操作 | 通过判据 |
