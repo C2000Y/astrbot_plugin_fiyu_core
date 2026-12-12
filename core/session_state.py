@@ -63,3 +63,4 @@ class SessionState:
     traffic: DecisionTraffic = field(default_factory=DecisionTraffic)
     media_clarifications: dict = field(default_factory=dict)
     media_cancelled_before: dict = field(default_factory=dict)
+    last_ordinary_reply: float | None = None

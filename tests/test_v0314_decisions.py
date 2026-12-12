@@ -1,6 +1,7 @@
 """R2 characterization at the Engine boundary with a fixed clock, draws and judge."""
 from __future__ import annotations
 
+import asyncio
 import json
 import unittest
 from contextlib import ExitStack
@@ -117,6 +118,7 @@ class DecisionBoundaryTests(unittest.IsolatedAsyncioTestCase):
         state.replies.extend([NOW - 61, NOW - 60])
         state.unsolicited.extend([NOW - 301, NOW - 300])
         state.last_reply = NOW - 1
+        state.last_ordinary_reply = NOW - 1
         state.attention_until = NOW
         self.cfg["decision"].update(max_replies_per_minute=1, max_unsolicited_replies=1)
         for reason in ("hard_rate_limit", "attention_cooldown", "ordinary_density_limit", "ordinary_gap"):
@@ -188,6 +190,7 @@ class DecisionBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_precheck_name_does_not_exempt_selected_ordinary_target(self):
         self.state.last_reply = NOW - 1
+        self.state.last_ordinary_reply = NOW - 1
         await self.handle([message(1), message(2, named=True)])
         self.assertEqual(self.request()["new_ids"], [1, 2])
         self.assertEqual(self.last_code(), "ordinary_gap")
@@ -214,19 +217,124 @@ class DecisionBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.last_code(), "stale_batch")
         self.engine._respond.assert_not_awaited()
 
-    async def test_chat_08_direct_submission_still_starts_ordinary_gap(self):
-        target = message(1, directed=True)
-        await self.engine._send(self.meta, self.state, target, "收到", self.cfg, False)
-        self.assertEqual((self.state.last_reply, self.state.last_target, self.state.attention_until),
+    async def submit_selected(self, meta, state, batch, target, cfg, rows, people, direct):
+        await self.engine._send(meta, state, target, f"回复{target.row['seq']}", cfg, not direct)
+
+    async def test_chat_08_direct_then_ordinary_then_named_during_gap(self):
+        state = self.state
+
+        self.engine._respond.side_effect = self.submit_selected
+        await self.handle([message(1, directed=True)])
+        self.assertEqual((state.last_reply, state.last_target, state.attention_until),
                          (NOW, "alice", NOW + 105))
-        self.assertFalse(self.state.unsolicited)
-        self.clock.return_value += 11
+        self.assertIsNone(state.last_ordinary_reply)
+        self.assertFalse(state.unsolicited)
+
+        self.clock.return_value = NOW + 1
+        self.engine.gateway.generate.return_value = judgment(2)
         await self.handle([message(2, uid="bob")])
+        self.assertEqual(state.last_ordinary_reply, NOW + 1)
+        self.assertEqual(state.last_target, "bob")
+
+        self.clock.return_value = NOW + 10
+        self.engine.gateway.generate.return_value = judgment(3, intent="requested")
+        await self.handle([message(3, named=True, text="肥鱼，你看")])
+        self.assertTrue(self.engine._respond.await_args.args[-1])
+        self.assertEqual((state.last_reply, state.last_ordinary_reply), (NOW + 10, NOW + 1))
+        self.assertEqual(state.attention_until, NOW + 115)
+
+        self.clock.return_value = NOW + 12
+        await self.handle([message(4)])
         self.assertEqual(self.last_code(), "ordinary_gap")
-        self.clock.return_value += 1
-        await self.handle([message(1, uid="bob")])
-        self.engine._respond.assert_awaited_once()
+        self.clock.return_value = NOW + 13
+        self.engine.gateway.generate.return_value = judgment(5)
+        await self.handle([message(5)])
+        self.assertEqual(state.last_ordinary_reply, NOW + 13)
+        self.assertEqual(list(state.unsolicited), [NOW + 1, NOW + 13])
+        self.assertEqual(list(state.replies), [NOW, NOW + 1, NOW + 10, NOW + 13])
+        self.assertEqual(self.engine._respond.await_count, 4)
         self.draw.assert_not_called()
+
+    async def test_explicit_name_then_natural_mention_then_at(self):
+        state = self.state
+
+        self.engine._respond.side_effect = self.submit_selected
+        self.engine.gateway.generate.return_value = judgment(1, intent="requested")
+        await self.handle([message(1, named=True, text="肥鱼，来吗")])
+        self.assertEqual(state.last_reply, NOW)
+        self.assertIsNone(state.last_ordinary_reply)
+
+        self.clock.return_value += 1
+        self.engine.gateway.generate.return_value = judgment(2, intent="joining")
+        await self.handle([message(2, named=True, text="刚刚看见肥鱼")])
+        self.assertEqual(state.last_ordinary_reply, NOW + 1)
+        self.clock.return_value += 1
+        await self.handle([message(3, directed=True)])
+        self.assertEqual((state.last_reply, state.last_ordinary_reply), (NOW + 2, NOW + 1))
+        await self.handle([message(4)])
+        self.assertEqual(self.last_code(), "ordinary_gap")
+        self.assertEqual(list(state.unsolicited), [NOW + 1])
+
+    async def test_split_reply_uses_last_accepted_part_even_when_interrupted_or_declined(self):
+        self.cfg["reply"].update(split_enabled=True, split_on_newline=True, gap_min=0, gap_max=0)
+        for stop in ("interrupt", "decline", "complete"):
+            with self.subTest(stop=stop):
+                state = SessionState()
+                interrupt = asyncio.Event()
+                target = message(1)
+
+                async def send(event, part):
+                    self.clock.return_value = NOW if part == "第一段" else NOW + 5
+                    if stop == "interrupt":
+                        interrupt.set()
+                    return part == "第一段" or stop == "complete"
+
+                self.engine.host.send = AsyncMock(side_effect=send)
+                self.assertTrue(await self.engine._send(
+                    self.meta, state, target, "第一段\n第二段", self.cfg, True,
+                    model_reply=True, interruption=interrupt,
+                ))
+                self.assertEqual(state.last_ordinary_reply, NOW + 5 if stop == "complete" else NOW)
+                self.assertEqual(state.last_reply, self.clock.return_value)
+                self.assertEqual(list(state.unsolicited), [state.last_reply])
+                self.assertEqual(target.info["reply_complete"], stop == "complete")
+                self.assertEqual(self.engine.host.send.await_count, 1 if stop == "interrupt" else 2)
+
+    async def test_no_submission_or_wait_notice_preserves_active_gap(self):
+        state = SessionState(last_ordinary_reply=NOW - 3)
+        target = message(1)
+        interrupt = asyncio.Event()
+        interrupt.set()
+        self.assertFalse(await self.engine._send(
+            self.meta, state, target, "打断", self.cfg, True, interruption=interrupt,
+        ))
+        self.assertTrue(await self.engine._send(
+            self.meta, state, target, "稍等", self.cfg, True, status_ack=True,
+        ))
+        self.engine.host.send = AsyncMock(side_effect=[False, TimeoutError()])
+        for text in ("拒绝", "超时"):
+            self.assertFalse(await self.engine._send(self.meta, state, target, text, self.cfg, True))
+        self.assertEqual(state.last_ordinary_reply, NOW - 3)
+        self.assertEqual((state.last_reply, list(state.unsolicited)), (0, []))
+
+    async def test_media_observation_follows_reply_intent_and_direct_outputs_keep_gap(self):
+        state = self.state
+        target = message(1)
+        item = SimpleNamespace(asset_id="asset", message=1, kind="video")
+        self.engine._safe_context = AsyncMock(return_value=([], []))
+        self.engine._model_reply = AsyncMock(side_effect=["自然接话", "直接分析"])
+        for ordinary in (True, False):
+            self.assertTrue(await self.engine._reply_from_observation(
+                self.meta, state, target, item, "观察", self.cfg, ordinary, asyncio.Event(),
+            ))
+            self.assertEqual(state.last_ordinary_reply, NOW)
+            self.clock.return_value += 1
+        for spoken in ("语音", ""):
+            await self.engine._record_media_submission(self.meta, state, target, 1, self.cfg, spoken=spoken)
+            self.assertEqual((state.last_ordinary_reply, state.last_reply), (NOW, self.clock.return_value))
+            self.clock.return_value += 1
+        self.assertEqual(list(state.unsolicited), [NOW])
+        self.assertEqual(len(state.replies), 4)
 
     async def test_attention_event_await_precedes_reply_history_and_does_not_renew(self):
         state = self.state
@@ -258,3 +366,4 @@ class DecisionBoundaryTests(unittest.IsolatedAsyncioTestCase):
                          (NOW, "[图片回复]", 0))
         self.assertEqual(list(state.replies), [NOW])
         self.assertFalse(state.unsolicited)
+        self.assertIsNone(state.last_ordinary_reply)
