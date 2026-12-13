@@ -240,13 +240,22 @@ class VisionService:
                               count=len(captions), chars=len(str(content or "")), asset_ids=requested_ids)
                 authorized = await eligible(candidates)
                 still_allowed = {key_for(pic) for pic in authorized}
+                # Complete this turn before attempting any best-effort cache writes.
+                accepted = {}
                 for key, value in zip(missing, captions):
                     caption = clean(value, 1000)
                     if caption and key in still_allowed:
-                        turn.descriptions[key] = caption
-                        if not focus and settings["image_cache_entries"]:
+                        accepted[key] = caption
+                turn.descriptions.update(accepted)
+                analyzed += len(accepted)
+                if not focus and settings["image_cache_entries"]:
+                    for key, caption in accepted.items():
+                        try:
                             await self.store.call("image_set", key, caption, settings["image_cache_entries"])
-                        analyzed += 1
+                        except Exception as exc:
+                            self.log.emit("VISION", "image_cache_write_failed", "WARNING",
+                                          scope=scope, stage=stage, task=module,
+                                          exception=type(exc).__name__)
             except BudgetExceeded:
                 # No request was made; background quota limits must not block a solicited reply.
                 for key in missing:
