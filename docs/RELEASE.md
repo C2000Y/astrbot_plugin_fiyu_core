@@ -1,6 +1,26 @@
 # v0.3.14 · 架构重构交付与验收
 
-**R1、R2、CHAT-08、R3、TEST-01、R4-A、CHAT-09、R4-B、CHAT-10、R4-C 和媒体专项 CHAT-11～13 已合并。R5-A 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+**R1、R2、CHAT-08、R3、TEST-01、R4-A、CHAT-09、R4-B、CHAT-10、R4-C、媒体专项 CHAT-11～13 和 R5-A 已合并。R5-B 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+
+## R5-B Dota 与大型模块评估
+
+2026-12-13 合并 [PR #15](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/15)。main 的 `9505d9a` 与 R5-A 的 `812c51a` 文件树一致。从该合并点创建 `refactor/v0.3.14-r5b`。REF-07 第二阶段先提交回放 `3108350`，再提交实现 `fbb8436`。保持 v0.3.14、Schema 7、原配置、预算、权限、模型、Prompt 和业务算法。
+
+**架构评估。** [Dota 数据流](ARCHITECTURE.md#dota-数据流)与[保留依据](ARCHITECTURE.md#大型模块评估)说明依赖、缓存和目录归属。dota.py 从 2014 行变为 1003 行，DotaService 仍提供原 44 个方法，其中 25 个本地定义、19 个来自唯一的 StatsSyncMixin。新增 dota_aliases.py 119 行、dota_snapshots.py 401 行、dota_sync.py 552 行。服务仍唯一初始化目录、锁、缓存和外部对象。原 71 个函数及方法的语法树和 14 个常量定义相同，30 个原模块定义名仍可导入。Config、Memory、Web 仅评估。Engine 和 Store 未修改。
+
+| 离线核对 | 结果 |
+|---|---|
+| Python 3.12.14、SQLite 3.53.1 | 基线 647/647，R5-B 661/661，均无跳过。单列 Dota 及相关调用 76/76 |
+| [Dota 行为回放](TESTING.md#ref-07-dota-行为回放) | 两树各 14 项 × 5 轮，70 条逐字节一致，SHA-256 为 `55fef86df021861f68658ede7e68b9962cc7cc0d605a71d4bb5ebd6fc481a509`。包含统计分组、并列、缺失、旧快照、资料版本、配额、同步和写入故障 |
+| 存储及对话 | Store 200 条、Schema 1～6 升级恢复矩阵、2048 批决策、R3 的 19 个场景 23 次请求，两树逐字节一致。全量含 CHAT-10 全部 44、CHAT-09 共 25、R4-A 接入 11 和含 CHAT-08 的决策组 15 |
+| 媒体与轮次 | 各 20 轮。生命周期 740、发送 500 条与 R5-A 存档一致。轮次同一时段重跑两树各 280 条相同。与昨日归档相比仅停机取消的 20 条估算输入差 2。两树固定时钟复验均为凌晨 16469、下午 16471，源自社交精力字段变化，未过滤用量 |
+| TEST-01 | 单进程 80/80、四进程 320/320、十八进程同批 108/108 |
+| 完整包 | AstrBot 4.29.3、4.29.4 实际 SDK 校验和解包，各 661/661，无跳过。Node 24.22.3 基础管理数据流与独立预览 2/2 |
+| 数据兼容 | 两份完整包分进程读取同一合成目录，验证升级、旧包读取新版写入、恢复快照。主库版本、结构、索引、配置、七张表及 SQLite 完整性与外键检查通过。Dota 另核对三来源统计、文件摘要及配额库 |
+
+**安装与回退。** `Fiyu-Core-v0.3.14-R5-B.zip` 含 89 个运行文件，SHA-256 为 `88ff05c3f83a6e11fb2ed7a990baf6d845415accc5c46dd9310da3a245515ae4`。按 [README](../README.md) 停机备份插件及完整数据目录。直接回退用 [R5-A 完整包](https://github.com/C2000Y/astrbot_plugin_fiyu_core/raw/2fd04cd72641db0ffb2333dee0c705066bb310d4/Fiyu-Core-v0.3.14-R5-A.zip)及[校验文件](https://github.com/C2000Y/astrbot_plugin_fiyu_core/blob/2fd04cd72641db0ffb2333dee0c705066bb310d4/Fiyu-Core-v0.3.14-R5-A.zip.sha256)。已核对指定摘要 `7a9b903d5d92b03c4100e14a1a767c427eeb9ae404a9b764895a8172e55737c3`，同一归档保留并复核媒体生命周期专项和 R4-C。
+
+**待实机。** R-11 需另核对上游真实字段、配额响应、资料版本及采样覆盖，R-02、R-07、R-08 延续原验收项。未访问真实 Valve、OpenDota、付费服务、生产数据库或 QQ，未部署。未运行完整 WebUI 套件，VIS-05、CHAT-14、UI-27 保留独立安排。
 
 ## R5-A 存储层
 

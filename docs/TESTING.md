@@ -42,6 +42,29 @@ sha256sum "$work/"*.jsonl
 - 在身份成员、消息、事件、绑定修订、记忆引用和完成位、编辑、向量维度、表达完成位、私聊用量、媒体结算和清理注入 ABORT，核对 IntegrityError、整库前后相等和撤销触发器后的操作。用独立连接在 seq 公布时核对已提交记录和锁占用。外部 BEGIN IMMEDIATE 阻塞写入时取消等待方，解除竞争后核实写线程完成，重投不重复计数。
 - 另用前一版完整 ZIP 和新版 ZIP 分别在隔离进程打开合成数据目录。旧包写入后停机复制快照，新包打开、切回旧包、旧包恢复快照，逐次比对配置、Schema、索引、sessions、people、messages、memories、daily_events、usage、kv，增加 integrity_check。保留旧版本升级、CHAT-09、CHAT-10 和媒体生命周期专项。
 
+### REF-07 Dota 行为回放
+
+从 R5-B 仓库根目录用相同的[回放器](../tests/replay_dota.py)和[特征测试](../tests/test_dota_replay.py)加载两棵独立源码树。使用合成名单、对抗矩阵、分段与周统计、历史版本及本地配额库。HTTP 客户端替换为内存响应，知识查询复用 test_v023 的模拟 Valve 端点。禁止指向生产目录或真实接口。
+
+```sh
+set -e
+work=$(mktemp -d)
+for rev in 9505d9a HEAD
+do
+    dir="$work/$rev/astrbot_plugin_fiyu_core"
+    mkdir -p "$dir"
+    git archive "$rev" | tar -x -C "$dir"
+    PYTHONPATH="$work/$rev" PYTHONHASHSEED=31407 python -B tests/replay_dota.py --rounds 5 > "$work/$rev.jsonl"
+done
+cmp "$work/9505d9a.jsonl" "$work/HEAD.jsonl"
+sha256sum "$work/"*.jsonl
+```
+
+- 每轮使用新事件循环和临时目录。固定 time.time 到 2026-11-25 22:00:00 +08:00，按场景推进 29、1 或 60 秒，固定哈希种子避免集合遍历顺序漂移。按键输出 JSON，保留数组顺序、日期、精度、请求参数、失败原因和配额预留行序。随机目录只比较相对路径，JSON 文件按原字节计算 SHA-256。缓存签名保留来源、文件名、大小与快照日期，不比较临时绝对路径和文件系统修改时刻。SQLite 对照逻辑记录和窗口，排除页布局。任务编号、日志及耗时不进入结果。
+- 检查别名和图纸、技能歧义、总体与段位、样本门槛、并列、零样本、双向排序、日趋势与原始周索引、对阵与分路、资料和版本差异、截断及来源。旧目录不得被写入。损坏的最新文件允许按原规则回退，显式日期不可换日。
+- 用 Event 控制手动同步碰上自动同步、取消后重启、后台占用配额期间的前台查询。模拟无效 JSON、结构错误、超时、429 与单文件替换失败。对照各来源独立退避、保留旧快照、手动恢复、缓存命中与过期。
+- 完整回归还要覆盖知识同步中断与恢复、职业样本、限流、历史配对缺失、工具路由和输出。用前后两个安装包在独立进程中读写同一合成目录，核对旧包能读新快照和配额，恢复旧备份后结果一致。真实来源与客户端按 R-11 单独验收。
+
 ### 引擎重构的离线对照
 
 - 先在基线和目标版本使用相同解释器、SDK 和配置。用上面的 discover 命令把匹配模式换成 `test_v0314_refactor.py` 或 `test_astrbot4293.py` 可单独排查。前者使用 FakeHost 和临时数据库，后者需真实 SDK，余额读取仍模拟。完整回归保留所有测试。
@@ -134,6 +157,8 @@ PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_re
 - 分别注入入库及计数异常，核对事务回滚和恢复后的去重。取消等待中的 worker 后，未取出的消息由后续入队重新触发。停机则按原生命周期清空会话和受管任务。
 
 ### REF-06 轮次与取消回放
+
+跨时段比较前先核对夹具时钟。test_shutdown_during_generation 没有供应商用量回执，input_other 采用包含 social_energy 文本的输入估算。personality.baseline 会随时段改变。若与历史归档不同，保留全部用量字段，在同一时段重跑两树，再用 unittest.mock.patch 固定 time.time 到同一日期的 03:00 和 14:00（插件时区）分别比对两树。不要删除估算字段。
 
 在插件根目录对照 CHAT-09 合并点和目标提交。两次使用同一份[回放程序](../tests/replay_turns.py)和[轮次夹具](../tests/test_turn_control.py)，每个用例重新创建事件循环。脚本只选择两版共用的 TurnTests 和 RaceTests。新模块的所有权和开关单测另随全量回归运行。
 
