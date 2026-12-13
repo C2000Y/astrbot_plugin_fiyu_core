@@ -92,7 +92,9 @@ flowchart TD
 | 主模型历史、参与者、人格或提示异常 | [reply_context.py](../core/reply_context.py)、[reply_prompt.py](../core/reply_prompt.py) | engine.py 的 _model_reply、memory.py 的 transcript、personality.py、reply.py |
 | 工具可见但未执行 | routing.py、reply.py、tools.py | tool_contracts.py、capabilities.py、当前会话权限 |
 | 搜索、评论、费用 | web_query.py、web.py | web_config.py、web_content.py、diagnostics.py |
-| 装备、胜率、比赛样本 | dota_query.py、dota.py、dota_public.py、dota_matches.py | dota_items.py、dota_details.py、dota_knowledge.py、opendota_quota.py |
+| Dota 服务与资料查询 | [DotaService](../core/dota.py)、[名称与别名](../core/dota_aliases.py) | dota_details.py、dota_knowledge.py、dota_items.py |
+| 胜率、对阵、历史与同步 | [统计快照](../core/dota_snapshots.py)、[统计同步](../core/dota_sync.py)、[排序与趋势](../core/dota_query.py) | [Dota 数据流](#dota-数据流)、opendota_quota.py |
+| 分路、出装与职业比赛 | dota_public.py、dota_matches.py | dota_items.py、opendota_quota.py |
 | 建库、升级、事务与重启恢复 | [Store](../core/store.py) 的 connection、call、[initialize](../core/store_schema.py) | [主库事务边界](#主库事务边界)、identity.py |
 | 认知、学习和用量 | [store_profiles.py](../core/store_profiles.py)、[store_learning.py](../core/store_learning.py)、[store_usage.py](../core/store_usage.py) | cognition.py、memory.py、telemetry.py、media.py |
 | 档案、身份和记忆 | store.py、identity.py、chat_history.py | memory.py、embedding.py、cognition.py、persona_merge.py、habits.py |
@@ -302,6 +304,44 @@ flowchart TD
 1. **规则与权限。** [Engine._reply_plan](../core/engine.py) 先构造工具规格和 [ToolPlan](../core/routing.py)。公开网页能力可用且不属于排除的媒体、显式动作或表情轮时才调用 [QueryService.prepare](../core/web_query.py)。规则先识别分享对象、站点和字段。none、possible、required 是判断信号，不能授权工具。prefer_dota 抑制通用辅助规划。Dota 通过自己的工具读取资料、比赛和统计，OpenDota 有独立额度。
 2. **辅助规划与复核。** 规则没有计划时，安全检查、意图、models.web_query_provider 与 web.query_helper_calls 共同决定能否调用辅助模型。返回关键词仍需校验。要求评论等字段时可预留读页请求，先搜再跟读；部分搜索结果可触发辅助复核。没有可用计划则回到主回复流程。
 3. **主回复。** 证据按档位裁剪后进入 public_evidence。[ReplyService.run](../core/reply.py) 结合上下文、原生工具协议和当前授权执行多轮调用。[ToolRouter](../core/tools.py) 负责实际分发，工具发现可扩展已授权的集合。主模型网页补查至多一次，仍共享请求数与截止时间。调用失败、覆盖不足、原文缺失都不能视作验证成功。
+
+### Dota 数据流
+
+```mermaid
+flowchart TD
+    A["工具、研究、管理动作、维护循环"] --> B["Engine._get_dota · 按需构造"]
+    B --> C["DotaService · 一个实例"]
+    C --> N["AliasIndex · 英雄与物品分开解析"]
+    C --> K["KnowledgeStore · 资料、公告与版本快照"]
+    C --> M["DotaMatches / PublicSamples · 职业与普通排位样本"]
+    C --> S["StatsSyncMixin · 同实例的同步与快照选择"]
+    S --> T["StatsSnapshot / WinRateSnapshot · 校验与计算"]
+    T --> N
+    C --> Q["dota_query · 从校验结果排序或比较"]
+    S --> F["DotaService._fetch"]
+    K --> F
+    M --> F
+    C -->|目录与详情| F
+    F -->|Valve| V["_request · 固定地址和响应校验"]
+    F -->|OpenDota| O["OpenDotaQuota · 缓存、合并、预留与退避"]
+    O --> V
+    S -->|校验通过后写入| D["各来源快照与同步状态"]
+```
+
+- **所有权。** Engine 按需创建 DotaService。构造函数只在原数据目录的 `dota/` 初始化一次路径、四把锁、别名表、缓存、同步状态及四个外部协作对象。同步逻辑作为唯一混入类复用实例，依赖原 _fetch、quota、目录、日志、别名和目录缓存，不独立构造服务。原 core.dota 上的类、函数与常量仍可导入。知识库读取同一服务的目录缓存和 _fetch，比赛与采样通过原回调请求。
+- **口径。** dota_aliases 按 ID、内部名、中英文及 assets/dota-aliases.json 建索引，歧义返回候选。dota_snapshots 校验名单与日期，分别计算 Valve 对抗矩阵的 rank、OpenDota 总体或 bracket、Valve 周统计的 rank_chunk 与 week。缺失配对和无样本保留缺失含义。dota_query 处理字段可用性、筛选、排序与趋势。fit_stats_payload 留在工具出口。分路与装备样本另走 PublicSamples，职业对局与购买汇总走 DotaMatches。
+- **同步与恢复。** sync_lock 串行化后台和手动同步。stats_lock 保护读取、选取与发布，前台仅刷新 heroStats 并复用轮内结果。统计写入取消时先等正在执行的原子写结束。stats_sync_state.json 按来源保存尝试、失败和退避。自动检查跳过今日已有快照的来源并遵循 retry_after，手动重试有 60 秒间隔，force 保留原语义。普通失败从 900 秒起最多 2 小时，结构失败从 4 小时起最多 24 小时。
+- **目录与缓存。** snapshots、partial_matchups、public_stats、weekly_stats 保留 YYYYMMDD.json。外部旧对阵目录只读。同日优先完整快照，部分结果按有效配对比较。读取缓存键含来源、解析路径、纳秒修改时间与大小，最多 15 项。仅清理成功同步的来源，部分对阵更新保留完整历史。catalog_lock 与 detail_lock 分别保护 catalog.json 和 detail，对应版本知识保存在 knowledge 下的 snapshots、staging、announcements。
+- **配额与样本。** OpenDotaQuota 使用 opendota-quota.sqlite3 和实例内锁，按 URL 合并在途请求并缓存成功响应 30 秒。实际发起前按请求上下文扣减，后台小时上限保留前台空间，429 根据响应和本地状态暂停。公开采样使用 public-samples.json，职业样本、健康和装备缓存沿用 open_dota_pro_sample.json、opendota_sample_health.json、opendota-item-catalog.json。
+
+### 大型模块评估
+
+| 模块 | 保留边界与后续审查条件 |
+|---|---|
+| [dota.py](../core/dota.py) | 统计校验可离线独立计算，名称解析由统计与资料共用，同步与恢复共同修改同一状态，以上三项分开维护。英雄、装备、技能、机制和补丁查询仍在服务内共享当前版本、目录、详情、Markdown 回退及历史快照选择。已有 dota_details 与 KnowledgeStore 负责解析与发布，另建资料服务会增加跨对象失效协调 |
+| [config.py](../core/config.py) | SCHEMA 集中描述默认值、校验和界面字段。ConfigStore 的 RLock 保护快照、修订与保存，沿用 config.json、ui-preferences.json、timezone-state.json 及备份。按文件长度拆声明会分散顺序和默认值核对。仅当某组配置有独立迁移与验证契约时再评估 |
+| [memory.py](../core/memory.py) | MemoryService 共享 Store、模型网关、宿主与配置。learn_lock、按会话与模块的冷却和失败状态关联证据提交。embed_lock、索引游标、查询缓存、向量维度和授权复核关联写入。已有 embedding、habits 与 Store 处理独立职责。后续先固定授权撤销、版本及重试一致性，再考虑移出整组索引逻辑 |
+| [web.py](../core/web.py) | WebCredentials 与 WebLedger 已分别以 RLock 隔离 web_credentials.json、web_usage.sqlite3。WebTransport 负责请求，WebService 共享刷新锁、会话缓存和图片缓存。WebTurn 关联本轮请求预算、链接授权与取消。访问之前和等待恢复后的授权、预留与结算需一起跟踪。若独立演进账本，先固定窗口、失败与取消对照 |
 
 ### 默认路由与代价
 
