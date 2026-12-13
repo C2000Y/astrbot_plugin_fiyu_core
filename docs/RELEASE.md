@@ -1,6 +1,26 @@
 # v0.3.14 · 架构重构交付与验收
 
-**R1、R2、CHAT-08、R3、TEST-01、R4-A、CHAT-09、R4-B、CHAT-10 和 R4-C 已合并。CHAT-11、CHAT-12、CHAT-13 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+**R1、R2、CHAT-08、R3、TEST-01、R4-A、CHAT-09、R4-B、CHAT-10、R4-C 和媒体专项 CHAT-11～13 已合并。R5-A 已完成离线验证，待实机。整体重构尚未完成。** 2026-12-12 从 [main 的 b704ef6](https://github.com/C2000Y/astrbot_plugin_fiyu_core/commit/b704ef684a2efac1df14f98c710dc68920b5420e) 开始，基线 v0.3.13，主库 Schema 7。目标宿主 AstrBot 4.29.3 / 4.29.4。插件元数据为 v0.3.14，包版本为 0.3.14。R4～R5 继续在本页更新交付和验收，完整路线见[开发待办](BACKLOG.md)。
+
+## R5-A 存储层
+
+2026-12-12 合并 [PR #14](https://github.com/C2000Y/astrbot_plugin_fiyu_core/pull/14)，main 的 `feea5ee` 与媒体专项 `029b00d` 文件树一致。从该点创建 `refactor/v0.3.14-r5a`。REF-07 第一阶段先提交特征测试 `dc0cbc0`，再提交存储拆分 `a853c9e`，补充旧库矩阵 `5f5c6f2`。保持 v0.3.14、Schema 7、配置、权限、预算、模型、Prompt、回复策略与合批规则。
+
+**架构评估。** [主库事务边界](ARCHITECTURE.md#主库事务边界)列出依赖与保留理由。store.py 从 2571 行变为 1741 行。原 108 个方法保留 78 个本地实现，认知卡 12 个、学习 7 个、用量 11 个由三个无状态混入类提供。Store.call、签名和连接入口不变。除构造函数外 107 个方法的语法树相同。构造函数把打开的连接传给 store_schema.initialize，保留原 DDL、迁移和重启处理顺序。身份合并、消息去重与序号发布、记忆与向量、跨表清理由 Store 继续管理。
+
+| 复核项目 | 离线结果 |
+|---|---|
+| Python 3.12.14、SQLite 3.53.1 | 合并基线 637/637，R5-A 647/647，无跳过。两项基础 Node 24.22.3 回归通过，未复跑完整 UI 套件 |
+| [存储对照](TESTING.md#ref-07-存储行为回放) | 两树各 10 项 × 20 轮，200 条逐字节相同，SHA-256 为 `51b366262f5f5ff14896418bea8df2a53a84dad30c8d7298f819a134f07bff04`。核对异常、回滚、返回顺序、跨表内容、锁内发布、竞争与取消 |
+| 迁移与恢复 | 六种合成旧库分别升级至 7、恢复备份并再升级，两版结果一致。媒体专项包写合成数据，R5-A 打开，旧包切回并读取新版新增数据，另恢复原快照。配置、表和索引定义、七表数据、user_version、quick_check、integrity_check 和 foreign_key_check 通过 |
+| 专项 | 183/183。存储 10、媒体生命周期 37、发送 25、CHAT-10 全部 44、轮次 16、CHAT-09 共 25、接入 11、含 CHAT-08 的决策组 15 |
+| 业务回放 | 与媒体专项存档对照，生命周期 740、R4-C 发送 500、R4-B 轮次 280 条相同。两树重跑 2048 批决策与 R3 的 19 个场景 23 次模型请求，逐字节一致 |
+| TEST-01 | 单进程 80/80、四进程 320/320、十八进程同批 108/108 |
+| 安装包 | AstrBot 4.29.3、4.29.4 实际 SDK 校验和解包，各 647/647，无跳过 |
+
+**安装与回退。** `Fiyu-Core-v0.3.14-R5-A.zip` 共 86 个运行文件，SHA-256 为 `7a9b903d5d92b03c4100e14a1a767c427eeb9ae404a9b764895a8172e55737c3`。按 [README](../README.md) 停机备份插件和完整数据目录。直接回退使用[媒体生命周期专项包](https://github.com/C2000Y/astrbot_plugin_fiyu_core/raw/62ca909062a1f9daa199b3654367858b37ba37b3/Fiyu-Core-v0.3.14-Media-Lifecycle.zip)和[校验文件](https://github.com/C2000Y/astrbot_plugin_fiyu_core/blob/62ca909062a1f9daa199b3654367858b37ba37b3/Fiyu-Core-v0.3.14-Media-Lifecycle.zip.sha256)，已核对指定摘要 `0d2bc92b37636717d413fc6266dbe9cbcca431d7dcfbd051708ec8106eff0e31`。同一归档保留并复核 R4-C 和 CHAT-10。
+
+**待实机。** R-02、R-07、R-08 需在授权环境复核真实备份恢复、跨平台身份隔离及学习证据。合成库未覆盖每个历史发行包和生产负载。未部署，未访问生产库、真实 QQ 或付费服务。[CHAT-14](BACKLOG.md#chat-14--多图交付期间停机漏记部分提交) 仅登记，RC 前独立评估。R5-B、VIS-05 和 UI-27 留待后续。
 
 ## 媒体任务生命周期
 
