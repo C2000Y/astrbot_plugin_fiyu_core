@@ -15,6 +15,10 @@ from .telemetry import BudgetExceeded, ModelFailure, _model_failure
 from .util import normalized, now
 
 
+# Keep cancellation cleanup within one SQLite busy timeout, even on repeated stop.
+ACCOUNTING_GRACE_SECONDS = 10
+
+
 @dataclass
 class MediaJob:
     id: str
@@ -131,6 +135,33 @@ class MediaJobs:
         self.log.emit("MEDIA", "job_finished", scope=job.scope, task=job.kind, job=job.id,
                       status=job.status, reason=job.reason, backend=job.backend)
 
+    async def _record_images(self, job: MediaJob, operation, *, cancelling: bool) -> None:
+        """Join the one ledger write even when the job is cancelled mid-commit."""
+        writer = asyncio.create_task(operation)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ACCOUNTING_GRACE_SECONDS if cancelling else None
+        cancellation = None
+        try:
+            while not writer.done():
+                timeout = None if deadline is None else max(0, deadline - loop.time())
+                try:
+                    done, _ = await asyncio.wait({writer}, timeout=timeout)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+                    if deadline is None:
+                        deadline = loop.time() + ACCOUNTING_GRACE_SECONDS
+                    continue
+                if not done:
+                    self.log.emit("MEDIA", "accounting_timeout", "WARNING", scope=job.scope,
+                                  task=job.kind, job=job.id)
+                    writer.cancel()
+                    await asyncio.gather(writer, return_exceptions=True)
+                    return
+            writer.result()
+        finally:
+            if cancellation is not None:
+                raise cancellation
+
     async def _run(self, job, definition, args, meta, state, target, cfg, send, record,
                    input_item, ordinary, on_observation=None):
         kind = definition.kind
@@ -190,13 +221,27 @@ class MediaJobs:
             if settings != self.config.snapshot()["media"][kind]:
                 raise ModelFailure("provider_unavailable")
             if definition.operation in ("draw", "edit"):
-                delivery = await self.conversation.draw(meta, state, target, args["prompt"],
-                    definition.operation == "edit", args.get("count", 1), interrupt, before=before,
-                    bound_pictures=input_item if definition.operation == "edit" else None)
-                # A late cancellation cannot retract an adapter confirmation.
+                confirmed = 0
+
+                def progress(parts: int) -> None:
+                    nonlocal confirmed
+                    confirmed = parts
+
+                try:
+                    delivery = await self.conversation.draw(
+                        meta, state, target, args["prompt"], definition.operation == "edit",
+                        args.get("count", 1), interrupt, before=before, on_confirmed=progress,
+                        bound_pictures=input_item if definition.operation == "edit" else None,
+                    )
+                except asyncio.CancelledError:
+                    if confirmed:
+                        await self._record_images(job, record(meta, state, target, confirmed, cfg),
+                                                  cancelling=True)
+                    raise
                 if delivery and delivery.submitted:
                     delivered = True
-                    await record(meta, state, target, delivery.submitted, cfg)
+                    await self._record_images(job, record(meta, state, target, delivery.submitted, cfg),
+                                              cancelling=False)
                 elif interrupt.is_set():
                     return
                 elif delivery is None and definition.operation == "edit":
