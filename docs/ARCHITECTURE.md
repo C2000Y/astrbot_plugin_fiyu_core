@@ -464,6 +464,8 @@ ConfigStore 管 config.json、ui-preferences.json 和 timezone-state.json。sess
 
 [页面入口](../views/dashboard/index.html) 加载 [样式](../views/dashboard/style.css) 与 app.js。页面通过 AstrBotPluginView 或 AstrBotPluginPage 的 apiGet / apiPost 调用 main.py 注册的路由。检查供应商保存时区分单项提交和整页草稿，连接测试和实际剩余额度分别显示。预览由 [构建脚本](../tests/build_webui_preview.py) 注入合成数据与模拟桥接，不连接线上服务。
 
+**配置定位。** [app.js](../views/dashboard/app.js) 的 drawFields 用当前分类和关键词过滤表单。搜索框重获焦点时撤销旧的延迟关闭操作。列表页的 configSearchIndex 按后端 Schema 建立全局建议，chooseConfigResult 切换分类、清空搜索并重绘。focusConfigResult 在当前表单或弹窗内定位可见字段、复合配置小节或未启用字段对应的后端开关。定位只改变视图，不改草稿、后端选择或保存权限。详见 [UI-27 交互规范](TESTING.md#ui-27-配置页交互规范)。
+
 ## 6. 预算与诊断
 
 [ModelGateway](../core/telemetry.py) 在锁内汇总当日已用与并发预留，并估算新请求。按以下顺序定位拒绝，不能仅凭客户端兜底句推断原因。
