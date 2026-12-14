@@ -226,10 +226,14 @@ async function main() {
   tab("config");
   await until(() => $("#saveConfig"));
   const search = $('input[placeholder="搜索模块、分区、功能…"]');
-  fill(search,"记忆");
-  assert.ok($("#page").textContent.includes("models.memory_provider"));
   const category=$(".category-picker select");
   assert.equal(category.options.length,8);
+  assert.equal(category.value, "conversation");
+  fill(search,"记忆");
+  assert.equal($('[data-field="models.memory_provider"]'), null);
+  category.value="";
+  category.dispatchEvent(new w.Event("change",{bubbles:true}));
+  assert.ok($("#page").textContent.includes("models.memory_provider"));
   category.value="memory";
   category.dispatchEvent(new w.Event("change",{bubbles:true}));
   assert.ok([...doc.querySelectorAll(".field .key")].every(k=>/^(memory|habits|learning|research)\./.test(k.textContent)));

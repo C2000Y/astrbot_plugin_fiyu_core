@@ -275,7 +275,11 @@ async function main() {
     await search.hover();
     const category = page.locator(".category-picker select");
     assert.equal(await category.locator("option").count(),8);
+    assert.equal(await category.inputValue(), "conversation");
     await search.fill("记忆");
+    assert.equal(await page.locator('[data-field="models.memory_provider"]').count(), 0);
+    await category.selectOption("");
+    assert.equal(await search.inputValue(), "记忆");
     await page.getByText("models.memory_provider",{exact:true}).waitFor();
     await category.selectOption("memory");
     const keys=await page.locator(".field .key").allTextContents();
