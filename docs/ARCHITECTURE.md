@@ -2,6 +2,12 @@
 
 本页描述 [metadata.yaml](../metadata.yaml) 对应实现。排查一次回复时先找到轮次和实际命中的分支，再跟进相应模块。配置默认值以 [SCHEMA](../core/config.py) 为准，运行时还要看会话覆盖和当前授权。
 
+## v0.3.14 冻结边界
+
+- 宿主只通过 main.py 和 host.py 进入。Engine 持有服务、会话与受管任务。接入、合批、轮次、决策、模型请求、发送和媒体调度沿下图分工。旧的 Pending、SessionState、TurnControl 仍可从 engine 导入。聊天约束常量由 reply_prompt 提供，记忆意图正则由 ingress 提供。
+- Store 统一暴露异步 call 和同步方法。Store 的三个存储 Mixin 使用同一实例的连接管理，Schema 初始化复用传入连接。DotaService 复用同一套同步状态和配额，解析与统计不反向持有服务。详见第 3、5 节。
+- turn_control 只在 TYPE_CHECKING 下引用会话和 Web 类型。clock 的配置读写在方法内延迟导入 util，避免模块加载时相互初始化。OpenDota 同 URL 的请求由配额组件持有，可在单个调用方取消后继续，不能据 Engine.tasks 为空推断远端已停止。
+
 ## 1. 宿主和生命周期
 
 ```mermaid

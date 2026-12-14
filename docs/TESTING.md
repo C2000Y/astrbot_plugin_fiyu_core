@@ -12,9 +12,50 @@ node astrbot_plugin_fiyu_core/tests/test_identity_dashboard.cjs
 node astrbot_plugin_fiyu_core/tests/test_preview.cjs
 ```
 
-真实宿主登录、网络、客户端和费用需独立取证。早期包升级可用 [verify_upgrade_v012.py](../tests/verify_upgrade_v012.py) 加受支持旧 ZIP 路径验证，不能替代真实快照恢复。
+真实宿主登录、网络、客户端和费用需独立取证。[早期升级脚本](../tests/verify_upgrade_v012.py) 仅适用目标 v0.3.5 的历史验证。
 
 在 Launcher 隔离 4.29.3 或 4.29.4 测试实例、数据目录和测试账号。先核对调用上限，使用合成身份与授权媒体。未经明确授权不触发真实付费调用或外发。记录版本、提交、日期与插件时区、平台、测试编号、前置配置、预期与实际、可复测的脱敏标识。不要上传原始日志、签名地址和身份数据。
+
+### RC1 冻结验收复现
+
+先对照 [Windows 实机单](WINDOWS-RC1.md)，离线只在隔离目录执行。普通磁盘先独占运行一次完整 discover，指定全新 TMPDIR，记录挂载类型、可用字节、时间、CPU 配额、Python、SQLite、SDK、首个退出码和失败堆栈。不要用管道最后一项替代测试进程退出码。内存文件系统用独立 tmpfs 临时目录，沿用同一解释器和真实 SQLite。两个 SDK 各自在临时目录用 _PluginUpdater.validate_plugin_archive 校验副本、_extract_plugin_archive 解包，加入外部 tests 副本，从临时父目录 discover，核对实际导入路径。没有 SDK 跳过项才算通过。另跑本页 WebUI 全组、专项和 TEST-01。
+
+在插件仓库根目录执行下例。old、rc 为本地可信完整 ZIP 的绝对路径，base 为待验证部署提交。ZIP 内应只有 astrbot_plugin_fiyu_core 单根目录。保留每个执行环境的标准错误，失败先分析首个差异。跨包检查不连接现有数据库。
+
+```sh
+set -e
+base=88beb36
+work=$(mktemp -d)
+mkdir -p "$work/source/astrbot_plugin_fiyu_core"
+git archive --output="$work/tree.tar" "$base"
+tar xf "$work/tree.tar" -C "$work/source/astrbot_plugin_fiyu_core"
+python -m zipfile -e "$rc" "$work/package"
+python -B tests/verify_rc1.py "$old" "$rc"
+for tree in source package
+do
+    export PYTHONPATH="$work/$tree"
+    for scenario in turns delivery media
+    do
+        PYTHONHASHSEED=31405 python -B tests/replay_rc1.py "$scenario" --rounds 20 >"$work/$tree.$scenario"
+    done
+    PYTHONHASHSEED=31405 python -B tests/test_reply_requests.py >"$work/$tree.requests"
+    python -B tests/replay_reply_policy.py >"$work/$tree.policy"
+    python -B tests/verify_store_upgrades.py >"$work/$tree.schema"
+    python -B tests/replay_store.py --rounds 20 >"$work/$tree.store"
+    PYTHONHASHSEED=31407 python -B tests/replay_dota.py --rounds 5 >"$work/$tree.dota"
+done
+for trace in turns delivery media requests policy schema store dota
+do
+    cmp "$work/source.$trace" "$work/package.$trace"
+    wc -lc "$work/source.$trace"
+    sha256sum "$work/source.$trace"
+done
+```
+
+- [跨包验证](../tests/verify_rc1.py) 用 0.3.13 和 0.3.14 各自代码分进程读写，检查配置、身份、记忆、历史、用量、附件、合成快照和本地配额。模拟同步经过真实本地预留，手工预留另用 example.invalid 标识，核对完整顺序与各自条数。恢复目录先比较每个文件，再打开数据库验证。旧包回读只用于隔离测试。早期 verify_upgrade_v012.py 固定断言目标为 0.3.5，不能用来判定 Schema 7，按下方旧库矩阵验证。
+- [异步固定时钟入口](../tests/replay_rc1.py) 直接调用原用例及其快照断言。固定应用时间 1800000000、全局随机和各 Engine 初始种子 31405。夹具的局部时钟推进与发送种子 31406 优先，事件循环、monotonic、线程和超时均真实运行。R3、决策、Store 与 Dota 沿用各自下文规则。
+- R2 到 CHAT-08 的分类器应用 b1096f1 与 37cec56 两个对应提交。另对比 CHAT-08 与 RC1，后者额外的 SessionState.inflight 是集合，按回放器 default=list 编码。必须先逐批断言该值为 [] 才能移除此新增键，其他字段全等。RC1 源码与包直接 cmp，不消除任何额外差异。
+- Dota 自动/手动竞争以 Event 保持自动任务在名单请求处暂停，手动任务仍须等待同步锁。公开端点的模拟请求等名单返回才继续，防止配额线程和恢复事件争先造成轨迹漂移。保留请求计数、超时、锁、状态及原数组顺序比较，另断言名单先于公开端点。该先后仅约束夹具，生产同步仍并发。
 
 ### UI-27 配置页交互规范
 
