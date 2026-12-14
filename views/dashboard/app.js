@@ -2578,7 +2578,17 @@ function configSearchBox({value="",family="",onInput=()=>{},onPick,placeholder="
   return h("div",{class:"config-search"},field,menu);
 }
 function focusConfigResult(result,prefix="",container=page){
-  const field=result.field?container.querySelector?.('[data-field="'+result.field+'"]'):null;
+  let field=result.field?container.querySelector?.('[data-field="'+result.field+'"]'):null;
+  if (!field && result.field) {
+    // Inactive backend fields are not rendered. Locate their switch without changing the draft.
+    const parts = result.field.split(".");
+    if (parts.length === 3) {
+      field = container.querySelector?.(`[data-field="${parts[0]}.${parts[1]}.backend"]`);
+    } else {
+      // A composite setting has a heading and child rows, but no row of its own.
+      field = container.querySelector?.(`[data-field^="${result.field}."]`)?.closest(".config-subsection");
+    }
+  }
   const target=field||$(prefix+(result.block?"config-subblock-"+result.block:"config-section-"+result.section));
   scrollConfigTarget(!field&&result.block?target?.querySelector?.(".config-subblock-head")||target:target,prefix);
   if(field)field.classList?.add?.("config-focus");

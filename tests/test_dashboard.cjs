@@ -129,7 +129,10 @@ async function main() {
         count: 2,
         confidence: 0.9,
       };
-      window.__mock = { calls: [], state: s };
+      // Persist only successful synthetic saves for the lifetime of this test tab.
+      const committed = sessionStorage.getItem("fixture-config");
+      if (committed) Object.assign(s, JSON.parse(committed));
+      window.__mock = { calls: [], state: s, rejectSave: false };
       window.confirm = () => true;
       window.AstrBotPluginView = {
         ready: async () => {},
@@ -228,8 +231,10 @@ async function main() {
         apiPost: async (p, v) => {
           window.__mock.calls.push({ path: p, value: copy(v) });
           if (p === "config/save") {
+            if (window.__mock.rejectSave) return {ok:false, error:"模拟保存失败"};
             s.config = copy(v.config);
-            s.revision = "rev-2";
+            s.revision = s.revision === "rev-1" ? "rev-2" : "rev-3";
+            sessionStorage.setItem("fixture-config", JSON.stringify({config:s.config, revision:s.revision}));
             s.backups = ["config-test.json"];
             return { ok: true, ...copy(s) };
           }
@@ -360,6 +365,48 @@ async function main() {
       await page.evaluate(() => window.__mock.state.config.access.mode),
       "observe",
     );
+    // Browser reload reads the persisted mock response, never the page's draft.
+    await category.selectOption("conversation");
+    await search.fill("decision.attention_cooldown_seconds");
+    const cooldown = page.locator('#page [data-field="decision.attention_cooldown_seconds"] input');
+    const savedBefore = await page.evaluate(() => window.__mock.state.config);
+    await cooldown.fill("37");
+    await search.fill("models.memory_provider");
+    await page.getByRole("option", {name: /记忆提取模型 Provider ID/}).click();
+    assert.equal(await category.inputValue(), "system");
+    assert.equal(await search.inputValue(), "");
+    const memoryProvider = page.locator('#page [data-field="models.memory_provider"] select');
+    await memoryProvider.selectOption("deepseek");
+    await category.selectOption("");
+    await search.fill("decision.attention_cooldown_seconds");
+    assert.equal(await cooldown.inputValue(), "37");
+    await page.evaluate(() => { window.__mock.rejectSave = true; });
+    await page.locator("#saveConfig").click();
+    await page.getByText("模拟保存失败", {exact:true}).waitFor();
+    assert.ok(await page.locator("#saveConfig").isEnabled());
+    assert.equal(await page.locator("#dirtyStatus").textContent(), "未保存修改");
+    assert.deepEqual(await page.evaluate(() => window.__mock.state.config), savedBefore);
+    assert.equal(await cooldown.inputValue(), "37");
+    await search.fill("models.memory_provider");
+    assert.equal(await memoryProvider.inputValue(), "deepseek");
+    await page.evaluate(() => { window.__mock.rejectSave = false; });
+    await page.locator("#saveConfig").click();
+    await page.getByText("配置已保存（旧配置已备份）。", {exact:true}).waitFor();
+    const expected = structuredClone(savedBefore);
+    expected.decision.attention_cooldown_seconds = 37;
+    expected.models.memory_provider = "deepseek";
+    const saves = await page.evaluate(() => window.__mock.calls.filter(c => c.path === "config/save"));
+    assert.equal(saves.length, 3);
+    assert.deepEqual(saves[1].value, {revision:"rev-2", config:expected});
+    assert.deepEqual(saves[2].value, saves[1].value);
+    await page.reload();
+    await page.getByText("今日收到消息", {exact:true}).waitFor();
+    await openTab("config");
+    await cooldown.waitFor();
+    assert.equal(await cooldown.inputValue(), "37");
+    await category.selectOption("system");
+    assert.equal(await memoryProvider.inputValue(), "deepseek");
+    assert.deepEqual(await page.evaluate(() => window.__mock.state.config), expected);
     await openTab("users");
     await page.locator(".identity-card").first().waitFor();
     await page.getByRole("button", { name: "展开会话", exact: true }).first().click();

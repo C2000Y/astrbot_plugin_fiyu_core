@@ -4,6 +4,72 @@ const assert=require("node:assert/strict"),path=require("node:path"),os=require(
 const http=require("node:http"),{execFileSync}=require("node:child_process"),{chromium}=require("playwright");
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"fiyu-preview-"));
 const plugin=path.resolve(__dirname,".."),file=path.join(tmp,"preview.html");
+// Exercise the actual list view, including the keyboard path on a narrow viewport.
+async function checkConfigSearch(page) {
+  const category = page.getByLabel("配置模块分类");
+  const search = page.getByLabel("全局配置搜索");
+  const field = key => page.locator(`#page [data-field="${key}"]`);
+  const keys = () => page.locator("#page .field .key").allTextContents();
+  const focused = async key => {
+    assert.equal(await category.inputValue(), "system");
+    assert.equal(await search.inputValue(), "");
+    assert.equal(await page.locator("#page .config-focus").getAttribute("data-field"), key);
+    const rect = await field(key).boundingBox();
+    const top = await page.locator(".config-controls").evaluate(el =>
+      Math.max(0, el.getBoundingClientRect().bottom));
+    assert.ok(rect.y >= top - 1 && rect.y + rect.height <= page.viewportSize().height, key);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  };
+
+  assert.deepEqual(await page.evaluate(async () =>
+    (await window.AstrBotPluginView.apiGet("config")).ui_preferences), {});
+  assert.equal(await category.inputValue(), "conversation");
+  const full = await keys();
+  assert.ok(full.includes("decision.attention_cooldown_seconds"));
+  assert.ok(full.every(k => /^(decision|reply|interrupt|sessions)\./.test(k)));
+  await page.locator('[data-jump-subblock="decision_dynamic"]').click();
+  await page.waitForFunction(() => {
+    const y = document.querySelector("#config-subblock-decision_dynamic .config-subblock-head").getBoundingClientRect().top;
+    return Math.abs(y - document.querySelector(".config-controls").getBoundingClientRect().bottom) <= 1;
+  });
+  assert.equal(await page.locator(".config-subnav [aria-current=true]").getAttribute("data-jump-subblock"),
+    "decision_dynamic");
+  await search.fill("ui27无匹配项xyz987654");
+  assert.deepEqual(await keys(), []);
+  assert.equal(await page.locator(".config-fields-mount .empty").innerText(), "没有匹配的配置字段");
+  assert.equal(await page.getByRole("listbox").innerText(), "没有匹配项");
+  await search.fill("");
+  assert.deepEqual(await keys(), full);
+  assert.equal(await category.inputValue(), "conversation");
+
+  await search.fill("记忆提取模型 Provider ID");
+  assert.equal(await field("models.memory_provider").count(), 0);
+  await page.getByRole("option", {name:/记忆提取模型 Provider ID/}).click();
+  await focused("models.memory_provider");
+  await category.selectOption("conversation");
+  await search.fill("media.tts.native_voice");
+  await search.press("Enter");
+  // The native-only voice field must not cause a backend switch or an unrelated image jump.
+  assert.equal(await field("media.tts.native_voice").count(), 0);
+  assert.equal(await field("media.tts.backend").getByRole("button", {name:"AstrBot"}).getAttribute("aria-pressed"), "true");
+  await focused("media.tts.backend");
+
+  await category.selectOption("conversation");
+  await search.fill("语音合成");
+  await search.press("Enter");
+  const heading = page.locator("#page .config-focus .config-subheading h4");
+  assert.equal(await heading.innerText(), "语音合成");
+  const desktop = page.viewportSize();
+  await page.setViewportSize({width:390, height:844});
+  await category.selectOption("conversation");
+  await search.fill("models.memory_provider");
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await focused("models.memory_provider");
+  assert.equal(await page.locator("#dirtyStatus").textContent(), "当前已保存");
+  await page.setViewportSize(desktop);
+}
+
 async function main(){
   let browser, server;
   try {
@@ -20,6 +86,8 @@ async function main(){
     const errors=[];page.on("pageerror",e=>errors.push(e.message));
     await page.goto("http://127.0.0.1:"+server.address().port);
     await page.locator("#nav [data-module=config]").click();
+    await page.getByLabel("配置模块分类").waitFor();
+    await checkConfigSearch(page);
     await page.getByLabel("配置模块分类").selectOption("knowledge");
     await page.locator(".web-provider-dialog").waitFor({state:"detached"});
     await page.getByRole("button",{name:"配置 TinyFish",exact:true}).click();
@@ -68,6 +136,22 @@ async function main(){
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.locator("#dialogClose").isVisible());
     await page.locator("#dialogClose").click();
+    // The preview advertises a configured local key. It must never populate the editor.
+    await page.locator("#nav [data-module=learning]").click();
+    await page.locator("#sectionTabs [data-tab=external]").click();
+    const keyButton = page.getByRole("button", {name:"独立密钥", exact:true}).first();
+    await keyButton.click();
+    const secret = page.locator('#dialog input[type="password"]');
+    assert.equal(await secret.inputValue(), "");
+    assert.equal(await secret.getAttribute("autocomplete"), "new-password");
+    await secret.fill("ui27-synthetic-marker");
+    await page.locator("#dialogClose").click();
+    assert.equal(await secret.inputValue(), "");
+    await keyButton.click();
+    assert.equal(await secret.inputValue(), "");
+    await page.locator("#dialogClose").click();
+    assert.ok(!JSON.stringify(await page.evaluate(() => window.AstrBotPluginView.apiGet("config")))
+      .includes("ui27-synthetic-marker"));
     await page.evaluate(()=>{
       const bridge=window.AstrBotPluginView, original=bridge.apiGet;
       bridge.apiGet=(route,query)=>{
