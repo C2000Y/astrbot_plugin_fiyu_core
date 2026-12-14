@@ -219,6 +219,37 @@ async function submit() {
     .dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
   await until(() => !$("#dialog").open);
 }
+// Advance the blur callbacks explicitly. An earlier blur must not hide fresh results.
+function checkRefocus(search, category) {
+  const {setTimeout, clearTimeout} = w;
+  const pending = new Map();
+  let serial = 0;
+  w.setTimeout = fn => { pending.set(++serial, fn); return serial; };
+  w.clearTimeout = id => pending.delete(id);
+  const flush = () => {
+    const callbacks = [...pending.values()];
+    pending.clear();
+    callbacks.forEach(fn => fn());
+  };
+  try {
+    search.focus();
+    fill(search, "decision.enabled");
+    category.focus();
+    search.focus();
+    fill(search, "models.memory_provider");
+    flush();
+    assert.equal(doc.activeElement, search);
+    assert.equal(search.getAttribute("aria-expanded"), "true");
+    assert.equal($(".config-suggestions").hidden, false);
+    assert.equal($(".config-suggestion strong").textContent, "记忆提取模型 Provider ID");
+    category.focus();
+    flush();
+    assert.equal($(".config-suggestions").hidden, true);
+    assert.equal(search.getAttribute("aria-expanded"), "false");
+  } finally {
+    Object.assign(w, {setTimeout, clearTimeout});
+  }
+}
 async function main() {
   w.scrollTo=()=>{};
   w.eval(fs.readFileSync(path.join(src, "app.js"), "utf8"));
@@ -226,10 +257,15 @@ async function main() {
   tab("config");
   await until(() => $("#saveConfig"));
   const search = $('input[placeholder="搜索模块、分区、功能…"]');
-  fill(search,"记忆");
-  assert.ok($("#page").textContent.includes("models.memory_provider"));
   const category=$(".category-picker select");
   assert.equal(category.options.length,8);
+  assert.equal(category.value, "conversation");
+  checkRefocus(search, category);
+  fill(search,"记忆");
+  assert.equal($('[data-field="models.memory_provider"]'), null);
+  category.value="";
+  category.dispatchEvent(new w.Event("change",{bubbles:true}));
+  assert.ok($("#page").textContent.includes("models.memory_provider"));
   category.value="memory";
   category.dispatchEvent(new w.Event("change",{bubbles:true}));
   assert.ok([...doc.querySelectorAll(".field .key")].every(k=>/^(memory|habits|learning|research)\./.test(k.textContent)));

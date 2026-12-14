@@ -4,7 +4,7 @@
 
 ## 运行环境
 
-使用名为 astrbot_plugin_fiyu_core 的插件目录。以下命令从父目录运行。Python 使用模拟 Provider，真实 SDK 组依赖可导入的 AstrBot 4.29.x。Node 两项分别验证管理数据流、独立预览桥接。
+使用名为 astrbot_plugin_fiyu_core 的插件目录。以下命令从父目录运行。Python 使用模拟 Provider，真实 SDK 组依赖可导入的 AstrBot 4.29.x。下列两项 Node 基础检查分别验证管理数据流、独立预览桥接。完整 WebUI 回归见下节。
 
 ```sh
 python -m unittest discover -s astrbot_plugin_fiyu_core/tests -p "test_*.py" -q
@@ -12,9 +12,33 @@ node astrbot_plugin_fiyu_core/tests/test_identity_dashboard.cjs
 node astrbot_plugin_fiyu_core/tests/test_preview.cjs
 ```
 
-在插件目录运行可选的 `node tests/test_dashboard_dom.cjs`（jsdom）和 `node tests/test_preview_browser.cjs`（Playwright 与 Chromium，可通过 FIYU_CHROMIUM 指定可执行文件）。后者仍使用模拟桥接。真实宿主登录、网络、客户端和费用需独立取证。早期包升级可用 [verify_upgrade_v012.py](../tests/verify_upgrade_v012.py) 加受支持旧 ZIP 路径验证，不能替代真实快照恢复。
+真实宿主登录、网络、客户端和费用需独立取证。早期包升级可用 [verify_upgrade_v012.py](../tests/verify_upgrade_v012.py) 加受支持旧 ZIP 路径验证，不能替代真实快照恢复。
 
 在 Launcher 隔离 4.29.3 或 4.29.4 测试实例、数据目录和测试账号。先核对调用上限，使用合成身份与授权媒体。未经明确授权不触发真实付费调用或外发。记录版本、提交、日期与插件时区、平台、测试编号、前置配置、预期与实际、可复测的脱敏标识。不要上传原始日志、签名地址和身份数据。
+
+### UI-27 配置页交互规范
+
+在仓库根目录执行。使用独立测试环境的 Node、jsdom、Playwright 与 Chromium。测试脚本使用临时回环服务和合成桥接。指定可导入项目的 Python 以及本机 Chromium 路径，JS 依赖放在测试环境，不随插件打包。预览只含合成数据，重新加载预览会重置模拟配置。验证保存后重载使用有持久化模拟响应的 test_dashboard.cjs。
+
+```sh
+set -e
+export PYTHONDONTWRITEBYTECODE=1
+export FIYU_TEST_PYTHON="$(command -v python)"
+export FIYU_CHROMIUM="$(command -v chromium)"
+out=$(mktemp -d)
+"$FIYU_TEST_PYTHON" tests/build_webui_preview.py "$out/preview.html"
+for script in tests/test_*.cjs
+do
+    node "$script"
+done
+```
+
+1. 用全新浏览器上下文、空本地偏好及空宿主偏好打开配置中心。列表默认选「对话与回复」，当前 Schema 对应 8 个子导航按钮。具体分类只显示相应配置与匹配的分区。点子导航后核对当前高亮、标题与工具栏的相对位置。
+2. 「全部模块」显示各组非旧版字段与所选后端适用子字段，子导航为空且隐藏。切回具体分类恢复导航。用 [jsdom](../tests/test_dashboard_dom.cjs) 将实际键集合与后端 SCHEMA 按上述可见规则逐项比较。另测后端切换后各自草稿。
+3. 表单过滤始终服从当前分类。输入「记忆」时不在「对话与回复」中要求 models.memory_provider。保持查询切至「全部模块」后必须找到它。选「记忆与学习」后用 ordinary_days 定位 memory.ordinary_days。无匹配时表单和建议分别显示空态。清空查询应恢复当前分类的完整字段集合。
+4. 列表搜索建议跨分类。用可控时钟在失焦后立即重新聚焦并输入新关键词，执行上次失焦的关闭时限后，新建议和 aria-expanded 必须保持打开。再次真正离开搜索框时应正常关闭。用「记忆提取模型 Provider ID」或 models.memory_provider，经点击及键盘选择，切至「模型、预算与日志」，清空搜索，核对目标字段高亮并在视口内。复合项「语音合成」定位到对应小节。以 AstrBot 作为语音合成后端时，选择 media.tts.native_voice 应定位 media.tts.backend 开关，不能自动切换后端或污染草稿。处理流程弹窗内的搜索仍限定在当前模块。
+5. 搜索后编辑字段，切换分类、清空、跨模块定位及列表与处理流程切换均保留未保存草稿。隐藏无效字段也必须阻止提交。模拟保存拒绝，确认运行配置不变、草稿与修订号保留、按钮恢复。用户再次提交后核对请求与重载值，未编辑字段不变。独立密钥框只输入合成标记，检查密码类型、空初值、关闭清空和配置不回显。
+6. [主页面](../tests/test_dashboard.cjs)和[预览](../tests/test_preview_browser.cjs)覆盖桌面、短窗口、390×844 移动视口，无横向溢出。无提交弹窗用右上角关闭按钮，提交弹窗保留取消与保存。主表单限定在 #page，避免命中隐藏弹窗残留控件。完整执行 test_identity_dashboard、test_preview、test_v036_dashboard、test_v038_dashboard、test_v039_dashboard，覆盖既有导航、总览、预设、管理页、日志与用量。T-06 仍需实际 AstrBot 嵌入环境验收。
 
 ### REF-07 存储行为回放
 

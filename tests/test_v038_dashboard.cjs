@@ -87,8 +87,13 @@ async function main(){
     const nav=t=>page.locator('[data-module="'+t+'"]');
     const leaf=t=>page.locator('#sectionTabs [data-tab="'+t+'"]');
     const dlg=page.locator("#dialog");
-    const field=key=>page.locator('[data-field="'+key+'"]');
-    const dfield=t=>dlg.locator(".form-line").filter({has:dlg.getByText(t,{exact:true})});
+    const closeWithoutSubmit = async () => {
+      assert.equal(await dlg.locator("#dialogActions").isVisible(), false);
+      await dlg.locator("#dialogClose").click();
+      await dlg.waitFor({state:"hidden"});
+    };
+    const field=key=>page.locator('#page [data-field="'+key+'"]');
+    const dfield=t=>dlg.locator(".form-line").filter({has:exact(t)});
     const mobile=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"horizontal overflow in "+await page.locator("#pageTitle").textContent());
     await exact("今日模型用量 · 2026-12-02").waitFor();
     assert.equal(await exact("合格排位").count(),0);
@@ -97,7 +102,12 @@ async function main(){
     await exact("高分排位 · 本地抽样").waitFor();
     assert.equal(await leaf("external").getAttribute("aria-pressed"),"true");
     await nav("config").click();
-    await page.locator(".category-picker select").waitFor();
+    const category = page.getByLabel("配置模块分类");
+    await category.waitFor();
+    assert.equal(await category.inputValue(), "conversation");
+    assert.equal(await page.locator(".config-subnav button").count(), 8);
+    await category.selectOption("");
+    assert.equal(await page.locator(".config-subnav").isVisible(), false);
     assert.equal(await page.locator(".config-subnav button").count(),0);
     await page.locator(".category-picker select").selectOption("conversation");
     assert.ok(await page.locator(".config-subnav button").count()>0);
@@ -107,7 +117,7 @@ async function main(){
     assert.ok((await page.locator(".flow-layout").textContent()).includes("结束冷却 33 秒"));
     await page.locator(".flow-node").filter({hasText:"关注窗口 / 冷却 / 动态采样"}).click();
     assert.equal(await dlg.locator('[data-field="decision.attention_cooldown_seconds"] input').inputValue(),"33");
-    await page.locator("#dialogCancel").click();
+    await closeWithoutSubmit();
     await btn("列表配置").click();
     await page.locator(".category-picker select").selectOption("conversation");
     assert.equal(await field("decision.attention_cooldown_seconds").locator("input").inputValue(),"33");
@@ -132,7 +142,7 @@ async function main(){
     assert.equal(await page.locator(".usage-legend span").count(),2);
     await page.locator(".usage-day").last().click();
     assert.ok((await dlg.textContent()).includes("合计 150 Token"));
-    await page.locator("#dialogCancel").click();
+    await closeWithoutSubmit();
     await page.locator(".panel").filter({has:exact("每日用量趋势")}).locator("select").first().selectOption("module");
     await page.waitForFunction(()=>document.querySelector(".usage-legend")?.textContent.includes("读空气"));
     await nav("people").click();
@@ -147,7 +157,7 @@ async function main(){
     await exact("鲸鱼笑哭").waitFor();
     await page.locator(".sticker-thumb").click();
     await dlg.locator("img.sticker-full").waitFor();
-    await page.locator("#dialogCancel").click();
+    await closeWithoutSubmit();
     await btn("锁定").click();
     await btn("解锁").waitFor();
     await page.setViewportSize({width:390,height:844});
