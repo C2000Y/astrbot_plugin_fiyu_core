@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -318,7 +319,8 @@ class ConversationMedia:
                 raise ModelFailure("media_download_failed") from None
         return result
 
-    async def draw(self, meta, state, target, prompt, edit, count, interruption, *, before=None, bound_pictures=None):
+    async def draw(self, meta, state, target, prompt, edit, count, interruption, *,
+                   before=None, bound_pictures=None, on_confirmed: Callable[[int], None] | None = None):
         if not prompt or len(prompt) > 1000 or contains_dsml(prompt) or unsafe_secret(prompt):
             raise ModelFailure("invalid_response")
         if not self.host.media_supported(target.event, "image") or not await self.meter.authorized("image", meta):
@@ -350,7 +352,7 @@ class ConversationMedia:
         ), interruption)
         if not generated:
             return Delivery()
-        return await self.deliver("image", meta, target, generated, interruption)
+        return await self.deliver("image", meta, target, generated, interruption, on_confirmed=on_confirmed)
 
     async def speak(self, meta, target, text, interruption):
         if not self.host.media_supported(target.event, "audio") or contains_dsml(text) or unsafe_secret(text):
@@ -392,7 +394,8 @@ class ConversationMedia:
             return Delivery()
         return await self.deliver("tts", meta, target, [audio], interruption)
 
-    async def deliver(self, kind, meta, target, media, interruption):
+    async def deliver(self, kind, meta, target, media, interruption, *,
+                      on_confirmed: Callable[[int], None] | None = None):
         if interruption.is_set() or not await self.meter.authorized(kind, meta):
             return Delivery()
         format_hint = "image" if kind == "image" else "audio"
@@ -414,7 +417,11 @@ class ConversationMedia:
                     attempted = True
                     self.log.emit("MEDIA", "adapter_submit", scope=meta["scope"], task=kind,
                                   job=meta.get("job", ""), stage="deliver", count=index+1)
-                    return bool(await self.host.send_media(target.event, format_hint, str(path)))
+                    ok = bool(await self.host.send_media(target.event, format_hint, str(path)))
+                    # Publish the confirmed prefix before control returns to the waiting job.
+                    if ok and on_confirmed is not None:
+                        on_confirmed(submitted + 1)
+                    return ok
 
                 try:
                     ok = await asyncio.wait_for(submit(), timeout=20)

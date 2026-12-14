@@ -232,10 +232,19 @@ flowchart TD
     F --> M["按作业身份清理并登记近期状态"]
     I --> M
     L --> M
-    K --> M
+    K -->|图片逐张确认| N["同步保存本作业已确认张数"]
+    K -->|没有确认| M
+    N -->|正常结束或取消| O["一次聚合记账，取消时限时收尾"]
+    K -->|已确认语音| P["按原语音路径记账"]
+    O --> M
+    P --> M
 ```
 
 **计量边界。** MediaGateway.run 在 wait_for 创建的子协程内完成最后检查。改图在此先复核引用来源。进入实际调用前取消不计供应商用量。进入后本地取消不证明远端已撤回，沿用回执优先、未知时预估的结算规则。ConversationMedia 在适配器子协程内复核取消和实时权限。已确认的图片与语音按提交数记账，即使本地作业随后标为 cancelled。未知提交不自动重发。观察模式仍回调 Engine 复核上下文与禁用状态，禁用媒体动作再进主模型。
+
+**图片部分提交（CHAT-14）。** [ConversationMedia.draw / deliver](../core/conversation_media.py) 仅在适配器返回肯定结果时同步通知当前作业。已确认张数只保存在本次 _run 局部，下一张等待授权或投递时也能取得。正常返回使用 Delivery.submitted，任务取消且 Delivery 尚未返回时使用已确认前缀。两条路径互斥，不重发。只有正数进入 [SubmissionLedger.media](../core/delivery.py)，一次更新直接回复状态、replied、sent_parts、聚合历史及按设置启用的互动。供应商的用量和预留由原网关独立结算。
+
+[MediaJobs._record_images](../core/media_jobs.py) 持有并等待唯一的记账子任务。用户取消设置作业事件，已在途的肯定回执仍有效。作业被取消或 Engine.stop 时，从开始取消收尾起给记账最多 10 秒宽限，沿用 SQLite 一次忙等待的时长。重复取消不延长截止时间。到期记录 accounting_timeout，取消并回收写入协程，再传播取消。原有多步写入不具备跨表原子性，线程内已启动的 SQLite 操作可能仍结束于超时之后。数据库失败、超时或进程强杀可能留下部分记录，不能据此推断平台未收到或自动补发。
 
 ### CHAT-10 的消息顺序
 
@@ -380,8 +389,12 @@ flowchart TD
     N --> P["授权历史回查"]
     O --> Q["视觉观察、缓存或 inspect_image 复查"]
     P --> Q
-    Q -->|已授权描述| K
-    Q -->|历史开启| CAP["ChatHistory.save_vision 逐图更新已有记录"]
+    Q --> V["登记本轮全部有效授权描述"]
+    V -->|可缓存的新结果| CACHE["逐项写 image_cache"]
+    V -->|无需写缓存| AUTH["返回前重查素材权限"]
+    CACHE -->|尝试完成，含单项失败| AUTH
+    AUTH -->|已授权描述| K
+    AUTH -->|历史开启| CAP["ChatHistory.save_vision 逐图更新已有记录"]
     CAP -->|单项失败| WARN["记录脱敏诊断，继续其他描述"]
 ```
 
@@ -393,7 +406,9 @@ flowchart TD
 
 **附件与历史。** [ChatHistory.index_for_chat](../core/chat_history.py) 为聊天流程逐个写历史索引。入站图片和音视频先暂存，索引尝试结束后再同步发布本条消息的短期引用，保留原始编号、来源与顺序。音视频缓存仍受 STT 或 Omni 权限约束。图片索引失败不派发该图的归档，也不改走表情收录。已授权音视频理解成功后，索引或说明写入失败不覆盖已取得的结果，转写仍需原有授权与用户规则复核。历史缺项可能影响后续回查。
 
-**视觉结果写回。** [Engine._describe_vision 与 _inspect_images](../core/engine.py) 在原有素材授权和可见性复核后使用识别结果。历史开启时，[ChatHistory.save_vision](../core/chat_history.py) 对普通识图、主动观察、OCR、缓存复用和工具复查的描述按 scope 与 asset_id 逐项 UPDATE。图片不补建索引，不覆盖后台归档维护的文件状态。图片与音视频共用说明写入的异常隔离逻辑。单项失败记录 asset_caption_failed 和原阶段，当前结果仍可用于判断、回复和工具返回，取消继续向上传播。独立的 image_cache 由 VisionService 管理。
+**视觉结果写回。** [Engine._describe_vision 与 _inspect_images](../core/engine.py) 在原有素材授权和可见性复核后使用识别结果。历史开启时，[ChatHistory.save_vision](../core/chat_history.py) 对普通识图、主动观察、OCR、缓存复用和工具复查的描述按 scope 与 asset_id 逐项 UPDATE。图片不补建索引，不覆盖后台归档维护的文件状态。图片与音视频共用说明写入的异常隔离逻辑。单项失败记录 asset_caption_failed 和原阶段，当前结果仍可用于判断、回复和工具返回，取消继续向上传播。
+
+**图片描述缓存（VIS-05）。** [VisionService.describe](../core/vision.py) 先按授权复核结果登记本轮新取得的非空描述，再按原顺序逐项写 image_cache。单项异常只记录 image_cache_write_failed、阶段、任务与异常类型等脱敏字段。继续写其他项，取消向上传播。按原顺序和消息归属返回前再次复核权限。沿用作用域、模型、内容摘要和 OCR 隔离规则，聚焦复查不写通用缓存。缓存写入失败可能让后续轮次重新识别，本轮不重试模型。
 
 **媒体。** 图片入站后用 asset_ids 追踪关联、下载、归档和复查。前台取图与后台持久化有各自的结果，归档成功无法证明本轮已看图。近期素材按会话和请求对象筛选，inspect_image 按编号及关注点复查。历史回查还受文件存在与原会话权限约束。音视频入口在显式请求、普通观察和转写之间选择。生成或编辑可以经历多轮素材收集，最终动作由 MediaJobs 调度，取消、过期及撤权均须检查。
 
