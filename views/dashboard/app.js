@@ -2565,8 +2565,20 @@ function configSearchBox({value="",family="",onInput=()=>{},onPick,placeholder="
   const field=input(value,v=>{onInput(v);render();},placeholder);
   field.setAttribute("role","combobox");field.setAttribute("aria-label",family?"模块内搜索":"全局配置搜索");
   field.setAttribute("aria-expanded","false");field.setAttribute("autocomplete","off");
-  field.addEventListener("focus",render);
-  field.addEventListener("blur",()=>{setTimeout(()=>{menu.hidden=true;field.setAttribute("aria-expanded","false");},150);});
+  // A quick return to the search box starts a new set of suggestions.
+  let hideTimer = null;
+  field.addEventListener("focus", () => {
+    if (hideTimer !== null) clearTimeout(hideTimer);
+    hideTimer = null;
+    render();
+  });
+  field.addEventListener("blur", () => {
+    hideTimer = setTimeout(() => {
+      hideTimer = null;
+      menu.hidden = true;
+      field.setAttribute("aria-expanded", "false");
+    }, 150);
+  });
   field.addEventListener("keydown",e=>{
     if(e.key==="Escape"){menu.hidden=true;field.setAttribute("aria-expanded","false");return;}
     if(!selectList.length||menu.hidden)return;
