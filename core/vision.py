@@ -85,6 +85,15 @@ def parse_captions(text, count):
         raise ModelFailure("invalid_response") from None
     shape = "array"
     if isinstance(result, dict):
+        # Only the requested captions field can split one uploaded image into details.
+        parts = result.get("captions")
+        if count == 1 and isinstance(parts, list) and len(parts) > 1:
+            if not all(isinstance(part, str) for part in parts):
+                raise ModelFailure("invalid_response")
+            details = [caption(part) for part in parts]
+            if not all(details):
+                raise ModelFailure("invalid_response")
+            return ["\n".join(details)], "single_merged"
         result = result.get("captions", result.get("descriptions"))
         shape = "object"
     if count == 1 and isinstance(result, str):
