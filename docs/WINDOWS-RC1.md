@@ -1,4 +1,4 @@
-# Windows ECS 实机验收单 · Fiyu Core v0.3.14 RC1
+# Windows ECS 实机验收单 · Fiyu Core v0.3.14 RC2
 
 只用于 AstrBot Launcher 的独立测试实例。每次填写一份[验收记录](RELEASE.md#跨版本实机验收)，4.29.3 / 4.29.4 与 QQ Official WebSocket / Webhook 分栏，不把一个组合的结果外推给其他组合。以下为待执行步骤。
 
@@ -47,13 +47,14 @@
 - **前置与费用**　可能付费，先确认视觉、绘图/改图、TTS、转写和视频各自额度。准备甲乙各自授权、自制 A 红圆、B 蓝方两图、短音频与短视频。确认历史、图片缓存、素材权限、FFmpeg 及后端可用。
 - **消息**　`@肥鱼 分别说出这两张图的形状和颜色`、`@肥鱼 只读图上的文字`、`@肥鱼 改图：按图1动作画图2角色`、`停`、`@肥鱼 画两张不同的纸船`、`取消画图`、`@肥鱼 用语音说测试通过`、`@肥鱼 转写这段语音`、`@肥鱼 分析刚才的视频`。
 - **操作**　先图后问、先问后图、重复图、重启后回查各一次，另测撤权与乙的独立素材。改图缺图时观察等待，原轮次仍可停止时发停再发无关图。区分原轮次已结束的独立等待，另发明确媒体取消。绘图分别在授权中、提交后取消。仅在独立沙箱允许时，首张确认、第二张未确认期间正常停插件，重启核对。再测 QQ 音视频播放。长观历史容量、到期和主动观察。微信未配对时保持待验。
+- **VIS-06**　先对带自制标牌的单图做普通识别，再追问「请详细复查标牌的颜色、文字和相对位置」。确认实际进入 inspect_image、detail 且有 focus。对照两张不同图和部分缓存命中。单图返回多段时应见 response_shape.outcome=single_merged、count=1，image_inspected.output_count=1，同一编号有描述且不在 missing，历史可回查，通用缓存仍为原描述。核对视觉请求数、耗时、用量和账单。只返回一段或未调用工具时，多段场景仍待验，不反复付费碰运气。
 - **通过线**　多图顺序正确，缓存可用时复用，撤权不读旧描述，不串图。已停止请求的等待不接无关图，新等待保留。提交前已取消不调用供应商，提交后据实结算。本地取消不证明远端取消。两图已生成且仅首张确认时，用量 2，历史、sent_parts、replied 各增 1。未确认不算成功。停机超时、硬杀和未知扣费分别报告。
 - **日志与失败材料**　VISION.image_association / image_download / image_summary / response_shape / image_cache_write_failed，MEDIA.awaiting_input / attachment_matched / job_queued / job_started / cancel_requested / job_finished / accounting_timeout。附脱敏素材序号、每张确认时点、重启前后历史条数、预留及供应商用量。
 
 ## T-06　P1　管理页、账户与配置一致性
 
 - **前置与费用**　页面和保存免费。连接测试、余额查询、外部额度与提醒可能消耗调用次数或费用，另行授权。管理员登录，保留原配置副本。用空偏好的桌面浏览器并模拟 1050×450、850×240、390×844。
-- **输入**　搜索框依次输入 `记忆`、`models.memory_provider`、`media.tts.native_voice`、`不存在的项目RC1`。保存后如已允许模型调用，发 `@肥鱼 请只回复配置检查完成`。
+- **输入**　搜索框依次输入 `记忆`、`models.memory_provider`、`media.tts.native_voice`、`不存在的项目RC2`。保存后如已允许模型调用，发 `@肥鱼 请只回复配置检查完成`。
 - **操作**　进入配置中心，修改一项非敏感草稿，先分类过滤，再选跨分类建议，试子导航、快速重新聚焦、清空和全部模块。切换后检查草稿。用超出范围的限频值验证错误提示，恢复有效值。浏览器临时阻断单次保存请求模拟失败，解除后明确保存并刷新。检查 JSON、预设、TinyFish 分组、Exa 单独保存和其他路由草稿。仅在授权账户测试时手动查额度，重启、跨日再查提醒冷却。
 - **通过线**　默认对话与回复，全部模块无子导航，分类内过滤与全局建议各自生效。隐藏字段定位父控件，后端不被改变。失败不报成功，成功重载一致，敏感值遮蔽。独立保存不覆盖其他草稿。额度实测、估计、未知清晰，日界与提醒无重复。
 - **日志与失败材料**　浏览器控制台及保存请求状态、Launcher 插件 API 日志、CORE.started、WEB.probe / quota_refresh、BALANCE.check_failed / low_balance_notification。附去标识截图、视口、字段键及响应码，不导出含令牌的 HAR。
@@ -76,14 +77,14 @@
 
 ## T-09　P0　安装、升级与成套回退
 
-- **前置与费用**　停机复制、校验和本地只读检查免费。禁外部任务；如用聊天验证则可能付费。准备旧 ZIP、完整旧数据和 RC1。以下在 Windows PowerShell、ZIP 所在目录运行，路径按 Launcher 实例实际分配填写。备份根目录选择插件和数据目录之外的空闲位置。
+- **前置与费用**　停机复制、校验和本地只读检查免费。禁外部任务；如用聊天验证则可能付费。准备旧 ZIP、完整旧数据和 RC2。以下在 Windows PowerShell、ZIP 所在目录运行，路径按 Launcher 实例实际分配填写。备份根目录选择插件和数据目录之外的空闲位置。
 - **消息**　升级前后各发 `@肥鱼 我的测试纸船叫什么？`。回退后同样盲问，另核对升级后新增的一条合成记录只在新版副本。
 - **操作**　先在旧版记录 T-08 正例、白名单、用量、媒体和 Dota 状态。Launcher 正常停止实例，确认进程退出。保存旧插件代码及 ZIP。执行以下校验和备份。不得复制运行中的主库代替完整备份。
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$zip = ".\Fiyu-Core-v0.3.14-RC1.zip"
-$expected = "7e16ff6a88141deed4fd1a568e6a066b75235d3f3af0348d218bb3e3ab4dedbc"
+$zip = ".\Fiyu-Core-v0.3.14-RC2.zip"
+$expected = "d41e1e42418fd28ceb7331e26b6ce64eea1b4fc181155601f89eefcad8c64a36"
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw "包摘要不符" }
 $data = (Resolve-Path (Read-Host "输入测试实例插件数据目录")).Path
 if ((Split-Path $data -Leaf) -ne "astrbot_plugin_fiyu_core") { throw "请复核目录" }
@@ -103,7 +104,7 @@ if (Compare-Object (Get-FiyuManifest $data) (Get-FiyuManifest $before)) { throw 
 Write-Output $save
 ```
 
-- 使用 Launcher 测试实例的插件管理上传 RC1，保留原数据目录，若启动时需宿主在线则先隔离消息入口及外部任务。复核版本、配置和账本，重启两次。完成 T-01～08 后停机，先另存整套新版数据，再把当前数据目录移到独立位置。恢复旧代码，复制 before 到原数据路径，比较清单后启动。禁止把目录叠加或直接让旧包接管新库。保留旧、新两套，测试结束维持停用。
+- 使用 Launcher 测试实例的插件管理上传 RC2，保留原数据目录，若启动时需宿主在线则先隔离消息入口及外部任务。复核版本、配置和账本，重启两次。完成 T-01～08 后停机，先另存整套新版数据，再把当前数据目录移到独立位置。恢复旧代码，复制 before 到原数据路径，比较清单后启动。禁止把目录叠加或直接让旧包接管新库。保留旧、新两套，测试结束维持停用。
 - **通过线**　启动正常、同一请求无重复消费。旧数据、配置、媒体文件、快照和独立账本匹配。对停机副本用只读 SQLite 执行 `PRAGMA user_version`、`PRAGMA quick_check`、`PRAGMA integrity_check`、`PRAGMA foreign_key_check`，主库应为 7、ok、ok、无行。恢复后以备份时间点为准。
 - **日志与失败材料**　Launcher 安装与加载结果、CORE.started / stopped / task_error、MEDIA.ledger_unavailable、SQLite 返回码。附旧新摘要、进程停止时间、可用空间、清单差异数量和脱敏异常类型。
 
