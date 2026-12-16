@@ -1,6 +1,6 @@
-# Windows ECS 实机验收单 · Fiyu Core v0.3.14 RC2
+# Windows ECS 实机验收单 · Fiyu Core v0.3.14
 
-只用于 AstrBot Launcher 的独立测试实例。每次填写一份[验收记录](RELEASE.md#跨版本实机验收)，4.29.3 / 4.29.4 与 QQ Official WebSocket / Webhook 分栏，不把一个组合的结果外推给其他组合。以下为待执行步骤。
+只用于 AstrBot Launcher 的独立测试实例。每次填写一份[验收记录](RELEASE.md#跨版本实机验收)，4.29.3 / 4.29.4 与 QQ Official WebSocket / Webhook 分栏，不把一个组合的结果外推给其他组合。以下步骤可用于复验。已测场景和剩余缺口以验收记录为准。
 
 ## 准备与判定
 
@@ -77,13 +77,13 @@
 
 ## T-09　P0　安装、升级与成套回退
 
-- **前置与费用**　停机复制、校验和本地只读检查免费。禁外部任务；如用聊天验证则可能付费。准备旧 ZIP、完整旧数据和 RC2。以下在 Windows PowerShell、ZIP 所在目录运行，路径按 Launcher 实例实际分配填写。备份根目录选择插件和数据目录之外的空闲位置。
+- **前置与费用**　停机复制、校验和本地只读检查免费。禁外部任务；如用聊天验证则可能付费。准备旧 ZIP、完整旧数据和正式包。以下在 Windows PowerShell、ZIP 所在目录运行，路径按 Launcher 实例实际分配填写。备份根目录选择插件和数据目录之外的空闲位置。
 - **消息**　升级前后各发 `@肥鱼 我的测试纸船叫什么？`。回退后同样盲问，另核对升级后新增的一条合成记录只在新版副本。
 - **操作**　先在旧版记录 T-08 正例、白名单、用量、媒体和 Dota 状态。Launcher 正常停止实例，确认进程退出。保存旧插件代码及 ZIP。执行以下校验和备份。不得复制运行中的主库代替完整备份。
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$zip = ".\Fiyu-Core-v0.3.14-RC2.zip"
+$zip = ".\Fiyu-Core-v0.3.14.zip"
 $expected = "d41e1e42418fd28ceb7331e26b6ce64eea1b4fc181155601f89eefcad8c64a36"
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw "包摘要不符" }
 $data = (Resolve-Path (Read-Host "输入测试实例插件数据目录")).Path
@@ -104,7 +104,7 @@ if (Compare-Object (Get-FiyuManifest $data) (Get-FiyuManifest $before)) { throw 
 Write-Output $save
 ```
 
-- 使用 Launcher 测试实例的插件管理上传 RC2，保留原数据目录，若启动时需宿主在线则先隔离消息入口及外部任务。复核版本、配置和账本，重启两次。完成 T-01～08 后停机，先另存整套新版数据，再把当前数据目录移到独立位置。恢复旧代码，复制 before 到原数据路径，比较清单后启动。禁止把目录叠加或直接让旧包接管新库。保留旧、新两套，测试结束维持停用。
+- 使用 Launcher 测试实例的插件管理上传正式包，保留原数据目录，若启动时需宿主在线则先隔离消息入口及外部任务。复核版本、配置和账本，重启两次。完成 T-01～08 后停机，先另存整套新版数据，再把当前数据目录移到独立位置。恢复旧代码，复制 before 到原数据路径，比较清单后启动。禁止把目录叠加或直接让旧包接管新库。保留旧、新两套，测试结束维持停用。
 - **通过线**　启动正常、同一请求无重复消费。旧数据、配置、媒体文件、快照和独立账本匹配。对停机副本用只读 SQLite 执行 `PRAGMA user_version`、`PRAGMA quick_check`、`PRAGMA integrity_check`、`PRAGMA foreign_key_check`，主库应为 7、ok、ok、无行。恢复后以备份时间点为准。
 - **日志与失败材料**　Launcher 安装与加载结果、CORE.started / stopped / task_error、MEDIA.ledger_unavailable、SQLite 返回码。附旧新摘要、进程停止时间、可用空间、清单差异数量和脱敏异常类型。
 

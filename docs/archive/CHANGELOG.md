@@ -4,6 +4,7 @@
 
 | 版本 | 主要变动 |
 |---|---|
+| [v0.3.14](https://github.com/C2000Y/astrbot_plugin_fiyu_core/blob/v0.3.14/docs/RELEASE.md) · [正式包](https://github.com/C2000Y/astrbot_plugin_fiyu_core/releases/tag/v0.3.14) | R1～R5 重构、聊天与媒体修复、UI-27、VIS-06。部分实机通过，保留恢复、账单、权限和媒体等缺口 |
 | v0.3.13 · [原稿](releases/RELEASE-0.3.13.md) · [验收版](releases/RELEASE-0.3.13-acceptance.md) | 轮次、公开查询及图片诊断。QQ 合批、静态图复用等部分实机通过，T-01～09 续验 |
 | [v0.3.12](releases/RELEASE-0.3.12.md) | 分层查询、等待提示、缓存与供应商管理 |
 | [v0.3.11](releases/RELEASE-0.3.11.md) | 联网降级、B 站解析与表达筛选 |
