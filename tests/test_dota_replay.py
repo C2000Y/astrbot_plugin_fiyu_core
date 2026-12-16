@@ -242,11 +242,20 @@ class DotaReplayTests(unittest.IsolatedAsyncioTestCase):
         s = self.service
         entered, resume, manual = asyncio.Event(), asyncio.Event(), asyncio.Event()
         fetch = s._fetch
+        roster_done = asyncio.Event()
 
         async def blocked(url, cfg):
+            # Hold the independent public request until the mock roster returns.
+            # Otherwise its quota thread races resume, changing the byte trace.
             if url == HERO_LIST_URL:
                 entered.set()
                 await resume.wait()
+                try:
+                    return await fetch(url, cfg)
+                finally:
+                    roster_done.set()
+            if url == PUBLIC_STATS_URL:
+                await asyncio.wait_for(roster_done.wait(), 5)
             return await fetch(url, cfg)
 
         async def refresh():
@@ -269,6 +278,8 @@ class DotaReplayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["state"], "今日快照已存在")
         self.assertCountEqual([url for url, _ in self.requests], self.replies)
         self.assertFalse(await s.auto_sync_due(self.cfg))
+        urls = [url for url, _ in self.requests]
+        self.assertLess(urls.index(HERO_LIST_URL), urls.index(PUBLIC_STATS_URL))
         self.snapshot.update(auto=first, manual=second)
 
     async def test_partial_sync_backoff_restart_and_recovery(self):

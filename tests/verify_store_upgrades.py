@@ -40,10 +40,14 @@ def verify_upgrade(version: int) -> None:
         case.assertEqual(upgraded.context(case.scope, 10)[0]["text"], row["text"])
         case.assertEqual(upgraded.list_memories(case.scope)[0]["participant_refs"], [row["ref"]])
         after = case.state()
+        with upgraded.connection() as db:
+            case.assertEqual([r[0] for r in db.execute("PRAGMA integrity_check")], ["ok"])
         snapshot, = case.path.parent.glob("upgrade_backups/*/*.sqlite3")
         case.assertEqual(case.state(snapshot, version), before)
         with closing(sqlite3.connect(snapshot)) as src, closing(sqlite3.connect(case.path)) as dst:
             src.backup(dst)
+            for database in (src, dst):
+                case.assertEqual(database.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
         case.assertEqual(case.state(version=version), before)
         Store(case.path)
         case.assertEqual(case.state(), after)

@@ -2,6 +2,12 @@
 
 本页描述 [metadata.yaml](../metadata.yaml) 对应实现。排查一次回复时先找到轮次和实际命中的分支，再跟进相应模块。配置默认值以 [SCHEMA](../core/config.py) 为准，运行时还要看会话覆盖和当前授权。
 
+## v0.3.14 冻结边界
+
+- 宿主只通过 main.py 和 host.py 进入。Engine 持有服务、会话与受管任务。接入、合批、轮次、决策、模型请求、发送和媒体调度沿下图分工。旧的 Pending、SessionState、TurnControl 仍可从 engine 导入。聊天约束常量由 reply_prompt 提供，记忆意图正则由 ingress 提供。
+- Store 统一暴露异步 call 和同步方法。Store 的三个存储 Mixin 使用同一实例的连接管理，Schema 初始化复用传入连接。DotaService 复用同一套同步状态和配额，解析与统计不反向持有服务。详见第 3、5 节。
+- turn_control 只在 TYPE_CHECKING 下引用会话和 Web 类型。clock 的配置读写在方法内延迟导入 util，避免模块加载时相互初始化。OpenDota 同 URL 的请求由配额组件持有，可在单个调用方取消后继续，不能据 Engine.tasks 为空推断远端已停止。
+
 ## 1. 宿主和生命周期
 
 ```mermaid
@@ -389,7 +395,9 @@ flowchart TD
     N --> P["授权历史回查"]
     O --> Q["视觉观察、缓存或 inspect_image 复查"]
     P --> Q
-    Q --> V["登记本轮全部有效授权描述"]
+    Q -->|命中缓存| V["登记本轮全部有效授权描述"]
+    Q -->|需调用模型| PARSE["按实际上传张数解析，单图可合并多段文本"]
+    PARSE -->|返回后复核授权| V
     V -->|可缓存的新结果| CACHE["逐项写 image_cache"]
     V -->|无需写缓存| AUTH["返回前重查素材权限"]
     CACHE -->|尝试完成，含单项失败| AUTH
@@ -405,6 +413,8 @@ flowchart TD
 **认知卡。** [CognitionService](../core/cognition.py) 根据来源 ID 和修订号计算增量。检查首次门槛、后续增量、时间间隔和应用模式。草稿可审核、拒绝，已有版本可回退。[Store.profile_for_reply](../core/store_profiles.py) 逐条检查来源存在、版本、状态、有效期、屏蔽与习惯授权。一条失效就不注入整卡。跨会话例外要求已共享的授权私聊及可用的 profile 或 core 事实，群内事实不能借统一身份跨群传播。
 
 **附件与历史。** [ChatHistory.index_for_chat](../core/chat_history.py) 为聊天流程逐个写历史索引。入站图片和音视频先暂存，索引尝试结束后再同步发布本条消息的短期引用，保留原始编号、来源与顺序。音视频缓存仍受 STT 或 Omni 权限约束。图片索引失败不派发该图的归档，也不改走表情收录。已授权音视频理解成功后，索引或说明写入失败不覆盖已取得的结果，转写仍需原有授权与用户规则复核。历史缺项可能影响后续回查。
+
+**视觉响应（VIS-06）。** [parse_captions](../core/vision.py) 按本次送入模型的图片数解析。聊天侧用授权、去重、缓存处理后的 missing，网页侧用 [WebService.inspect_images](../core/web.py) 的 paths。仅上传一图时，JSON 对象的 captions 数组若含多项，要求每项都是去空白后非空、通过既有不可用提示过滤的字符串，按原序换行合成一条。任一项无效则整组拒绝。多图须数量相等，按位置匹配，保留空项位置。没有图号的响应无法检测模型自行调换的等长内容。两条路径仍逐图清洗并限制为 1000 字符。网页按正文图片编号返回，沿用本轮观察和网页缓存，不写聊天历史。
 
 **视觉结果写回。** [Engine._describe_vision 与 _inspect_images](../core/engine.py) 在原有素材授权和可见性复核后使用识别结果。历史开启时，[ChatHistory.save_vision](../core/chat_history.py) 对普通识图、主动观察、OCR、缓存复用和工具复查的描述按 scope 与 asset_id 逐项 UPDATE。图片不补建索引，不覆盖后台归档维护的文件状态。图片与音视频共用说明写入的异常隔离逻辑。单项失败记录 asset_caption_failed 和原阶段，当前结果仍可用于判断、回复和工具返回，取消继续向上传播。
 
