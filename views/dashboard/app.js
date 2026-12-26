@@ -492,7 +492,7 @@ function notice(text, kind = "") {
   const e = $("notice");
   e.hidden = !text;
   e.className = "notice " + kind;
-  e.textContent = text || "";
+  e.textContent = redactText(text || "");
 }
 async function get(path, params = {}) {
   if (!bridge) throw new Error("请在 AstrBot 插件可视化视图中打开此页面。");
@@ -1522,7 +1522,8 @@ function switchMode(mode) {
 }
 function parseStrictJson(text){
   if(text.length>250000)throw new Error("配置 JSON 过大");
-  const result=JSON.parse(text);
+  let result;
+  try { result=JSON.parse(text); } catch { throw new Error("配置 JSON 格式错误"); }
   if(!result||Array.isArray(result)||typeof result!=="object")throw new Error("JSON 根必须是对象");
   // JSON.parse silently keeps the last duplicate key; scan the already valid
   // document to reject duplicates (including escaped equivalent keys).
@@ -1535,7 +1536,7 @@ function parseStrictJson(text){
     if(text[i]==="{"){
       i++;skip();const seen=new Set();
       while(text[i]!=="}"){
-        const key=str();if(seen.has(key))throw new Error("JSON 对象中存在重复键："+key);
+        const key=str();if(seen.has(key))throw new Error("JSON 对象中存在重复键");
         seen.add(key);skip();i++;walk(depth+1);skip();if(text[i]!==",")break;i++;skip();
       }i++;
     }else if(text[i]==="["){
@@ -1546,12 +1547,24 @@ function parseStrictJson(text){
   walk(0);
   return result;
 }
+// Same cases as core/credential_protection.py, checked by credential_cases.json.
+const credentialField = String.raw`(?:proxy[-_ ])?authorization|(?:x[-_ ])?api[-_ ]?key|(?:(?:access|refresh)[-_ ]?)?token|passw(?:ord|d)|(?:client[-_ ]?)?secret`;
+const cookieField = "(?:set[-_ ])?cookie";
+const privateField = new RegExp("^("+credentialField+"|"+cookieField+"|密码|密钥|令牌)$", "i");
+const assignment = String.raw`["']?[ \t]*[:=：][ \t]*`;
+const quotedValue = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|$))`;
+const credentialPattern = new RegExp(
+  String.raw`(?<![a-z0-9_])(?:["']?${cookieField}${assignment}[^\r\n]*|`+
+  String.raw`(?:(?:((?:密码|密钥|令牌)${assignment})|["']?(?:${credentialField})${assignment})(?:(?:basic|bearer)[ \t]+)?|bearer[ \t]+)`+
+  String.raw`(?:${quotedValue}|[^\s,;，；]+)|(?:sk|abk|ghp|xoxb|AKIA)[-_][a-z0-9_-]{12,})`, "gi");
+function redactText(value) {
+  return String(value).replace(credentialPattern, (m, label) => (label || "") + "[凭据已隐藏]")
+    .replace(/\bBasic[ \t]+[A-Za-z0-9+/]{4,}={0,2}/g, "[凭据已隐藏]");
+}
 function shareConfig(text) {
-  const secret = /^(?:authorization|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?)?token|password|secret|cookie)$/i;
   return JSON.stringify(parseStrictJson(text), (key, value) => {
-    if (secret.test(key)) return "[凭据已隐藏]";
-    if (typeof value !== "string") return value;
-    return value.replace(/\b(?:bearer\s+|(?:x[-_ ])?api[-_ ]?key\s*[:=]\s*|(?:password|client_secret|access_token|refresh_token|cookie|authorization)\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+|\b(?:sk|abk|ghp|xoxb)[-_][a-z0-9_-]{12,}/gi, "[凭据已隐藏]");
+    if (privateField.test(key)) return "[凭据已隐藏]";
+    return typeof value === "string" ? redactText(value) : value;
   }, 2);
 }
 function exportText(text){
@@ -2997,7 +3010,7 @@ function showDialog(title, fields, submit, button = "保存", options={}) {
         h(
           "p",
           { id: "dialogError", class: "error-text" },
-          err?.message || String(err),
+          redactText(err?.message || String(err)),
         ),
       );
     } finally {

@@ -69,3 +69,30 @@ class Credentials(TestCase):
         self.log.emit("WEB", "fixture", reason="X-API-Key: " + self.key, provider=self.key)
         self.assertNotIn(self.key, json.dumps(list(self.log.recent)))
         self.assertNotIn(self.key, next(self.log.path.glob("*.jsonl")).read_text(encoding="utf8"))
+
+    def test_common_formats_and_controls(self):
+        from astrbot_plugin_fiyu_core.core.credential_protection import redact
+        for n, (source, expected) in enumerate(json.loads(
+                Path(__file__).with_name("credential_cases.json").read_text(encoding="utf8"))):
+            with self.subTest(case=n):
+                self.assertEqual(redact(source), expected)
+                self.assertEqual(redact(expected), expected)
+
+    def test_config_and_log_boundaries(self):
+        cfg = self.cfg.snapshot()
+        prompt = ("Authorization: Basic fakedata==\nCookie: a=one; b=two\n"
+                  "password='private phraseFixture'\n正常内容")
+        cfg["persona"]["extra_prompt"] = prompt
+        preview = self.cfg.validate_preview(cfg)
+        saved = self.cfg.save(cfg, self.cfg.revision())
+        self.log.emit("WEB", "test", reason=prompt, provider="password='private phraseFixture'")
+        for value in (preview, saved, self.cfg.info(), self.log.list(), list(self.log.recent),
+                      next(self.log.path.glob("*.jsonl")).read_text(encoding="utf8")):
+            text = str(value)
+            self.assertNotRegex(text, r"fakedata|b=two|phraseFixture")
+            self.assertIn("正常内容", text)
+        self.cfg.save(saved["config"], saved["revision"])
+        self.assertEqual(self.cfg.snapshot()["persona"]["extra_prompt"], prompt)
+        saved["config"]["persona"]["extra_prompt"] += "changed"
+        with self.assertRaises(ValueError):
+            self.cfg.validate_preview(saved["config"])

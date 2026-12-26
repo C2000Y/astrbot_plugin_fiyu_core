@@ -114,7 +114,7 @@ const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js")
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 vm.runInContext(source.slice(0, beforeBoot) + `
 showDialog = (title, fields, submit, button, options={}) => { $("dialog").open = true; globalThis.dialog = {title, fields:[...(options.pinned||[]),...fields.filter(n=>n!==null&&n!==undefined)], submit, options}; };
-globalThis.ui = { shareConfig, state, pageChange, drawConfig, renderUsers, renderOverview };
+globalThis.ui = { notice, shareConfig, state, pageChange, drawConfig, renderUsers, renderOverview };
 `, context);
 
 function allNodes(node, cond) {
@@ -126,6 +126,12 @@ function findNode(node, cond) {
 
 async function main() {
   const { ui } = context;
+  for(const [source,expected] of require("./credential_cases.json")){
+    assert.deepEqual(JSON.parse(ui.shareConfig(JSON.stringify({source}))),{source:expected});
+  }
+  ui.notice("password='private phrase'", "error");
+  assert.equal(context.document.getElementById("notice").textContent,"[凭据已隐藏]");
+  assert.throws(()=>ui.shareConfig('{"x":brokenfixture}'),e=>!e.message.includes("brokenfixture"));
   const shared=ui.shareConfig(JSON.stringify({api_key:"fixture-one",persona:{
     extra_prompt:"Bearer fixture-two",persona_id:"ok"},budget:{daily_tokens:100}}));
   assert.ok(!shared.includes("fixture-"));

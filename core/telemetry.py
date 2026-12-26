@@ -195,16 +195,21 @@ class DailyLog:
             logging, cfg["level"], logging.INFO
         ):
             return
+        secrets = getattr(self.config, "credential_values", tuple)()
+
+        def safe_text(text, limit):
+            return clean(redact(str(text or ""), secrets), limit)
+
         entry = {
             "time": stamp(),
             "level": level,
-            "module": clean(module, 35),
-            "code": clean(code, 70),
+            "module": safe_text(module, 35),
+            "code": safe_text(code, 70),
         }
         if scope:
             entry["scope"] = str(scope)[:12]
         if reason:
-            entry["reason"] = clean(reason, 160)
+            entry["reason"] = safe_text(reason, 160)
         if trace := turn_trace.get():
             message = metrics.pop("turn_id", None)
             entry["turn_id"] = trace.message
@@ -248,10 +253,10 @@ class DailyLog:
                        "backend", "media_type", "platform", "session_kind", "container", "codec",
                        "association", "link_state", "mode", "groups", "mention_target", "intent", "unit",
                        "tier", "query_signal"):
-                entry[k] = clean(v, 120)
+                entry[k] = safe_text(v, 120)
         if public_details:
             entry.update(public_details)
-        entry = redact(entry, getattr(self.config, "credential_values", tuple)())
+        entry = redact(entry, secrets)
         with self.lock:
             self.recent.append(entry)
             try:

@@ -5,30 +5,42 @@ import os
 import re
 
 MASK = "[凭据已隐藏]"
+FIELD = (r"(?:proxy[-_ ])?authorization|(?:x[-_ ])?api[-_ ]?key|"
+         r"(?:(?:access|refresh)[-_ ]?)?token|passw(?:ord|d)|(?:client[-_ ]?)?secret")
+COOKIE = r"(?:set[-_ ])?cookie"
+SENSITIVE = re.compile(rf"(?:{FIELD}|{COOKIE}|密码|密钥|令牌)", re.I)
+# Horizontal whitespace only. An unclosed quote or Cookie header ends at EOL.
+SEP = r"""["']?[ \t]*[:=：][ \t]*"""
+QUOTED = r'''"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|$))'''
 SECRET = re.compile(
-    r"(?i)\b(?:bearer\s+|(?:x[-_ ])?api[-_ ]?key\s*[:=]\s*|"
-    r"(?:password|client_secret|access_token|refresh_token|cookie|authorization)\s*[:=]\s*)"
-    r"(?:bearer\s+)?[^\s,;]+|\b(?:sk|abk|ghp|xoxb)[-_][a-z0-9_-]{12,}"
+    rf"""(?<![a-z0-9_])(?:["']?{COOKIE}{SEP}[^\r\n]*|"""
+    rf"""(?:(?:(?P<label>(?:密码|密钥|令牌){SEP})|["']?(?:{FIELD}){SEP})(?:(?:basic|bearer)[ \t]+)?|bearer[ \t]+)"""
+    rf"""(?:{QUOTED}|[^\s,;，；]+)|"""
+    r"(?:sk|abk|ghp|xoxb|AKIA)[-_][a-z0-9_-]{12,})", re.I | re.ASCII
 )
 
 
 def redact(value, secrets=()):
     if isinstance(value, dict):
-        return {key: redact(item, secrets) for key, item in value.items()}
+        return {key: MASK if isinstance(key, str) and SENSITIVE.fullmatch(key)
+                else redact(item, secrets) for key, item in value.items()}
     if isinstance(value, list):
         return [redact(item, secrets) for item in value]
     if not isinstance(value, str):
         return value
+    value = SECRET.sub(lambda m: (m["label"] or "") + MASK, value)
+    value = re.sub(r"\bBasic[ \t]+[A-Za-z0-9+/]{4,}={0,2}", MASK, value, flags=re.ASCII)
     for secret in secrets:
         if secret and (secret == value or len(secret) >= 6 and secret in value):
             value = value.replace(secret, MASK)
-    return SECRET.sub(MASK, value)
+    return value
 
 
 def preserve_hidden(raw, current, secrets=()):
     """Only preserve an unchanged masked field at its original location."""
     if isinstance(raw, dict) and isinstance(current, dict):
-        return {k: preserve_hidden(v, current.get(k), secrets) for k, v in raw.items()}
+        return {k: current[k] if k in current and v == MASK and SENSITIVE.fullmatch(k)
+                else preserve_hidden(v, current.get(k), secrets) for k, v in raw.items()}
     if isinstance(raw, list) and isinstance(current, list):
         return [preserve_hidden(v, current[i] if i < len(current) else None, secrets)
                 for i, v in enumerate(raw)]
