@@ -15,6 +15,7 @@ from .billing import BillingError, validate_accounts, legacy_account
 from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
 from .web_config import QUERY_FIELD_LIMITS, QUERY_LIMITS, ROUTES as WEB_ROUTES, provider_defaults, validate_web
+from .credential_protection import preserve_hidden, redact
 from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
 
 
@@ -1669,6 +1670,7 @@ class ConfigStore:
     """Single authoritative configuration with revision checks and atomic saves."""
 
     def __init__(self, root: Path):
+        self.credential_values = tuple
         self.path = root / "config.json"
         self.ui_path = root / "ui-preferences.json"
         self.instance_id = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:20]
@@ -1701,7 +1703,7 @@ class ConfigStore:
     def info(self) -> dict:
         with self.lock:
             return {
-                "config": self.snapshot(),
+                "config": redact(self.data, self.credential_values()),
                 "revision": self.revision(),
                 "schema": SCHEMA,
                 "error": self.error,
@@ -1737,10 +1739,17 @@ class ConfigStore:
             for p in sorted(self.backup_dir.glob("config-*.json"), reverse=True)[:20]
         ]
 
-    def save(self, raw: Any, expected: str) -> dict:
+    def validate_preview(self, raw):
+        with self.lock:
+            secrets = self.credential_values()
+            return redact(validate(preserve_hidden(raw, self.data, secrets)), secrets)
+
+    def save(self, raw: Any, expected: str, *, restoring=False) -> dict:
         with self.lock:
             if expected != self.revision():
                 raise ConfigError("配置已被修改，请刷新后重新编辑")
+            if not restoring:
+                raw = preserve_hidden(raw, self.data, self.credential_values())
             cfg = validate(raw)
             self.backup_dir.mkdir(parents=True, exist_ok=True)
             tag = datetime.now(CN_TZ).strftime("%Y%m%d-%H%M%S-%f")
@@ -1760,7 +1769,7 @@ class ConfigStore:
     def restore(self, backup: str, expected: str) -> dict:
         if backup not in self.backups():
             raise ConfigError("配置备份不存在")
-        return self.save(read_config_json(self.backup_dir / backup), expected)
+        return self.save(read_config_json(self.backup_dir / backup), expected, restoring=True)
 
     def save_web_provider(self, provider, changes, expected):
         with self.lock:

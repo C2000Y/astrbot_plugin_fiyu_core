@@ -114,7 +114,7 @@ const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js")
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 vm.runInContext(source.slice(0, beforeBoot) + `
 showDialog = (title, fields, submit, button, options={}) => { $("dialog").open = true; globalThis.dialog = {title, fields:[...(options.pinned||[]),...fields.filter(n=>n!==null&&n!==undefined)], submit, options}; };
-globalThis.ui = { state, pageChange, drawConfig, renderUsers, renderOverview };
+globalThis.ui = { shareConfig, state, pageChange, drawConfig, renderUsers, renderOverview };
 `, context);
 
 function allNodes(node, cond) {
@@ -126,6 +126,11 @@ function findNode(node, cond) {
 
 async function main() {
   const { ui } = context;
+  const shared=ui.shareConfig(JSON.stringify({api_key:"fixture-one",persona:{
+    extra_prompt:"Bearer fixture-two",persona_id:"ok"},budget:{daily_tokens:100}}));
+  assert.ok(!shared.includes("fixture-"));
+  assert.equal(JSON.parse(shared).persona.persona_id,"ok");
+  assert.equal(JSON.parse(shared).budget.daily_tokens,100);
   const plugin = path.resolve(__dirname, "..");
   const real = JSON.parse(require("node:child_process").execFileSync(
     process.env.FIYU_TEST_PYTHON || "python", ["-c",

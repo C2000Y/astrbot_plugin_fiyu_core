@@ -17,6 +17,7 @@ from .budget import (POOL_FIELDS, POOL_LABELS, REPLY_MODULES, budget_pool,
 from .diagnostics import (call_trace, public_evidence, public_results, public_source,
                           public_text, traced_call, turn_trace)
 from .embedding import EmbeddingProtocolError, EmbeddingResult, batches, embedding_profile, validated_vectors
+from .credential_protection import redact
 from .util import MAX_REPLY_CHARS, clean, conservative_tokens, day_key, dump, stamp
 
 
@@ -250,6 +251,7 @@ class DailyLog:
                 entry[k] = clean(v, 120)
         if public_details:
             entry.update(public_details)
+        entry = redact(entry, getattr(self.config, "credential_values", tuple)())
         with self.lock:
             self.recent.append(entry)
             try:
@@ -268,8 +270,8 @@ class DailyLog:
             self.logger.log(
                 getattr(logging, level),
                 "[Fiyu Core][%s] %s %s",
-                module,
-                code,
+                entry["module"],
+                entry["code"],
                 entry.get("exception", entry.get("reason", "")),
             )
 
@@ -352,7 +354,8 @@ class DailyLog:
             if q and q.casefold() not in line.casefold():
                 continue
             result.append(item)
-        return {"days": self.days(), "items": list(result)[::-1]}
+        items = redact(list(result)[::-1], getattr(self.config, "credential_values", tuple)())
+        return {"days": self.days(), "items": items}
 
 
 class BudgetExceeded(RuntimeError):

@@ -1159,7 +1159,7 @@ function webExternalPanel(web,scope,sessions){
     const secret=input("",()=>{},"输入新密钥（不回显旧值）","password");
     secret.autocomplete="new-password";
     showDialog(p.label+" · 独立 API Key",[
-      h("p",{class:"help"},"单独保存在插件数据目录，不进入配置JSON、预设、日志和模型上下文。自动来源优先使用宿主已配置的密钥；若要强制独立密钥，请在配置中心选择本地。"),
+      h("p",{class:"help"},"单独保存在插件数据目录，不进入配置JSON、预设、日志和模型上下文。自动来源优先使用宿主已配置的密钥；本地来源优先读取已配置的环境变量，再使用独立密钥文件。"),
       line("新密钥",secret)
     ],async()=>{if(!secret.value.trim())throw Error("请输入密钥");await action(p.id,{action:"set_key",key:secret.value.trim()});secret.value="";},"保存独立密钥",{onClose:()=>{secret.value="";}});
   }
@@ -1180,7 +1180,7 @@ function webExternalPanel(web,scope,sessions){
       q.source==="manual"?h("small",{class:"help"},fmt(q.remaining)+" / "+fmt(q.total)+" 次（本地估算）"):null,
       q.last_status&&q.last_status!=="ok"?h("div",{class:"help"},webStatusText(q.last_status)):null);
   }
-  const source={public:"无需密钥",astrbot:"AstrBot 原生配置",local:"独立密钥",missing:"未配置"};
+  const source={public:"无需密钥",astrbot:"AstrBot 原生配置",local:"独立密钥",environment:"环境变量",missing:"未配置"};
   return panel("联网查询 · 供应商状态",
     h("div",{class:"toolbar"},statusPill(web.enabled?"已启用":"已关闭"),
       selected(scope,[["","默认 AstrBot 配置"],...groups.map(g=>[g.scope,sessionLabel(g)])],v=>{state.webProfileScope=v;pageChange("external");}),
@@ -1546,6 +1546,14 @@ function parseStrictJson(text){
   walk(0);
   return result;
 }
+function shareConfig(text) {
+  const secret = /^(?:authorization|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?)?token|password|secret|cookie)$/i;
+  return JSON.stringify(parseStrictJson(text), (key, value) => {
+    if (secret.test(key)) return "[凭据已隐藏]";
+    if (typeof value !== "string") return value;
+    return value.replace(/\b(?:bearer\s+|(?:x[-_ ])?api[-_ ]?key\s*[:=]\s*|(?:password|client_secret|access_token|refresh_token|cookie|authorization)\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+|\b(?:sk|abk|ghp|xoxb)[-_][a-z0-9_-]{12,}/gi, "[凭据已隐藏]");
+  }, 2);
+}
 function exportText(text){
   const url=URL.createObjectURL(new Blob([text],{type:"application/json"}));
   const a=h("a",{href:url,download:"Fiyu-Core-config.json"});
@@ -1567,10 +1575,11 @@ async function openJsonEditor(){
   showDialog("JSON 编辑",[
     h("div",{class:"toolbar"},
       iconBtn("copy","复制 JSON",()=>safe(async()=>{
-        try{await navigator.clipboard.writeText(editor.value);feedback.textContent="已复制";}catch{editor.select?.();feedback.textContent="请按 Ctrl+C 复制";}
+        const share=shareConfig(editor.value);
+        try{await navigator.clipboard.writeText(share);feedback.textContent="已复制脱敏配置";}catch{feedback.textContent="剪贴板不可用，请导出脱敏 JSON";}
       }),"small"),
       iconBtn("upload","导入 JSON",()=>file.click(),"small"),
-      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(JSON.stringify(parseStrictJson(editor.value),null,2))),"small"),
+      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(shareConfig(editor.value))),"small"),
       btn("加载默认草稿",()=>safe(async()=>{
         if(confirm("在本弹窗加载默认配置？应用前不影响原草稿。"))
           editor.value=JSON.stringify((await get("config/defaults")).config,null,2);

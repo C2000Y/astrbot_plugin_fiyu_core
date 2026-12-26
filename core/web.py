@@ -6,6 +6,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import sqlite3
 import tempfile
@@ -82,8 +83,17 @@ class WebCredentials:
                 revised[provider]=_key(value)
             else:
                 revised.pop(provider,None)
-            atomic_json(self.path,revised)
+            atomic_json(self.path, revised, private=True)
             self.values=revised
+
+    @staticmethod
+    def environment(provider):
+        return _key(os.environ.get(f"FIYU_WEB_{provider.upper()}_KEY"))
+
+    def protected_values(self):
+        with self.lock:
+            values = (*self.values.values(), *(self.environment(p) for p in PROVIDERS[:-1]))
+        return tuple(sorted({v for v in values if v}, key=len, reverse=True))
 
     def all(self,settings,umo=None):
         method=getattr(self.host,"web_credentials",None)
@@ -105,6 +115,8 @@ class WebCredentials:
             choice=p["credential_source"]
             if choice in ("auto","astrbot") and from_host:
                 result[provider]=(from_host,"astrbot")
+            elif choice in ("auto", "local") and (managed := self.environment(provider)):
+                result[provider] = (managed, "environment")
             elif choice in ("auto","local") and own:
                 result[provider]=(own,"local")
             else:
@@ -564,6 +576,8 @@ class WebService:
     def __init__(self,root,host,store,config,log,gateway=None,transport=None):
         self.host,self.store,self.config,self.log,self.gateway=host,store,config,log,gateway
         self.credentials=WebCredentials(root,host)
+        if hasattr(config, "credential_values"):
+            config.credential_values = self.credentials.protected_values
         self.ledger=WebLedger(root)
         self.transport=transport or WebTransport()
         self.cache=OrderedDict()

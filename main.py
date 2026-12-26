@@ -10,6 +10,7 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import json_response, request
 
 from .core.budget import budget_pool
+from .core.credential_protection import redact
 from .core.config import ConfigError, defaults
 from .core.clock import clock_scope
 from .core.billing import public_reason
@@ -34,7 +35,7 @@ if hasattr(filter.PlatformAdapterType, "WEIXIN_OC"):
 
 
 def fail(message, status=400):
-    return json_response({"ok": False, "error": str(message)}, status_code=status)
+    return json_response({"ok": False, "error": redact(str(message))}, status_code=status)
 
 
 class FiyuCore(Star):
@@ -368,10 +369,9 @@ class FiyuCore(Star):
     async def api_validate_config(self):
         if not self.ready():
             return fail("插件未就绪",503)
-        from .core.config import validate
         try:
             obj=await self.body()
-            return json_response({"ok":True,"config":await asyncio.to_thread(validate,obj.get("config"))})
+            return json_response({"ok":True,"config":await asyncio.to_thread(self.engine.config.validate_preview, obj.get("config"))})
         except (ValueError,TypeError) as exc:
             return fail(exc if isinstance(exc,ValueError) else "配置格式错误")
 
