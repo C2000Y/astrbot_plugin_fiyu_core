@@ -1,6 +1,8 @@
 """Credential projections and owner-only writes. No on-disk format change."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import os
 import re
@@ -15,7 +17,7 @@ COOKIE = r"(?:set[-_ ])?cookie"
 SENSITIVE = re.compile(rf"(?:{FIELD}|{COOKIE}|密码|密钥|令牌)", re.I)
 # Horizontal whitespace only. An unclosed quote or Cookie header ends at EOL.
 SEP = r"""["']?[ \t]*[:=：][ \t]*"""
-QUOTED = r'''"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|$))'''
+QUOTED = r'''"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))'''
 SECRET = re.compile(
     rf"""(?<![a-z0-9_])(?:["']?{COOKIE}{SEP}[^\r\n]*|"""
     rf"""(?:(?:(?P<label>(?:密码|密钥|令牌){SEP})|["']?(?:{FIELD}){SEP})(?:(?:basic|bearer)[ \t]+)?|bearer[ \t]+)"""
@@ -81,7 +83,7 @@ class CredentialHistory:
             if len(self.seed) != 32:
                 raise ValueError("凭据索引无效")
             for size, digest in data["entries"]:
-                if not 1 <= size <= 2048 or not re.fullmatch("[0-9a-f]{64}", digest):
+                if type(size) is not int or not 1 <= size <= 2048 or not re.fullmatch("[0-9a-f]{64}", digest):
                     raise ValueError("凭据索引无效")
                 self.entries.add((size, digest))
 
@@ -101,6 +103,16 @@ class CredentialHistory:
         return self.current
 
 
+def _standalone_basic(match):
+    # Without a header label, distinguish user:password from ordinary prose.
+    token = match[1].rstrip("=")
+    try:
+        decoded = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+    except binascii.Error:
+        return match[0]
+    return MASK if b":" in decoded else match[0]
+
+
 def redact(value, secrets=()):
     if isinstance(value, dict):
         return {key: MASK if isinstance(key, str) and SENSITIVE.fullmatch(key)
@@ -113,7 +125,8 @@ def redact(value, secrets=()):
         value = secrets.mask(value)
         secrets = ()
     value = SECRET.sub(lambda m: (m["label"] or "") + MASK, value)
-    value = re.sub(r"\bBasic[ \t]+[A-Za-z0-9+/]{4,}={0,2}", MASK, value, flags=re.ASCII)
+    value = re.sub(r"\bBasic[ \t]+([A-Za-z0-9+/]+={0,2})", _standalone_basic,
+                   value, flags=re.ASCII | re.I)
     for secret in secrets:
         if secret and (secret == value or len(secret) >= 6 and secret in value):
             value = value.replace(secret, MASK)
@@ -122,10 +135,12 @@ def redact(value, secrets=()):
 
 def preserve_hidden(raw, current, secrets=()):
     """Only preserve an unchanged masked field at its original location."""
-    if isinstance(raw, dict) and isinstance(current, dict):
+    if isinstance(raw, dict):
+        current = current if isinstance(current, dict) else {}
         return {k: current[k] if k in current and v == MASK and SENSITIVE.fullmatch(k)
                 else preserve_hidden(v, current.get(k), secrets) for k, v in raw.items()}
-    if isinstance(raw, list) and isinstance(current, list):
+    if isinstance(raw, list):
+        current = current if isinstance(current, list) else []
         return [preserve_hidden(v, current[i] if i < len(current) else None, secrets)
                 for i, v in enumerate(raw)]
     if isinstance(raw, str) and MASK in raw:

@@ -1552,14 +1552,17 @@ const credentialField = String.raw`(?:proxy[-_ ])?authorization|(?:x[-_ ])?api[-
 const cookieField = "(?:set[-_ ])?cookie";
 const privateField = new RegExp("^("+credentialField+"|"+cookieField+"|密码|密钥|令牌)$", "i");
 const assignment = String.raw`["']?[ \t]*[:=：][ \t]*`;
-const quotedValue = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=[\r\n]|$))`;
+const quotedValue = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))`;
 const credentialPattern = new RegExp(
   String.raw`(?<![a-z0-9_])(?:["']?${cookieField}${assignment}[^\r\n]*|`+
   String.raw`(?:(?:((?:密码|密钥|令牌)${assignment})|["']?(?:${credentialField})${assignment})(?:(?:basic|bearer)[ \t]+)?|bearer[ \t]+)`+
   String.raw`(?:${quotedValue}|[^\s,;，；]+)|(?:sk|abk|ghp|xoxb|AKIA)[-_][a-z0-9_-]{12,})`, "gi");
 function redactText(value) {
   return String(value).replace(credentialPattern, (m, label) => (label || "") + "[凭据已隐藏]")
-    .replace(/\bBasic[ \t]+[A-Za-z0-9+/]{4,}={0,2}/g, "[凭据已隐藏]");
+    .replace(/\bBasic[ \t]+([A-Za-z0-9+/]+={0,2})/gi, (match, token) => {
+      try { return atob(token.replace(/=+$/, "")).includes(":") ? "[凭据已隐藏]" : match; }
+      catch { return match; }
+    });
 }
 function shareConfig(text) {
   return JSON.stringify(parseStrictJson(text), (key, value) => {

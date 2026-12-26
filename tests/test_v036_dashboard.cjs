@@ -109,7 +109,7 @@ const bridge = {
   },
 };
 
-const context = vm.createContext({ document, Node: NodeFixture, window: { AstrBotPluginView: bridge }, console, confirm: () => true });
+const context = vm.createContext({ atob, document, Node: NodeFixture, window: { AstrBotPluginView: bridge }, console, confirm: () => true });
 const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js"), "utf8");
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 vm.runInContext(source.slice(0, beforeBoot) + `

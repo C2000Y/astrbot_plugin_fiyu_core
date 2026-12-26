@@ -196,3 +196,8 @@ class Credentials(TestCase):
         with self.assertRaises(ValueError):
             self.cfg.share({"a":[{self.key:"ok"}]})
         self.assertEqual(self.cfg.share({"ordinary":{"daily_tokens":50}}), {"ordinary":{"daily_tokens":50}})
+
+    def test_new_branch_cannot_persist_hidden_markers(self):
+        from astrbot_plugin_fiyu_core.core.credential_protection import MASK, preserve_hidden
+        with self.assertRaises(ValueError):
+            preserve_hidden({"new":[{"item":MASK}]}, {})
