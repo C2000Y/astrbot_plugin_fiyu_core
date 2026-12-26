@@ -246,7 +246,9 @@ class PublicRankedTests(IsolatedAsyncioTestCase):
             for c in second.data["candidates"].values():c["next_at"]=now()-1
             # Simulated next hour also expires the persistent quota reservations.
             import sqlite3
-            with sqlite3.connect(quota.path) as db:db.execute("UPDATE requests SET ts=ts-3601")
+            from contextlib import closing
+            with closing(sqlite3.connect(quota.path)) as db, db:
+                db.execute("UPDATE requests SET ts=ts-3601")
             result=await second.collect(cfg)
             self.assertEqual(result["valid_count"],1)
             self.assertEqual(result["parsed_lane_matches"],1)
