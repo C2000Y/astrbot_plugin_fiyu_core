@@ -112,6 +112,17 @@ class FiyuCore(Star):
         yield event.plain_result(message)
         event.stop_event()
 
+    def _dashboard_owner(self) -> bool:
+        """The host authenticates. All Fiyu routes manage a shared instance."""
+        try:
+            owner = self.context.get_config()["dashboard"]["username"]
+            return (isinstance(owner, str) and bool(owner.strip())
+                    and request.plugin_name == PLUGIN_NAME
+                    and request.username == owner)
+        except Exception:
+            # Missing request context or unavailable host configuration.
+            return False
+
     def _register_routes(self):
         endpoints = {
             "overview": (self.api_overview, "GET"),
@@ -167,6 +178,8 @@ class FiyuCore(Star):
         }
         for path, (fn, method) in endpoints.items():
             async def wrapped(fn=fn):
+                if not self._dashboard_owner():
+                    return fail("需要管理权限", 403)
                 with clock_scope(self.engine.config.clock if self.engine else None):
                     return await fn()
             self.context.register_web_api(
@@ -192,7 +205,6 @@ class FiyuCore(Star):
             return default
 
     def ready(self):
-        # Framework bridge routes already require authenticated Dashboard access.
         return self.engine and self.engine.running
 
     async def api_overview(self):
