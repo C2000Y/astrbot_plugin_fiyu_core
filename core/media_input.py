@@ -16,7 +16,7 @@ from pathlib import Path
 import aiohttp
 from yarl import URL
 
-from .dependencies import tool_path
+from .dependencies import bounded_io, tool_path
 from .local_media import copy_input, local_path
 from .media_ingress import qq_url
 from .media_policy import AUDIO_SOURCE_BYTES, INLINE_BYTES, MIB
@@ -64,17 +64,6 @@ def converter_status(directory=None, *, availability=None):
         return {"silk": silk}
     return {"ffmpeg": bool(tool_path("ffmpeg", directory)), "ffprobe": bool(tool_path("ffprobe", directory)),
             "silk": silk}
-
-
-async def bounded_io(function, *args):
-    work = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        # On Windows the temporary file cannot be removed while an IO worker
-        # still has it open. The bounded operation must finish first.
-        await asyncio.gather(work, return_exceptions=True)
-        raise
 
 
 def checked_size(path, cap):

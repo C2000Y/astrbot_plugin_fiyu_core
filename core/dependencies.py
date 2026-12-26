@@ -63,6 +63,25 @@ def archive_pins(archive, expected):
         return pins
 
 
+async def bounded_io(function, *args):
+    """Keep staging files alive until the owned, bounded worker has exited."""
+    work = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # Repeated cancellation must not cancel the wrapper of a running thread.
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()  # Consume worker failure. Caller cancellation takes precedence.
+        raise
+
+
 def binary_digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -250,27 +269,28 @@ class DependencyManager:
                 self.state = "installing"
                 destination = stage / "bin"
                 destination.mkdir()
-                # Check cancellation before publishing. Keep the staging folder
-                # alive until the bounded extraction thread closes all files.
-                extraction = asyncio.create_task(asyncio.to_thread(unpack_verified, archive, destination))
-                try:
-                    await asyncio.shield(extraction)
-                except asyncio.CancelledError:
-                    await asyncio.gather(extraction, return_exceptions=True)
-                    raise
+                await bounded_io(unpack_verified, archive, destination)
                 (destination / "verified.sha256").write_text(SHA256, encoding="ascii")
-                if self.managed.exists():
-                    raise ValueError("目标目录已存在，未覆盖")
-                # Keep the signed-off package outside bin for offline revalidation after restart.
                 proof = self.root / (PACKAGE + ".zip")
-                if not os.path.lexists(proof):
-                    os.link(archive, proof)
-                    archive.unlink()
-                pins = await asyncio.to_thread(archive_pins, proof, SHA256)
+                existing = os.path.lexists(proof)
+                pins = await bounded_io(archive_pins, proof if existing else archive, SHA256)
                 for name in TOOLS:
-                    if pins[name] != await asyncio.to_thread(binary_digest, destination / (name + ".exe")):
+                    if pins[name] != await bounded_io(binary_digest, destination / (name + ".exe")):
                         raise ValueError("解压后程序与受信安装包不符")
-                destination.rename(self.managed)
+
+                # Last cancellation boundary. Commit without yielding between the
+                # exclusive proof link and the Windows no-replace directory rename.
+                await asyncio.sleep(0)
+                if os.path.lexists(self.managed):
+                    raise ValueError("目标目录已存在，未覆盖")
+                if not existing:
+                    os.link(archive, proof)
+                try:
+                    destination.rename(self.managed)
+                except OSError:
+                    if not existing and os.path.samefile(archive, proof):
+                        proof.unlink()
+                    raise
             self.state, self.message = "ready", "已安装；下次媒体请求自动使用"
             self.log.emit("MEDIA", "dependencies_installed", status="ready")
         except asyncio.CancelledError:
