@@ -96,3 +96,78 @@ class Credentials(TestCase):
         saved["config"]["persona"]["extra_prompt"] += "changed"
         with self.assertRaises(ValueError):
             self.cfg.validate_preview(saved["config"])
+
+    def restart(self):
+        self.cfg = ConfigStore(self.root)
+        self.log = DailyLog(self.root / "logs", self.cfg, logging.getLogger("test"))
+        self.web = WebService(self.root, object(), None, self.cfg, self.log)
+
+    def test_rotation_history_restore_and_search(self):
+        cfg = self.cfg.snapshot()
+        prompt = "前" + self.key + "suffix 正常文本 synthetic-value-for-testX"
+        cfg["persona"]["extra_prompt"] = prompt
+        first = self.cfg.save(cfg, self.cfg.revision())
+        self.assertNotIn(self.key, str(first))
+        self.log.emit("WEB", "start")
+        history = next(self.log.path.glob("*.jsonl"))
+        with history.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"code":"legacy", "reason":prompt}) + "\n")
+        self.web.credentials.set("exa", "next-fixture")
+        rotated = self.cfg.info()
+        self.assertNotIn(self.key, str(rotated))
+        self.assertIn("synthetic-value-for-testX", str(rotated))
+        self.assertEqual(rotated["config"], first["config"])
+        self.cfg.save(first["config"], first["revision"])
+        self.assertEqual(self.cfg.snapshot()["persona"]["extra_prompt"], prompt)
+        self.web.credentials.set("exa", "")
+        self.restart()
+        self.assertNotIn(self.key, str(self.cfg.info()))
+        self.assertNotIn(self.key, str(self.log.list()))
+        self.assertEqual(self.log.list(q=self.key)["items"], [])
+        self.assertTrue(self.log.list(q="正常文本")["items"])
+        self.assertIn(self.key, history.read_text(encoding="utf8"))
+        self.cfg.save(cfg | {"persona": dict(cfg["persona"], extra_prompt="普通对照")}, self.cfg.revision())
+        restored = self.cfg.restore(self.cfg.backups()[0], self.cfg.revision())
+        self.assertNotIn(self.key, str(restored))
+        self.assertEqual(self.cfg.snapshot()["persona"]["extra_prompt"], prompt)
+        for p in self.root.glob("*.json"):
+            if p != self.cfg.path:
+                self.assertNotIn(self.key, p.read_text(encoding="utf8"))
+
+    def test_environment_switch_and_errors(self):
+        cfg = self.cfg.snapshot()
+        external = "managed-example-value"
+        with patch.dict(os.environ, FIYU_WEB_EXA_KEY=external):
+            self.assertEqual(self.web.credentials.all(cfg["web"])["exa"][1], "environment")
+            cfg["persona"]["extra_prompt"] = " ".join([external, self.key, "keep"])
+            self.cfg.save(cfg, self.cfg.revision())
+        self.restart()
+        self.assertEqual(self.web.credentials.all(cfg["web"])["exa"][1], "local")
+        self.assertNotIn(external, str(self.cfg.info()))
+        self.assertNotIn(external, str(self.cfg.validate_preview(cfg)))
+        self.assertNotIn(external, str(self.cfg.share(cfg)))
+        self.assertIn("keep", str(self.cfg.share(cfg)))
+        self.log.emit("WEB", "test", reason="old " + external)
+        self.assertNotIn(external, str(self.log.recent))
+        for check in (self.cfg.validate_preview, lambda c: self.cfg.save(c, self.cfg.revision())):
+            with self.assertRaises(ValueError) as caught:
+                check({**cfg, external: 1})
+            self.assertNotIn(external, str(caught.exception))
+
+    def test_index_failure_is_closed_without_overwriting(self):
+        path = self.root / "credential_history.json"
+        path.write_text("invalid")
+        self.restart()
+        with self.assertRaises(ValueError):
+            self.cfg.info()
+        with self.assertRaises(ValueError):
+            self.web.credentials.set("exa", "new-fixture-value")
+        self.log.emit("WEB", "test", reason=self.key)
+        self.assertNotIn(self.key, str(self.log.recent))
+        self.assertEqual(path.read_text(), "invalid")
+        self.assertEqual(json.loads(self.path.read_text())["exa"], self.key)
+
+    def test_common_prefix_after_rotation(self):
+        prompt = self.key + " keep"
+        self.web.credentials.set("exa", self.key[:10])
+        self.assertEqual(self.cfg.share(prompt), "[凭据已隐藏] keep")

@@ -133,6 +133,7 @@ class FiyuCore(Star):
             "web/action": (self.api_web_action, "POST"),
             "config": (self.api_config, "GET"),
             "config/defaults": (self.api_defaults, "GET"),
+            "config/share": (self.api_share_config, "POST"),
             "config/validate": (self.api_validate_config, "POST"),
             "ui/preferences": (self.api_ui_preferences, "POST"),
             "config/save": (self.api_save_config, "POST"),
@@ -353,7 +354,10 @@ class FiyuCore(Star):
     async def api_config(self):
         if not self.ready():
             return fail("插件未就绪", 503)
-        result = await asyncio.to_thread(self.engine.config.info)
+        try:
+            result = await asyncio.to_thread(self.engine.config.info)
+        except (ValueError, OSError):
+            return fail("无法安全读取配置，请检查凭据索引与权限", 503)
         try:
             result["options"] = await self.engine.host.options()
         except Exception:
@@ -365,6 +369,19 @@ class FiyuCore(Star):
 
     async def api_defaults(self):
         return json_response({"config": defaults()})
+
+    async def api_share_config(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        try:
+            obj = await self.body()
+            draft = obj.get("config")
+            if not isinstance(draft, dict):
+                raise ValueError
+            projected = await asyncio.to_thread(self.engine.config.share, draft)
+            return json_response({"ok": True, "config": projected})
+        except (OSError, ValueError, TypeError, RecursionError):
+            return fail("无法安全导出，请检查配置、凭据索引与权限")
 
     async def api_validate_config(self):
         if not self.ready():
@@ -516,7 +533,10 @@ class FiyuCore(Star):
             return fail("插件未就绪",503)
         items=await self.engine.store.call("list_identities",self.q("scope"),self.q("q"),
             self.qint("offset",0,0,1000000),self.qint("limit",80,1,200))
-        info = self.engine.config.info()
+        try:
+            info = await asyncio.to_thread(self.engine.config.info)
+        except (ValueError, OSError):
+            return fail("无法安全读取配置，请检查凭据索引与权限", 503)
         cfg = info["config"]
         private = {r["identity_id"]:r for r in await self.engine.store.call("private_usage_rows",day_key())}
         access = cfg["access"]

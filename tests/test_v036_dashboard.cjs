@@ -176,6 +176,30 @@ async function main() {
   for (const required of ["复制 JSON", "导入 JSON", "导出 JSON", "加载默认草稿"]) {
     assert.ok(findNode({children:context.dialog.fields}, n => n.tag === "button" && n.textContent === required), "Missing JSON button: " + required);
   }
+  const editor = findNode({children:context.dialog.fields}, n=>n.id==="jsonEditor");
+  editor.value=JSON.stringify({persona:{extra_prompt:"oldFixture"}});
+  let copied, downloaded;
+  context.navigator={clipboard:{writeText:async value=>{copied=value;}}};
+  vm.runInContext("exportText = value => capture(value)", Object.assign(context,{capture:value=>{downloaded=value;}}));
+  const originalPost=bridge.apiPost;
+  bridge.apiPost=async (p,body)=>{
+    assert.equal(p,"config/share");
+    assert.equal(body.config.persona.extra_prompt,"oldFixture");
+    return {ok:true,config:{persona:{extra_prompt:"[凭据已隐藏]"}}};
+  };
+  const shareButton = name=>findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent===name);
+  await shareButton("复制 JSON").fire("click");
+  await shareButton("导出 JSON").fire("click");
+  assert.equal(JSON.parse(copied).persona.extra_prompt,"[凭据已隐藏]");
+  assert.equal(downloaded,copied);
+  copied=downloaded=null;
+  bridge.apiPost=async ()=>{throw new Error("offline");};
+  await shareButton("复制 JSON").fire("click");
+  await shareButton("导出 JSON").fire("click");
+  assert.equal(copied,null);
+  assert.equal(downloaded,null);
+  assert.ok(editor.value.includes("oldFixture"));
+  bridge.apiPost=originalPost;
   ids.get("dialog").open=false;
 
   // 2. UI-01: Async probe state transitions (yellow未检测 -> blue检测中 -> green连接成功), duplicate click guard, independent FFmpeg/FFprobe badges.

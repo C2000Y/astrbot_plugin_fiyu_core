@@ -1739,18 +1739,25 @@ class ConfigStore:
             for p in sorted(self.backup_dir.glob("config-*.json"), reverse=True)[:20]
         ]
 
+    def share(self, raw):
+        return redact(raw, self.credential_values())
+
+    def _validated(self, raw, secrets, restoring=False):
+        try:
+            return validate(raw if restoring else preserve_hidden(raw, self.data, secrets))
+        except ValueError as exc:
+            raise ConfigError(redact(str(exc), secrets)) from None
+
     def validate_preview(self, raw):
         with self.lock:
             secrets = self.credential_values()
-            return redact(validate(preserve_hidden(raw, self.data, secrets)), secrets)
+            return redact(self._validated(raw, secrets), secrets)
 
     def save(self, raw: Any, expected: str, *, restoring=False) -> dict:
         with self.lock:
             if expected != self.revision():
                 raise ConfigError("配置已被修改，请刷新后重新编辑")
-            if not restoring:
-                raw = preserve_hidden(raw, self.data, self.credential_values())
-            cfg = validate(raw)
+            cfg = self._validated(raw, self.credential_values(), restoring)
             self.backup_dir.mkdir(parents=True, exist_ok=True)
             tag = datetime.now(CN_TZ).strftime("%Y%m%d-%H%M%S-%f")
             if self.path.exists():

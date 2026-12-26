@@ -195,7 +195,11 @@ class DailyLog:
             logging, cfg["level"], logging.INFO
         ):
             return
-        secrets = getattr(self.config, "credential_values", tuple)()
+        try:
+            secrets = getattr(self.config, "credential_values", tuple)()
+        except (ValueError, OSError):
+            self.logger.warning("[Fiyu Core] 凭据保护索引不可用，已阻止写入日志内容")
+            return
 
         def safe_text(text, limit):
             return clean(redact(str(text or ""), secrets), limit)
@@ -346,7 +350,8 @@ class DailyLog:
                     for asset in item.get("asset_ids", []):
                         if isinstance(asset, str) and (match := re.fullmatch(r"img-(\d+)-\d+", asset)):
                             related.add((item.get("scope"), int(match[1])))
-        for item, line in entries():
+        secrets = getattr(self.config, "credential_values", tuple)()
+        for item, _ in entries():
             if turn_id and turn_id not in (item.get("turn_id"), item.get("related_turn_id")):
                 ingress = item.get("code") in ("message_received", "addressing", "image_received", "input_received",
                                                "image_archive") or item.get("code") == "image_download" and item.get("source") == "archive"
@@ -356,10 +361,14 @@ class DailyLog:
                 continue
             if module and item.get("module") != module:
                 continue
-            if q and q.casefold() not in line.casefold():
+            if q:
+                item = redact(item, secrets)
+            if q and q.casefold() not in dump(item).casefold():
                 continue
             result.append(item)
-        items = redact(list(result)[::-1], getattr(self.config, "credential_values", tuple)())
+        items = list(result)[::-1]
+        if not q:
+            items = redact(items, secrets)
         return {"days": self.days(), "items": items}
 
 

@@ -1567,6 +1567,12 @@ function shareConfig(text) {
     return typeof value === "string" ? redactText(value) : value;
   }, 2);
 }
+async function projectedShare(text) {
+  // The browser never receives provider keys or their history index.
+  const result = await post("config/share", {config:parseStrictJson(text)});
+  if (!result?.config || typeof result.config !== "object") throw new Error("脱敏未完成");
+  return shareConfig(JSON.stringify(result.config));
+}
 function exportText(text){
   const url=URL.createObjectURL(new Blob([text],{type:"application/json"}));
   const a=h("a",{href:url,download:"Fiyu-Core-config.json"});
@@ -1588,15 +1594,16 @@ async function openJsonEditor(){
   showDialog("JSON 编辑",[
     h("div",{class:"toolbar"},
       iconBtn("copy","复制 JSON",()=>safe(async()=>{
-        const share=shareConfig(editor.value);
+        const share=await projectedShare(editor.value);
         try{await navigator.clipboard.writeText(share);feedback.textContent="已复制脱敏配置";}catch{feedback.textContent="剪贴板不可用，请导出脱敏 JSON";}
       }),"small"),
       iconBtn("upload","导入 JSON",()=>file.click(),"small"),
-      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(shareConfig(editor.value))),"small"),
+      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(await projectedShare(editor.value))),"small"),
       btn("加载默认草稿",()=>safe(async()=>{
         if(confirm("在本弹窗加载默认配置？应用前不影响原草稿。"))
           editor.value=JSON.stringify((await get("config/defaults")).config,null,2);
       }),"small"),file,feedback),
+    h("small",{class:"muted"},"复制和导出会将草稿交给当前插件脱敏。请自行检查自由文本。"),
     editor,
   ],async()=>{
     const proposed=parseStrictJson(editor.value);

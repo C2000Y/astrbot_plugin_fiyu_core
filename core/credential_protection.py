@@ -1,8 +1,12 @@
 """Credential projections and owner-only writes. No on-disk format change."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+from dataclasses import dataclass
+
+from .util import atomic_json, read_json
 
 MASK = "[凭据已隐藏]"
 FIELD = (r"(?:proxy[-_ ])?authorization|(?:x[-_ ])?api[-_ ]?key|"
@@ -20,6 +24,83 @@ SECRET = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class Projection:
+    active: tuple
+    seed: bytes
+    retired: dict
+
+    def mask(self, text):
+        if not self.retired:
+            for secret in self.active:
+                if secret == text or len(secret) >= 6:
+                    text = text.replace(secret, MASK)
+            return text
+
+        def replace(match):
+            # Web keys contain printable ASCII only. Scan inside words, including
+            # punctuation, without comparing every historical key at each offset.
+            token = match[0].encode("ascii")
+            spans = []
+            for secret in self.active:
+                if secret == text or len(secret) >= 6:
+                    spans.extend(m.span() for m in re.finditer(re.escape(secret), match[0]))
+            for size, fingerprints in self.retired.items():
+                if size < 6 and size != len(text):
+                    continue
+                for i in range(len(token) - size + 1):
+                    if _fingerprint(self.seed, token[i:i+size]) in fingerprints:
+                        spans.append((i, i+size))
+            if not spans:
+                return match[0]
+            pieces, end = [], 0
+            for start, stop in sorted(spans):
+                if start >= end:
+                    pieces.extend((match[0][end:start], MASK))
+                end = max(end, stop)
+            return "".join(pieces) + match[0][end:]
+
+        return re.sub(r"[!-~]+", replace, text)
+
+
+def _fingerprint(seed, data):
+    return hashlib.blake2b(data, key=seed, digest_size=32).hexdigest()
+
+
+class CredentialHistory:
+    """Private matching index, not a key store. Caller holds WebCredentials.lock."""
+
+    def __init__(self, root):
+        self.path = root / "credential_history.json"
+        self.seed = os.urandom(32)
+        self.entries = set()
+        self.current = None
+        if self.path.exists():
+            data = read_json(self.path)
+            self.seed = bytes.fromhex(data["seed"])
+            if len(self.seed) != 32:
+                raise ValueError("凭据索引无效")
+            for size, digest in data["entries"]:
+                if not 1 <= size <= 2048 or not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError("凭据索引无效")
+                self.entries.add((size, digest))
+
+    def observe(self, values):
+        active = tuple(sorted(set(filter(None, values)), key=lambda v: (-len(v), v)))
+        if self.current and self.current.active == active:
+            return self.current
+        seen = {(len(v), _fingerprint(self.seed, v.encode("ascii"))) for v in active}
+        if not seen <= self.entries:
+            updated = self.entries | seen
+            atomic_json(self.path, {"seed": self.seed.hex(), "entries": sorted(updated)}, private=True)
+            self.entries = updated
+        retired = {}
+        for size, digest in self.entries - seen:
+            retired.setdefault(size, set()).add(digest)
+        self.current = Projection(active, self.seed, retired)
+        return self.current
+
+
 def redact(value, secrets=()):
     if isinstance(value, dict):
         return {key: MASK if isinstance(key, str) and SENSITIVE.fullmatch(key)
@@ -28,6 +109,9 @@ def redact(value, secrets=()):
         return [redact(item, secrets) for item in value]
     if not isinstance(value, str):
         return value
+    if isinstance(secrets, Projection):
+        value = secrets.mask(value)
+        secrets = ()
     value = SECRET.sub(lambda m: (m["label"] or "") + MASK, value)
     value = re.sub(r"\bBasic[ \t]+[A-Za-z0-9+/]{4,}={0,2}", MASK, value, flags=re.ASCII)
     for secret in secrets:
