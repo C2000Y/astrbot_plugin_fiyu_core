@@ -1740,7 +1740,19 @@ class ConfigStore:
         ]
 
     def share(self, raw):
-        return redact(raw, self.credential_values())
+        secrets = self.credential_values()
+        # Arbitrary pasted JSON may use a credential as an object name.
+        # Refuse to share it instead of renaming keys and risking collisions.
+        pending = [raw]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                if any(redact(key, secrets) != key for key in item):
+                    raise ConfigError("配置字段名包含敏感信息，请检查后再分享")
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return redact(raw, secrets)
 
     def _validated(self, raw, secrets, restoring=False):
         try:

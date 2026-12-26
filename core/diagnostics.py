@@ -7,6 +7,7 @@ from functools import wraps
 import re
 from urllib.parse import unquote, urlsplit
 
+from .credential_protection import redact
 from .util import clean
 from .web_content import URL, public_url
 
@@ -71,23 +72,23 @@ def _remove_web_secrets(value):
     return value
 
 
-def public_text(value, limit):
+def public_text(value, limit, secrets=()):
     if not isinstance(value, str):
         return ""
     sample = _remove_web_secrets(unquote(_remove_web_secrets(value[:8192])))
-    sample = _LABELED_SECRET.sub("[已隐藏]", sample)
+    sample = _LABELED_SECRET.sub("[已隐藏]", redact(sample, secrets))
     sample = URL.sub("[链接]", sample)
     sample = _OPAQUE_VALUE.sub("[已隐藏]", sample)
     return " ".join(clean(sample, limit).split())
 
 
-def public_source(value):
+def public_source(value, secrets=()):
     url = public_url(value)
     if not url:
         return ""
     # Diagnostics need the page identity, never its query parameters or fragment.
     decoded = unquote(url)
-    if _remove_web_secrets(decoded) != decoded:
+    if _remove_web_secrets(decoded) != decoded or redact(decoded, secrets) != decoded:
         return ""
     path = unquote(urlsplit(url).path)
     if (_LABELED_SECRET.search(path) or _OPAQUE_VALUE.search(path.split("/")[-1])
@@ -97,18 +98,18 @@ def public_source(value):
     return url.split("?", 1)[0][:320]
 
 
-def public_results(rows):
+def public_results(rows, secrets=()):
     if not isinstance(rows, list):
         return []
     return [
-        {"rank": rank, "url": public_source(row.get("url")),
-         "title": public_text(row.get("title"), 100), "snippet": public_text(row.get("snippet"), 180),
-         "published_at": public_text(row.get("published_at"), 40)}
+        {"rank": rank, "url": public_source(row.get("url"), secrets),
+         "title": public_text(row.get("title"), 100, secrets), "snippet": public_text(row.get("snippet"), 180, secrets),
+         "published_at": public_text(row.get("published_at"), 40, secrets)}
         for rank, row in enumerate(rows[:6], start=1) if isinstance(row, dict)
     ]
 
 
-def public_evidence(value):
+def public_evidence(value, secrets=()):
     if not isinstance(value, dict):
         return {}
     result = {}
@@ -116,32 +117,32 @@ def public_evidence(value):
         result["status"] = value["status"]
     elif value.get("error"):
         result["status"] = "unavailable"
-    if rows := public_results(value.get("results")):
+    if rows := public_results(value.get("results"), secrets):
         result["results"] = rows
     page = value.get("page")
     if isinstance(page, dict):
-        excerpt = {"url": public_source(page.get("url"))}
+        excerpt = {"url": public_source(page.get("url"), secrets)}
         for key, limit in (("title", 100), ("published_at", 40), ("body", 320),
                            ("pinned_comment", 180), ("comment_excerpt", 180)):
             item = page.get(key)
             if isinstance(item, dict):
                 item = item.get("text")
-            if text := public_text(item, limit):
+            if text := public_text(item, limit, secrets):
                 excerpt[key] = text
         if isinstance(page.get("comments"), list):
-            excerpt["comments"] = [public_text(row.get("text"), 120)
+            excerpt["comments"] = [public_text(row.get("text"), 120, secrets)
                                    for row in page["comments"][:3] if isinstance(row, dict)]
         result["page"] = excerpt
-    if source := public_source(value.get("source_url")):
+    if source := public_source(value.get("source_url"), secrets):
         result["source_url"] = source
     if isinstance(value.get("links"), list):
-        result["links"] = [url for link in value["links"][:6] if (url := public_source(link))]
-    if text := public_text(value.get("legacy_text"), 320):
+        result["links"] = [url for link in value["links"][:6] if (url := public_source(link, secrets))]
+    if text := public_text(value.get("legacy_text"), 320, secrets):
         result["legacy_text"] = text
     visual = value.get("visual_evidence", value)
     if isinstance(visual, dict) and isinstance(visual.get("observations"), list):
         result["observations"] = [
-            {"id": item["id"], "description": public_text(item.get("description"), 180)}
+            {"id": item["id"], "description": public_text(item.get("description"), 180, secrets)}
             for item in visual["observations"][:4]
             if isinstance(item, dict) and isinstance(item.get("id"), str)
             and re.fullmatch(r"webimg-[a-f0-9]{16}", item["id"])

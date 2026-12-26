@@ -171,3 +171,28 @@ class Credentials(TestCase):
         prompt = self.key + " keep"
         self.web.credentials.set("exa", self.key[:10])
         self.assertEqual(self.cfg.share(prompt), "[凭据已隐藏] keep")
+
+    def test_diagnostic_fields_before_clean_and_truncation(self):
+        from astrbot_plugin_fiyu_core.core.diagnostics import TurnTrace, trace_turn
+        cfg = self.cfg.snapshot()
+        cfg["logs"]["public_web_details"] = True
+        self.cfg.save(cfg, self.cfg.revision())
+        self.web.credentials.set("exa", "")
+        self.web.credentials.set("exa", "synthetic-old")
+        self.web.credentials.set("exa", "")
+        with trace_turn(TurnTrace(1, True)):
+            self.log.public_web("fixture", scope="test",
+                                query="test Authorization: Basic Zm9vOmJhcg==",
+                                rows=[{"snippet": "Cookie: a=left; b=right",
+                                       "title": "字" * 90 + "synthetic-old"}],
+                                evidence={"page":{"body":"password='sample wordFixture'"}})
+        row = self.log.recent[-1]
+        self.assertIn("test", row["query"])
+        self.assertIn("字" * 90, row["results"][0]["title"])
+        self.assertNotRegex(str(row), r"Zm9v|right|synthetic|wordFixture")
+
+    def test_share_rejects_sensitive_object_names(self):
+        self.web.credentials.set("exa", "")
+        with self.assertRaises(ValueError):
+            self.cfg.share({"a":[{self.key:"ok"}]})
+        self.assertEqual(self.cfg.share({"ordinary":{"daily_tokens":50}}), {"ordinary":{"daily_tokens":50}})

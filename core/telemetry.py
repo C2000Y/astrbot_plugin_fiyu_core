@@ -177,15 +177,20 @@ class DailyLog:
         trace = turn_trace.get()
         if not trace or not trace.public_group or not self.config.snapshot()["logs"]["public_web_details"]:
             return
+        try:
+            secrets = getattr(self.config, "credential_values", tuple)()
+        except (ValueError, OSError):
+            self.logger.warning("[Fiyu Core] 凭据保护索引不可用，已阻止写入诊断内容")
+            return
         details = {}
         if query is not None:
-            details["query"] = public_text(query, 240)
+            details["query"] = public_text(query, 240, secrets)
         if url is not None:
-            details["url"] = public_source(url)
+            details["url"] = public_source(url, secrets)
         if rows is not None:
-            details["results"] = public_results(rows)
+            details["results"] = public_results(rows, secrets)
         if evidence is not None:
-            details["evidence"] = public_evidence(evidence)
+            details["evidence"] = public_evidence(evidence, secrets)
         self._emit("WEB", code, "INFO", scope, "", metrics, details)
 
     def _emit(self, module, code, level, scope, reason, metrics, public_details=None):
