@@ -53,7 +53,7 @@ class FiyuCore(Star):
             self.engine = await asyncio.to_thread(
                 Engine,
                 Path(root),
-                AstrHost(self.context),
+                AstrHost(self.context, root),
                 getattr(self, "logger", logging.getLogger("astrbot")),
             )
             await self.engine.start()

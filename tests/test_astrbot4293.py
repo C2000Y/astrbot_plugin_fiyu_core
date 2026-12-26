@@ -176,7 +176,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 stream.writeframes(b"\0\0" * 160)
             video = Path(path) / "video.mp4"
-            video.write_bytes(b"local media path fixture")
+            video.write_bytes(b"\x00\x00\x00\x18ftypmp42\0\0\0\0mp42isom")
+            host.media_roots = lambda component: (Path(path),)
             image = Path(path) / "image.png"
             PillowImage.new("RGB", (1, 1)).save(image)
             record, movie = Record.fromFileSystem(audio), Video.fromFileSystem(video)

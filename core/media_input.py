@@ -7,17 +7,16 @@ import binascii
 import json
 import importlib.util
 import math
-import os
 import shutil
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 
 import aiohttp
 from yarl import URL
 
 from .dependencies import tool_path
+from .local_media import copy_input, local_path
 from .media_ingress import qq_url
 from .media_policy import AUDIO_SOURCE_BYTES, INLINE_BYTES, MIB
 from .telemetry import ModelFailure
@@ -89,27 +88,6 @@ def checked_size(path, cap):
     return size
 
 
-def local_path(value):
-    if not isinstance(value, str) or not value or len(value) > 32768:
-        return None
-    try:
-        if value.startswith("file:"):
-            parts = urlsplit(value)
-            if parts.netloc or parts.query or parts.fragment:
-                return None
-            value = unquote(parts.path)
-            if os.name == "nt" and len(value) > 2 and value[0] == "/" and value[2] == ":":
-                value = value[1:]
-        elif "://" in value or value.startswith("data:"):
-            return None
-        if value.startswith(("//", "\\\\")):
-            return None
-        path = Path(value)
-        return path if path.is_absolute() and path.is_file() else None
-    except (OSError, ValueError):
-        return None
-
-
 async def download_attachment(url, path, cap):
     """Stream to our temporary directory. No redirects, credentials or upload."""
     url = qq_url(url)
@@ -173,8 +151,16 @@ async def locate(host, component, directory, cap, progress):
     sources = host.media_sources(component)
     for value in sources:
         if path := local_path(value):
-            checked_size(path, cap)
-            return Located(path, "local")
+            target = directory / "input"
+            roots = host.media_roots(component)
+            try:
+                await bounded_io(copy_input, path, roots, target, cap)
+            except ModelFailure as exc:
+                if exc.category != "media_source_unavailable":
+                    raise
+                target.unlink(missing_ok=True)
+                continue
+            return Located(target, "local")
     for value in sources:
         if url := qq_url(value):
             progress("input_download", stage="download", source="qq_cdn")
