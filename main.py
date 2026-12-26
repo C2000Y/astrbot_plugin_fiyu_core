@@ -467,10 +467,11 @@ class FiyuCore(Star):
             return fail("插件未就绪", 503)
         cfg = self.engine.config.snapshot()
         credentials = self.engine.conversation_media.credentials
+        dependencies = await asyncio.to_thread(self.engine.dependencies.status, cfg)
         return json_response({"items": [credentials.describe(kind, cfg) for kind in ("image", "stt", "tts", "omni")],
                               "jobs": self.engine.media_jobs.overview(),
-                              "preprocessing": {**converter_status(self.engine.dependencies.directory(cfg)),
-                                                **self.engine.dependencies.status(cfg)}})
+                              "preprocessing": {**converter_status(availability=dependencies),
+                                                **dependencies}})
 
     async def api_media_install(self):
         if not self.ready():
@@ -479,7 +480,9 @@ class FiyuCore(Star):
             obj = await self.body()
             if obj != {"confirm": True}:
                 return fail("请明确确认安装")
-            return json_response(self.engine.dependencies.start(self.engine.spawn))
+            manager = self.engine.dependencies
+            current = await asyncio.to_thread(manager.status)
+            return json_response(manager.start(self.engine.spawn, current=current))
         except ValueError as exc:
             return fail(exc)
 

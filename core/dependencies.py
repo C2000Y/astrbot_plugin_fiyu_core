@@ -12,12 +12,16 @@ import os
 import platform
 import shutil
 import stat
+import subprocess
+from functools import lru_cache
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import aiohttp
+
+from .local_media import checked_path, local_path
 
 
 VERSION = "9.0.2"
@@ -40,19 +44,89 @@ def use_converters(directory):
         _directory.reset(token)
 
 
+@lru_cache(maxsize=4)
+def archive_pins(archive, expected):
+    """Cache only pins derived from the authenticated distribution, never a path verdict."""
+    archive = checked_path(archive, (archive.parent,))
+    with archive.open("rb") as source:
+        if archive.stat().st_size > MAX_ARCHIVE or hashlib.file_digest(source, "sha256").hexdigest() != expected:
+            raise ValueError("安装包 SHA-256 不匹配")
+        source.seek(0)
+        pins = {}
+        with zipfile.ZipFile(source) as package:
+            for name in TOOLS:
+                entry = package.getinfo(f"{PACKAGE}/bin/{name}.exe")
+                if not 2 <= entry.file_size <= MAX_BINARY:
+                    raise ValueError("工具文件大小不符")
+                with package.open(entry) as member:
+                    pins[name] = hashlib.file_digest(member, "sha256").hexdigest()
+        return pins
+
+
+def binary_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def manual_pin(name):
+    prefix = "FIYU_" + name.upper()
+    return os.environ.get(prefix + "_SHA256", "").lower(), os.environ.get(prefix + "_VERSION", "")
+
+
+def signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def tool_path(name, directory=None):
+    """Resolve once, verify the exact executable before any subprocess, including probes."""
     if name not in TOOLS:
         return None
     directory = _directory.get() if directory is None else directory
-    if directory:
-        base = Path(directory)
-        names = (name + ".exe", name) if os.name == "nt" else (name,)
-        for candidate in names:
-            path = base / candidate
-            if path.is_absolute() and path.is_file():
-                return str(path)
+    try:
+        if directory:
+            base = local_path(str(directory))
+            if not base:
+                return None
+            managed = base.name == PACKAGE + "-bin"
+            suffix = ".exe" if managed or os.name == "nt" else ""
+            path = base / (name + suffix)
+        else:
+            path = local_path(shutil.which(name))
+            if not path:
+                return None
+            base = path.parent
+            managed = False
+        checked_path(path, (base,))
+        if managed:
+            marker = checked_path(base / "verified.sha256", (base,))
+            if marker.stat().st_size > 128 or marker.read_text(encoding="ascii").strip() != SHA256:
+                return None
+            expected = archive_pins(base.parent / (PACKAGE + ".zip"), SHA256)[name]
+            version = VERSION
+        else:
+            expected, version = manual_pin(name)
+        if not expected or not version or path.stat().st_size > MAX_BINARY:
+            return None
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            linked = path.stat()
+            if not os.path.samestat(opened, linked):
+                return None
+            before = signature(linked)
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                return None
+            if before != signature(checked_path(path, (base,)).stat()):
+                return None
+            if not managed:
+                probe = subprocess.run([str(path), "-version"], stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=5, check=True)
+                if probe.stdout.split()[:3] != [name, "version", version]:
+                    return None
+            if before != signature(path.stat()) or signature(opened) != signature(os.fstat(stream.fileno())):
+                return None
+        return str(path)
+    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError):
         return None
-    return shutil.which(name)
 
 
 def windows_install_supported():
@@ -91,12 +165,9 @@ class DependencyManager:
         manual = cfg["media"].get("ffmpeg_directory", "").strip()
         if manual:
             return manual
-        if self.managed.is_dir() and (self.managed / "verified.sha256").is_file():
-            try:
-                if (self.managed / "verified.sha256").read_text(encoding="ascii").strip() == SHA256:
-                    return str(self.managed.resolve())
-            except (OSError, ValueError):
-                pass
+        if os.path.lexists(self.managed):
+            # An incomplete install must not silently switch to PATH.
+            return str(self.managed.absolute())
         return ""
 
     def status(self, cfg=None):
@@ -113,9 +184,16 @@ class DependencyManager:
             self.message = ""
             effective_state = "ready"
             effective_message = ""
+        if has_ffmpeg and has_ffprobe and effective_state == "idle":
+            effective_state = "ready"
+        if not (has_ffmpeg and has_ffprobe) and effective_state in ("idle", "ready"):
+            effective_state = "failed"
+            effective_message = ("请核对安装归档、标记与工具文件，未回退至系统程序"
+                                 if directory and not manual else
+                                 "请核对 FFmpeg 和 FFprobe 本地目录、版本及 SHA-256 环境变量")
         return {
             "source": "manual" if manual else "managed" if directory else "system",
-            "directory": directory, "version": VERSION,
+            "directory": directory, "version": VERSION if directory and not manual else manual_pin("ffmpeg")[1],
             "install_supported": windows_install_supported(),
             "status": effective_state, "message": effective_message,
             "downloaded_bytes": self.downloaded,
@@ -125,21 +203,23 @@ class DependencyManager:
             "ffprobe_status": "available" if has_ffprobe else "missing",
         }
 
-    def start(self, spawn):
+    def start(self, spawn, *, current=None):
         if not windows_install_supported():
             raise ValueError("自动安装仅支持 Windows x64；其他平台请配置本机 FFmpeg 目录")
         if self.state in ("downloading", "verifying", "installing"):
-            return self.status()
+            return current or self.status()
         if self.config.snapshot()["media"].get("ffmpeg_directory", "").strip():
             raise ValueError("已设置手动目录；如需使用插件安装版请先清空并保存配置")
-        if self.managed.exists():
-            status = self.status()
+        if os.path.lexists(self.managed):
+            status = current or self.status()
             if status["source"] == "managed" and status["ffmpeg"] and status["ffprobe"]:
                 return status
             raise ValueError("插件依赖目录已存在但不完整；请管理员检查，或指定已安装目录")
         self.state, self.message, self.downloaded = "downloading", "", 0
         if spawn(self.install(), "media_dependency") is None:
             self.state, self.message = "failed", "插件尚未就绪"
+        if current:
+            return {**current, "status": self.state, "message": self.message, "downloaded_bytes": 0}
         return self.status()
 
     async def install(self):
@@ -181,6 +261,15 @@ class DependencyManager:
                 (destination / "verified.sha256").write_text(SHA256, encoding="ascii")
                 if self.managed.exists():
                     raise ValueError("目标目录已存在，未覆盖")
+                # Keep the signed-off package outside bin for offline revalidation after restart.
+                proof = self.root / (PACKAGE + ".zip")
+                if not os.path.lexists(proof):
+                    os.link(archive, proof)
+                    archive.unlink()
+                pins = await asyncio.to_thread(archive_pins, proof, SHA256)
+                for name in TOOLS:
+                    if pins[name] != await asyncio.to_thread(binary_digest, destination / (name + ".exe")):
+                        raise ValueError("解压后程序与受信安装包不符")
                 destination.rename(self.managed)
             self.state, self.message = "ready", "已安装；下次媒体请求自动使用"
             self.log.emit("MEDIA", "dependencies_installed", status="ready")

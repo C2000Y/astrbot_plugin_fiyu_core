@@ -1226,7 +1226,7 @@ SCHEMA = [
             field("api_origin", "环境变量备用接口地址", "https://dashscope.aliyuncs.com",
                   "仅 FIYU_DASHSCOPE_API_KEY / DASHSCOPE_API_KEY 备用路径使用。已配置 Provider 自动采用其官方域名；千问AI平台使用 https://maas.qianwenaiapi.com。"),
             field("ffmpeg_directory", "FFmpeg / FFprobe 手动目录", "",
-                  "服务器上同时含 ffmpeg、ffprobe（Windows 为 .exe）的可信本地绝对目录。留空依次使用插件安装版和系统 PATH；不会修改系统环境变量。"),
+                  "服务器上同时含 ffmpeg、ffprobe（Windows 为 .exe）的可信本地绝对目录。留空优先使用受管版。手动目录或 PATH 需按 README 配置版本和 SHA-256。"),
             field("max_parallel_jobs", "媒体并行任务数", 2, "独立于聊天模型并行额度，避免绘图长任务阻塞群聊。", low=1, high=4),
             field("acknowledge_long_tasks", "长任务开始前应答", True,
                   "绘图与音视频长任务在权限及额度确认后先回应再执行；自然语言调用由聊天模型组织应答。"),

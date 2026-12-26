@@ -437,7 +437,14 @@ class PersonCognitionAndStyleTests(IsolatedAsyncioTestCase):
             snap = cfg.snapshot()
             snap["media"]["ffmpeg_directory"] = str(manual)
             cfg.save(snap, cfg.revision())
-            status = manager.status()
+            import hashlib
+            from unittest.mock import patch
+            pin = hashlib.sha256(b"MZ").hexdigest()
+            def version(argv, **kwargs):
+                return Mock(stdout=Path(argv[0]).stem + " version 7.1")
+            with patch.object(dependencies, "manual_pin", return_value=(pin, "7.1")), patch(
+                    "subprocess.run", side_effect=version):
+                status = manager.status()
             self.assertEqual(status["ffmpeg_status"], "available")
             self.assertEqual(status["ffprobe_status"], "available")
             self.assertEqual(status["status"], "ready")

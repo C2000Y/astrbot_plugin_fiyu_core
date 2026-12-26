@@ -54,11 +54,13 @@ class Prepared:
     compressed: bool = False
 
 
-def converter_status(directory=None):
+def converter_status(directory=None, *, availability=None):
     try:
         silk = importlib.util.find_spec("pysilk") is not None
     except (ImportError, ValueError):
         silk = False
+    if availability is not None:
+        return {"silk": silk}
     return {"ffmpeg": bool(tool_path("ffmpeg", directory)), "ffprobe": bool(tool_path("ffprobe", directory)),
             "silk": silk}
 
@@ -253,7 +255,7 @@ def check_silk_packets(path, maximum):
 
 
 async def process(executable, args, timeout, *, capture=False):
-    program = tool_path(executable)
+    program = await bounded_io(tool_path, executable)
     if not program:
         raise ModelFailure("media_converter_missing")
     try:

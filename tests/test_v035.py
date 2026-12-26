@@ -590,19 +590,26 @@ class DependencyTests(IsolatedAsyncioTestCase):
                 await manager.install()
                 self.assertEqual(manager.status()["source"],"managed")
                 self.assertEqual(manager.state,"ready")
+                self.assertTrue(manager.status()["ffprobe"])
+                (manager.managed / "ffprobe.exe").write_bytes(b"MZchanged")
+                self.assertFalse(manager.status()["ffprobe"])
                 self.assertEqual(sorted(p.name for p in manager.managed.iterdir()),
                                  ["ffmpeg.exe","ffprobe.exe","verified.sha256"])
             session.get.assert_called_once_with(dependencies.URL,allow_redirects=False)
             manual=root/"manual"
             manual.mkdir()
             for name in dependencies.TOOLS:
-                (manual/name).write_bytes(b"fixture-not-executed")
+                (manual/(name + (".exe" if dependencies.os.name == "nt" else ""))).write_bytes(b"fixture-not-executed")
             config=cfg.snapshot()
             config["media"]["ffmpeg_directory"]=str(manual)
             cfg.save(config,cfg.revision())
             self.assertEqual(manager.directory(),str(manual))
-            with dependencies.use_converters(manager.directory()):
-                self.assertEqual(dependencies.tool_path("ffprobe"),str(manual/"ffprobe"))
+            pin = hashlib.sha256(b"fixture-not-executed").hexdigest()
+            with dependencies.use_converters(manager.directory()), patch.dict(dependencies.os.environ, {
+                    "FIYU_FFPROBE_VERSION": "7.1", "FIYU_FFPROBE_SHA256": pin}), patch(
+                    "subprocess.run", return_value=Mock(stdout="ffprobe version 7.1")):
+                suffix = ".exe" if dependencies.os.name == "nt" else ""
+                self.assertEqual(dependencies.tool_path("ffprobe"), str(manual / ("ffprobe" + suffix)))
             self.assertIsNone(dependencies.tool_path("arbitrary"))
             with self.assertRaises(ConfigError):
                 validate({"media":{"ffmpeg_directory":"https://untrusted.invalid/"}})
