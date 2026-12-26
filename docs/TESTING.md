@@ -479,3 +479,13 @@ Q01 是一组六题，Q02～Q06 是另外五项检查。按顺序在相同模型
 | R-12 配置 | 在桌面和窄屏加载旧配置、修改预设、会话覆盖及时间设置，保存重启。确认未改项稳定、状态反馈、异常文案与统计日界正确。对照真实账户余额及触发频率 |
 
 更细的历史步骤见[迁移前测试手册](archive/legacy/TESTING.md)，其中旧版本号、旧默认值与当时待办仅供复现。
+
+## S1 离线安全回归
+
+沿用 [完整环境](#运行环境) 和 [冻结验收](#rc1-冻结验收复现)。分别在 4.29.3、4.29.4 隔离环境设置全新 ASTRBOT_ROOT、TEMP、TMP 和 TMPDIR。只使用合成账号、本地回环和模拟传输。测试机按 [升级检查](../README.md#v0315-s1-升级前检查) 提供两项已核实工具及各自版本、摘要。测试程序使用 SDK、Pillow、Node、jsdom、Playwright 和 Chromium，不打入安装包。
+
+1. 先在正式基线完整 discover 和运行八项 WebUI，再在开发分支父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p "test_s1_*.py" -v` 及全组。不要只统计退出码为零的脚本。Windows 无目录符号链接权限时，专项用实际目录联接。断言旧值、授权拒绝、副本内容、来源隔离、替换与恢复，以及失败后无额外操作。
+2. [管理身份](../tests/test_s1_admin.py) 遍历所有路由，并结合 SDK 真实组件测试允许场景。[本地输入](../tests/test_s1_media.py) 与 test_v034_media、test_media_lifecycle 一起执行，覆盖同目录连续读取、格式、完整音轨、取消和原始文件不变。
+3. [凭据](../tests/test_s1_credentials.py) 使用模拟密钥，核对轮换、授权写入失败、原值保留、诊断、重载与备份。test_v036_dashboard.cjs 检查普通导出。另用 Windows ACL 查看器验证新文件的继承和访问范围。[工具](../tests/test_s1_tools.py) 配合 test_v035、test_v036 检查模拟安装、错误摘要、实际文件替换、版本变化和异常状态恢复。
+4. 从仓库根目录执行 `python -B tests/verify_rc1.py OLD.zip S1.zip --s1`，使用绝对路径。保留旧版默认版本对照。对两个 SDK 分别校验安装包并在全新父目录展开，核对导入路径、复制外部测试目录再全量运行。依照冻结验收逐行比较八类轨迹。实际字节、行数、差异归类与未覆盖范围写入 RELEASE。
+5. Windows 原始 discover 若在清理时报告文件占用，先保存原始退出码并定位文件和连接。可用独立进程在临时目录原始 cleanup 前执行一次 `gc.collect()` 做条件对照，仍调用原清理并传播所有异常。单列对照结果，不能作为原始环境通过的依据。真实停机与重启验收见 [Windows S1](WINDOWS-S1.md)。

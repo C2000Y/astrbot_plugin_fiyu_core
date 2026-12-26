@@ -2,11 +2,33 @@
 
 本页描述 [metadata.yaml](../metadata.yaml) 对应实现。排查一次回复时先找到轮次和实际命中的分支，再跟进相应模块。配置默认值以 [SCHEMA](../core/config.py) 为准，运行时还要看会话覆盖和当前授权。
 
-## v0.3.14 冻结边界
+## v0.3.15 S1 边界
 
 - 宿主只通过 main.py 和 host.py 进入。Engine 持有服务、会话与受管任务。接入、合批、轮次、决策、模型请求、发送和媒体调度沿下图分工。旧的 Pending、SessionState、TurnControl 仍可从 engine 导入。聊天约束常量由 reply_prompt 提供，记忆意图正则由 ingress 提供。
 - Store 统一暴露异步 call 和同步方法。Store 的三个存储 Mixin 使用同一实例的连接管理，Schema 初始化复用传入连接。DotaService 复用同一套同步状态和配额，解析与统计不反向持有服务。详见第 3、5 节。
 - turn_control 只在 TYPE_CHECKING 下引用会话和 Web 类型。clock 的配置读写在方法内延迟导入 util，避免模块加载时相互初始化。OpenDota 同 URL 的请求由配额组件持有，可在单个调用方取消后继续，不能据 Engine.tasks 为空推断远端已停止。
+
+### 管理与媒体信任边界
+
+```mermaid
+flowchart TD
+    A["AstrBot 登录及插件请求"] --> B{"Fiyu 实例管理员复核"}
+    B -->|拒绝| C["结束请求"]
+    B -->|允许| D["管理操作"]
+    D --> E["脱敏配置与诊断"]
+    D --> F["本地独立凭据写入"]
+    G["适配器本地文件或已落地图片"] --> H["限定目录与打开句柄"]
+    H --> I["有界私有副本"]
+    I --> J["图片解码或音视频探测"]
+    K["受信安装包或管理员固定值"] --> L["验证实际工具"]
+    L --> J
+    J --> M["复核业务授权与用量后调用"]
+```
+
+- [main.py](../main.py) 仅使用 [AstrBot 插件 Web API](https://docs.astrbot.app/dev/star/guides/plugin-views/web-api.html) 上下文中的请求身份与宿主默认配置进行实例级复核。管理接口与普通消息权限分离，不自行签发或保存登录凭证。
+- [host.py](../host.py) 区分 AstrBot 临时目录、OneBot 额外目录与插件历史目录。[local_media.py](../core/local_media.py) 在工作线程限定普通文件、链接、实际句柄和长度。图片解码验证后，私有副本跟随路径对象生命周期。音视频在准备目录内单独复制，沿用 [media_input.py](../core/media_input.py) 的格式、轨道与时长检查。回查、表情和参考图沿用业务授权。抽象测试 Host 提供已物化输入，真实宿主走适配器边界。
+- [credential_protection.py](../core/credential_protection.py) 提供脱敏、原位保留与写入前权限控制。ConfigStore 保留内部快照及修订校验，管理回包使用投影。WebCredentials 仍独立持锁，宿主、环境与本地文件的选择顺序见 [README](../README.md#v0315-s1-升级前检查)。完整备份仍需由运维保护，未改变 Schema 或引入插件自管加密密钥。
+- [dependencies.py](../core/dependencies.py) 把校验后的归档成员摘要缓存在进程内，每次启动程序前重核实际文件。手动与系统来源先核实独立摘要再查版本。管理页探测与异步媒体准备卸载到线程。安装保留完整归档，失败不替换已有程序。使用受限目录仍是前提，插件不能隔离具有相同系统权限的并发写入者。
 
 ## 1. 宿主和生命周期
 
