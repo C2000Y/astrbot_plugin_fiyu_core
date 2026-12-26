@@ -48,6 +48,9 @@ class LocalInputs(unittest.IsolatedAsyncioTestCase):
         audio.write_bytes(sound())
         result = await self.locate(audio.as_uri())
         audio.write_bytes(b"changed")
+        second = await self.locate(audio.as_uri())
+        self.assertNotEqual(second.path, result.path)
+        self.assertEqual(second.path.read_bytes(), b"changed")
         self.assertEqual(result.path.read_bytes(), sound())
 
     async def test_rejects_outside_paths_and_links(self):

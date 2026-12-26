@@ -318,7 +318,10 @@ class PreparationTests(IsolatedAsyncioTestCase):
         check_silk_packets(silk, 1)
 
         async def sdk_decode(source, destination):
-            self.assertEqual(source, silk)
+            # The decoder must receive the complete original via the private copy.
+            self.assertEqual(source.parent, self.work)
+            self.assertNotEqual(source, silk)
+            self.assertEqual(source.read_bytes(), silk.read_bytes())
             destination.write_bytes(previous.sound())
 
         self.host.decode_silk = AsyncMock(side_effect=sdk_decode)

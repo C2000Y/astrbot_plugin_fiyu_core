@@ -9,6 +9,7 @@ import importlib.util
 import math
 import shutil
 import wave
+from uuid import uuid4
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -153,14 +154,13 @@ async def locate(host, component, directory, cap, progress):
     sources = host.media_sources(component)
     for value in sources:
         if path := local_path(value):
-            target = directory / "input"
+            target = directory / ("input-" + uuid4().hex)
             roots = host.media_roots(component)
             try:
                 await bounded_io(copy_input, path, roots, target, cap)
             except ModelFailure as exc:
                 if exc.category != "media_source_unavailable":
                     raise
-                target.unlink(missing_ok=True)
                 continue
             return Located(target, "local")
     for value in sources:
