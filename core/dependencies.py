@@ -178,6 +178,7 @@ class DependencyManager:
         self.state = "idle"
         self.message = ""
         self.downloaded = 0
+        self._install_task = None
 
     def directory(self, cfg=None):
         cfg = cfg or self.config.snapshot()
@@ -222,9 +223,21 @@ class DependencyManager:
             "ffprobe_status": "available" if has_ffprobe else "missing",
         }
 
+    def _install_done(self, task):
+        if task is not self._install_task:
+            return
+        self._install_task = None
+        # Cancellation before the first step bypasses install() entirely.
+        # Once started, install() handles cancellation and staging cleanup.
+        if task.cancelled() and self.state == "downloading":
+            self.state, self.message = "cancelled", "安装已停止"
+
     def start(self, spawn, *, current=None):
         if not windows_install_supported():
             raise ValueError("自动安装仅支持 Windows x64；其他平台请配置本机 FFmpeg 目录")
+        # A waiter may request a successor before the queued callback runs.
+        if self._install_task is not None and self._install_task.done():
+            self._install_done(self._install_task)
         if self.state in ("downloading", "verifying", "installing"):
             return current or self.status()
         if self.config.snapshot()["media"].get("ffmpeg_directory", "").strip():
@@ -235,8 +248,18 @@ class DependencyManager:
                 return status
             raise ValueError("插件依赖目录已存在但不完整；请管理员检查，或指定已安装目录")
         self.state, self.message, self.downloaded = "downloading", "", 0
-        if spawn(self.install(), "media_dependency") is None:
-            self.state, self.message = "failed", "插件尚未就绪"
+        operation = self.install()
+        task = None
+        try:
+            task = spawn(operation, "media_dependency")
+        finally:
+            if task is None:
+                if operation.cr_frame is not None:  # Engine.spawn closes refused coroutines.
+                    operation.close()
+                self.state, self.message = "failed", "插件尚未就绪"
+        if task is not None:
+            self._install_task = task
+            task.add_done_callback(self._install_done)
         if current:
             return {**current, "status": self.state, "message": self.message, "downloaded_bytes": 0}
         return self.status()
