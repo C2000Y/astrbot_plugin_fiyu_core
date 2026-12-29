@@ -23,7 +23,9 @@ from openai import APIConnectionError, APITimeoutError
 
 from .core.embedding import EmbeddingProtocolError, EmbeddingProviderError, EmbeddingResult, ordered_vectors
 from .core.media_policy import DASHSCOPE_MODEL_TYPES, native_origin, MIB
-from .core.media_input import checked_size, local_path
+from .core.chat_history import LocalImage
+from .core.local_media import checked_path, image_snapshot, local_path
+from .core.media_input import bounded_io, checked_size, sniff
 from .core.media_ingress import collect_media, component_sources, is_bot_mention
 from .core.mentions import official_mentions
 from .core.telemetry import BalanceCheckError, ModelFailure
@@ -45,9 +47,16 @@ SEARCH_TOOLS = {
 }
 
 
+class OneBotMedia:
+    def __init__(self, original, cache):
+        self.original = original
+        self.cache = cache
+
+
 class AstrHost:
-    def __init__(self, context):
+    def __init__(self, context, root=None):
         self.context = context
+        self.archive = Path(root) / "chat_media" if root else None
 
     async def chat_provider(self, umo):
         try:
@@ -231,6 +240,12 @@ class AstrHost:
         if images:
             text += f" [图片×{min(len(images), 20)}]"
         media = collect_media(msgs, raw, platform, record_type=Record, video_type=Video, file_type=File)
+        if platform == "aiocqhttp" and (images or media):
+            import os
+            cache = local_path(os.environ.get("FIYU_ONEBOT_MEDIA_DIR"))
+            if cache:
+                images = [OneBotMedia(item, cache) for item in images]
+                media = [(kind, OneBotMedia(item, cache)) for kind, item in media]
         for kind, _ in media:
             text += " [语音]" if kind == "audio" else " [视频]"
         if poke:
@@ -574,15 +589,32 @@ class AstrHost:
             or "没有搜索结果"
         )
 
+    def media_roots(self, component):
+        from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+        if isinstance(component, LocalImage):
+            return (self.archive,) if self.archive else ()
+        roots = (Path(get_astrbot_temp_path()),)
+        if isinstance(component, OneBotMedia):
+            return (*roots, component.cache)
+        return roots
+
     async def image_file(self, component):
-        path = Path(await component.convert_to_file_path())
-        if not path.is_file() or path.stat().st_size > 12 * 1024 * 1024:
-            raise ValueError("图片不可读或超过12MB")
-        return str(path)
+        roots = self.media_roots(component)
+        raw = component.original if isinstance(component, OneBotMedia) else component
+        value = (raw.path if isinstance(raw, LocalImage)
+                 else getattr(raw, "url", "") or getattr(raw, "file", ""))
+        if isinstance(value, str) and value.startswith(("https://", "http://", "base64://", "data:image/")):
+            # Only the SDK materializes remote/inline images. Recheck its output.
+            value = await raw.convert_to_file_path()
+        path = local_path(str(value))
+        if not path:
+            raise ModelFailure("media_source_unavailable")
+        return await bounded_io(image_snapshot, path, roots)
 
     @staticmethod
     def media_sources(component):
-        return component_sources(component)
+        return component_sources(component.original if isinstance(component, OneBotMedia) else component)
 
     @staticmethod
     async def decode_silk(path, output):
@@ -610,8 +642,13 @@ class AstrHost:
         # Actual remote inputs go through the bounded preparation module.
         for value in self.media_sources(component):
             if path := local_path(value):
-                checked_size(path, 300 * MIB)
-                return str(path)
+                try:
+                    path = await bounded_io(checked_path, path, self.media_roots(component))
+                    checked_size(path, 300 * MIB)
+                    await bounded_io(sniff, path)
+                    return str(path)
+                except (ValueError, OSError):
+                    continue
         raise ModelFailure("media_source_unavailable")
 
     async def synthesize(self, provider_id, text):

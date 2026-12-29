@@ -176,7 +176,8 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                 stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
                 stream.writeframes(b"\0\0" * 160)
             video = Path(path) / "video.mp4"
-            video.write_bytes(b"local media path fixture")
+            video.write_bytes(b"\x00\x00\x00\x18ftypmp42\0\0\0\0mp42isom")
+            host.media_roots = lambda component: (Path(path),)
             image = Path(path) / "image.png"
             PillowImage.new("RGB", (1, 1)).save(image)
             record, movie = Record.fromFileSystem(audio), Video.fromFileSystem(video)
@@ -195,6 +196,9 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.routes = {}
 
+            def get_config(self):
+                return {"dashboard": {"username": "fixture-owner"}}
+
             def register_web_api(self, path, fn, methods, description):
                 self.routes[path] = (fn, methods)
 
@@ -212,7 +216,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             handler, _ = c.routes[path]
             req = Request({"type": "http", "method": "GET", "scheme": "http", "path": path,
                            "headers": [], "query_string": query})
-            with bind_request_context(PluginRequest(req, plugin_name="astrbot_plugin_fiyu_core")):
+            with bind_request_context(PluginRequest(req, plugin_name="astrbot_plugin_fiyu_core", username="fixture-owner")):
                 return json.loads((await handler()).body)
 
         with TemporaryDirectory() as d:
@@ -225,7 +229,11 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(len(tasks), 4)
                     await plugin.initialize()
                     self.assertEqual(plugin.engine.tasks, tasks)
-                    await self._check_billing_route(plugin, c.routes)
+                    req = Request({"type": "http", "method": "POST", "path": "/billing/test",
+                                   "headers": [], "query_string": b""})
+                    with bind_request_context(PluginRequest(
+                            req, plugin_name="astrbot_plugin_fiyu_core", username="fixture-owner")):
+                        await self._check_billing_route(plugin, c.routes)
                     for route, method in (
                         ("overview", "GET"), ("config", "GET"), ("config/save", "POST"),
                         ("usage", "GET"), ("logs", "GET"), ("action", "POST"), ("personas/merge_options", "GET"),

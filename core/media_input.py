@@ -7,17 +7,17 @@ import binascii
 import json
 import importlib.util
 import math
-import os
 import shutil
 import wave
+from uuid import uuid4
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 
 import aiohttp
 from yarl import URL
 
-from .dependencies import tool_path
+from .dependencies import bounded_io, tool_path
+from .local_media import copy_input, local_path
 from .media_ingress import qq_url
 from .media_policy import AUDIO_SOURCE_BYTES, INLINE_BYTES, MIB
 from .telemetry import ModelFailure
@@ -55,24 +55,15 @@ class Prepared:
     compressed: bool = False
 
 
-def converter_status(directory=None):
+def converter_status(directory=None, *, availability=None):
     try:
         silk = importlib.util.find_spec("pysilk") is not None
     except (ImportError, ValueError):
         silk = False
+    if availability is not None:
+        return {"silk": silk}
     return {"ffmpeg": bool(tool_path("ffmpeg", directory)), "ffprobe": bool(tool_path("ffprobe", directory)),
             "silk": silk}
-
-
-async def bounded_io(function, *args):
-    work = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        # On Windows the temporary file cannot be removed while an IO worker
-        # still has it open. The bounded operation must finish first.
-        await asyncio.gather(work, return_exceptions=True)
-        raise
 
 
 def checked_size(path, cap):
@@ -87,27 +78,6 @@ def checked_size(path, cap):
     if size > cap:
         raise ModelFailure("media_size_limit")
     return size
-
-
-def local_path(value):
-    if not isinstance(value, str) or not value or len(value) > 32768:
-        return None
-    try:
-        if value.startswith("file:"):
-            parts = urlsplit(value)
-            if parts.netloc or parts.query or parts.fragment:
-                return None
-            value = unquote(parts.path)
-            if os.name == "nt" and len(value) > 2 and value[0] == "/" and value[2] == ":":
-                value = value[1:]
-        elif "://" in value or value.startswith("data:"):
-            return None
-        if value.startswith(("//", "\\\\")):
-            return None
-        path = Path(value)
-        return path if path.is_absolute() and path.is_file() else None
-    except (OSError, ValueError):
-        return None
 
 
 async def download_attachment(url, path, cap):
@@ -173,8 +143,15 @@ async def locate(host, component, directory, cap, progress):
     sources = host.media_sources(component)
     for value in sources:
         if path := local_path(value):
-            checked_size(path, cap)
-            return Located(path, "local")
+            target = directory / ("input-" + uuid4().hex)
+            roots = host.media_roots(component)
+            try:
+                await bounded_io(copy_input, path, roots, target, cap)
+            except ModelFailure as exc:
+                if exc.category != "media_source_unavailable":
+                    raise
+                continue
+            return Located(target, "local")
     for value in sources:
         if url := qq_url(value):
             progress("input_download", stage="download", source="qq_cdn")
@@ -267,7 +244,7 @@ def check_silk_packets(path, maximum):
 
 
 async def process(executable, args, timeout, *, capture=False):
-    program = tool_path(executable)
+    program = await bounded_io(tool_path, executable)
     if not program:
         raise ModelFailure("media_converter_missing")
     try:

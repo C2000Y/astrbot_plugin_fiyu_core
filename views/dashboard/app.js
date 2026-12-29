@@ -492,7 +492,7 @@ function notice(text, kind = "") {
   const e = $("notice");
   e.hidden = !text;
   e.className = "notice " + kind;
-  e.textContent = text || "";
+  e.textContent = redactText(text || "");
 }
 async function get(path, params = {}) {
   if (!bridge) throw new Error("请在 AstrBot 插件可视化视图中打开此页面。");
@@ -1159,7 +1159,7 @@ function webExternalPanel(web,scope,sessions){
     const secret=input("",()=>{},"输入新密钥（不回显旧值）","password");
     secret.autocomplete="new-password";
     showDialog(p.label+" · 独立 API Key",[
-      h("p",{class:"help"},"单独保存在插件数据目录，不进入配置JSON、预设、日志和模型上下文。自动来源优先使用宿主已配置的密钥；若要强制独立密钥，请在配置中心选择本地。"),
+      h("p",{class:"help"},"单独保存在插件数据目录，不进入配置JSON、预设、日志和模型上下文。自动来源优先使用宿主已配置的密钥；本地来源优先读取已配置的环境变量，再使用独立密钥文件。"),
       line("新密钥",secret)
     ],async()=>{if(!secret.value.trim())throw Error("请输入密钥");await action(p.id,{action:"set_key",key:secret.value.trim()});secret.value="";},"保存独立密钥",{onClose:()=>{secret.value="";}});
   }
@@ -1180,7 +1180,7 @@ function webExternalPanel(web,scope,sessions){
       q.source==="manual"?h("small",{class:"help"},fmt(q.remaining)+" / "+fmt(q.total)+" 次（本地估算）"):null,
       q.last_status&&q.last_status!=="ok"?h("div",{class:"help"},webStatusText(q.last_status)):null);
   }
-  const source={public:"无需密钥",astrbot:"AstrBot 原生配置",local:"独立密钥",missing:"未配置"};
+  const source={public:"无需密钥",astrbot:"AstrBot 原生配置",local:"独立密钥",environment:"环境变量",missing:"未配置"};
   return panel("联网查询 · 供应商状态",
     h("div",{class:"toolbar"},statusPill(web.enabled?"已启用":"已关闭"),
       selected(scope,[["","默认 AstrBot 配置"],...groups.map(g=>[g.scope,sessionLabel(g)])],v=>{state.webProfileScope=v;pageChange("external");}),
@@ -1522,7 +1522,8 @@ function switchMode(mode) {
 }
 function parseStrictJson(text){
   if(text.length>250000)throw new Error("配置 JSON 过大");
-  const result=JSON.parse(text);
+  let result;
+  try { result=JSON.parse(text); } catch { throw new Error("配置 JSON 格式错误"); }
   if(!result||Array.isArray(result)||typeof result!=="object")throw new Error("JSON 根必须是对象");
   // JSON.parse silently keeps the last duplicate key; scan the already valid
   // document to reject duplicates (including escaped equivalent keys).
@@ -1535,7 +1536,7 @@ function parseStrictJson(text){
     if(text[i]==="{"){
       i++;skip();const seen=new Set();
       while(text[i]!=="}"){
-        const key=str();if(seen.has(key))throw new Error("JSON 对象中存在重复键："+key);
+        const key=str();if(seen.has(key))throw new Error("JSON 对象中存在重复键");
         seen.add(key);skip();i++;walk(depth+1);skip();if(text[i]!==",")break;i++;skip();
       }i++;
     }else if(text[i]==="["){
@@ -1545,6 +1546,35 @@ function parseStrictJson(text){
   }
   walk(0);
   return result;
+}
+// Same cases as core/credential_protection.py, checked by credential_cases.json.
+const credentialField = String.raw`(?:proxy[-_ ])?authorization|(?:x[-_ ])?api[-_ ]?key|(?:(?:access|refresh)[-_ ]?)?token|passw(?:ord|d)|(?:client[-_ ]?)?secret`;
+const cookieField = "(?:set[-_ ])?cookie";
+const privateField = new RegExp("^("+credentialField+"|"+cookieField+"|密码|密钥|令牌)$", "i");
+const assignment = String.raw`["']?[ \t]*[:=：][ \t]*`;
+const quotedValue = String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|$))`;
+const credentialPattern = new RegExp(
+  String.raw`(?<![a-z0-9_])(?:["']?${cookieField}${assignment}[^\r\n]*|`+
+  String.raw`(?:(?:((?:密码|密钥|令牌)${assignment})|["']?(?:${credentialField})${assignment})(?:(?:basic|bearer)[ \t]+)?|bearer[ \t]+)`+
+  String.raw`(?:${quotedValue}|[^\s,;，；]+)|(?:sk|abk|ghp|xoxb|AKIA)[-_][a-z0-9_-]{12,})`, "gi");
+function redactText(value) {
+  return String(value).replace(credentialPattern, (m, label) => (label || "") + "[凭据已隐藏]")
+    .replace(/\bBasic[ \t]+([A-Za-z0-9+/]+={0,2})/gi, (match, token) => {
+      try { return atob(token.replace(/=+$/, "")).includes(":") ? "[凭据已隐藏]" : match; }
+      catch { return match; }
+    });
+}
+function shareConfig(text) {
+  return JSON.stringify(parseStrictJson(text), (key, value) => {
+    if (privateField.test(key)) return "[凭据已隐藏]";
+    return typeof value === "string" ? redactText(value) : value;
+  }, 2);
+}
+async function projectedShare(text) {
+  // The browser never receives provider keys or their history index.
+  const result = await post("config/share", {config:parseStrictJson(text)});
+  if (!result?.config || typeof result.config !== "object") throw new Error("脱敏未完成");
+  return shareConfig(JSON.stringify(result.config));
 }
 function exportText(text){
   const url=URL.createObjectURL(new Blob([text],{type:"application/json"}));
@@ -1567,14 +1597,16 @@ async function openJsonEditor(){
   showDialog("JSON 编辑",[
     h("div",{class:"toolbar"},
       iconBtn("copy","复制 JSON",()=>safe(async()=>{
-        try{await navigator.clipboard.writeText(editor.value);feedback.textContent="已复制";}catch{editor.select?.();feedback.textContent="请按 Ctrl+C 复制";}
+        const share=await projectedShare(editor.value);
+        try{await navigator.clipboard.writeText(share);feedback.textContent="已复制脱敏配置";}catch{feedback.textContent="剪贴板不可用，请导出脱敏 JSON";}
       }),"small"),
       iconBtn("upload","导入 JSON",()=>file.click(),"small"),
-      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(JSON.stringify(parseStrictJson(editor.value),null,2))),"small"),
+      iconBtn("download","导出 JSON",()=>safe(async()=>exportText(await projectedShare(editor.value))),"small"),
       btn("加载默认草稿",()=>safe(async()=>{
         if(confirm("在本弹窗加载默认配置？应用前不影响原草稿。"))
           editor.value=JSON.stringify((await get("config/defaults")).config,null,2);
       }),"small"),file,feedback),
+    h("small",{class:"muted"},"复制和导出会将草稿交给当前插件脱敏。请自行检查自由文本。"),
     editor,
   ],async()=>{
     const proposed=parseStrictJson(editor.value);
@@ -2988,7 +3020,7 @@ function showDialog(title, fields, submit, button = "保存", options={}) {
         h(
           "p",
           { id: "dialogError", class: "error-text" },
-          err?.message || String(err),
+          redactText(err?.message || String(err)),
         ),
       );
     } finally {

@@ -10,6 +10,7 @@ from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import json_response, request
 
 from .core.budget import budget_pool
+from .core.credential_protection import redact
 from .core.config import ConfigError, defaults
 from .core.clock import clock_scope
 from .core.billing import public_reason
@@ -34,7 +35,7 @@ if hasattr(filter.PlatformAdapterType, "WEIXIN_OC"):
 
 
 def fail(message, status=400):
-    return json_response({"ok": False, "error": str(message)}, status_code=status)
+    return json_response({"ok": False, "error": redact(str(message))}, status_code=status)
 
 
 class FiyuCore(Star):
@@ -53,7 +54,7 @@ class FiyuCore(Star):
             self.engine = await asyncio.to_thread(
                 Engine,
                 Path(root),
-                AstrHost(self.context),
+                AstrHost(self.context, root),
                 getattr(self, "logger", logging.getLogger("astrbot")),
             )
             await self.engine.start()
@@ -112,6 +113,17 @@ class FiyuCore(Star):
         yield event.plain_result(message)
         event.stop_event()
 
+    def _dashboard_owner(self) -> bool:
+        """The host authenticates. All Fiyu routes manage a shared instance."""
+        try:
+            owner = self.context.get_config()["dashboard"]["username"]
+            return (isinstance(owner, str) and bool(owner.strip())
+                    and request.plugin_name == PLUGIN_NAME
+                    and request.username == owner)
+        except Exception:
+            # Missing request context or unavailable host configuration.
+            return False
+
     def _register_routes(self):
         endpoints = {
             "overview": (self.api_overview, "GET"),
@@ -121,6 +133,7 @@ class FiyuCore(Star):
             "web/action": (self.api_web_action, "POST"),
             "config": (self.api_config, "GET"),
             "config/defaults": (self.api_defaults, "GET"),
+            "config/share": (self.api_share_config, "POST"),
             "config/validate": (self.api_validate_config, "POST"),
             "ui/preferences": (self.api_ui_preferences, "POST"),
             "config/save": (self.api_save_config, "POST"),
@@ -167,6 +180,8 @@ class FiyuCore(Star):
         }
         for path, (fn, method) in endpoints.items():
             async def wrapped(fn=fn):
+                if not self._dashboard_owner():
+                    return fail("需要管理权限", 403)
                 with clock_scope(self.engine.config.clock if self.engine else None):
                     return await fn()
             self.context.register_web_api(
@@ -192,7 +207,6 @@ class FiyuCore(Star):
             return default
 
     def ready(self):
-        # Framework bridge routes already require authenticated Dashboard access.
         return self.engine and self.engine.running
 
     async def api_overview(self):
@@ -340,7 +354,10 @@ class FiyuCore(Star):
     async def api_config(self):
         if not self.ready():
             return fail("插件未就绪", 503)
-        result = await asyncio.to_thread(self.engine.config.info)
+        try:
+            result = await asyncio.to_thread(self.engine.config.info)
+        except (ValueError, OSError):
+            return fail("无法安全读取配置，请检查凭据索引与权限", 503)
         try:
             result["options"] = await self.engine.host.options()
         except Exception:
@@ -353,13 +370,25 @@ class FiyuCore(Star):
     async def api_defaults(self):
         return json_response({"config": defaults()})
 
+    async def api_share_config(self):
+        if not self.ready():
+            return fail("插件未就绪", 503)
+        try:
+            obj = await self.body()
+            draft = obj.get("config")
+            if not isinstance(draft, dict):
+                raise ValueError
+            projected = await asyncio.to_thread(self.engine.config.share, draft)
+            return json_response({"ok": True, "config": projected})
+        except (OSError, ValueError, TypeError, RecursionError):
+            return fail("无法安全导出，请检查配置、凭据索引与权限")
+
     async def api_validate_config(self):
         if not self.ready():
             return fail("插件未就绪",503)
-        from .core.config import validate
         try:
             obj=await self.body()
-            return json_response({"ok":True,"config":await asyncio.to_thread(validate,obj.get("config"))})
+            return json_response({"ok":True,"config":await asyncio.to_thread(self.engine.config.validate_preview, obj.get("config"))})
         except (ValueError,TypeError) as exc:
             return fail(exc if isinstance(exc,ValueError) else "配置格式错误")
 
@@ -455,10 +484,11 @@ class FiyuCore(Star):
             return fail("插件未就绪", 503)
         cfg = self.engine.config.snapshot()
         credentials = self.engine.conversation_media.credentials
+        dependencies = await asyncio.to_thread(self.engine.dependencies.status, cfg)
         return json_response({"items": [credentials.describe(kind, cfg) for kind in ("image", "stt", "tts", "omni")],
                               "jobs": self.engine.media_jobs.overview(),
-                              "preprocessing": {**converter_status(self.engine.dependencies.directory(cfg)),
-                                                **self.engine.dependencies.status(cfg)}})
+                              "preprocessing": {**converter_status(availability=dependencies),
+                                                **dependencies}})
 
     async def api_media_install(self):
         if not self.ready():
@@ -467,7 +497,9 @@ class FiyuCore(Star):
             obj = await self.body()
             if obj != {"confirm": True}:
                 return fail("请明确确认安装")
-            return json_response(self.engine.dependencies.start(self.engine.spawn))
+            manager = self.engine.dependencies
+            current = await asyncio.to_thread(manager.status)
+            return json_response(manager.start(self.engine.spawn, current=current))
         except ValueError as exc:
             return fail(exc)
 
@@ -501,7 +533,10 @@ class FiyuCore(Star):
             return fail("插件未就绪",503)
         items=await self.engine.store.call("list_identities",self.q("scope"),self.q("q"),
             self.qint("offset",0,0,1000000),self.qint("limit",80,1,200))
-        info = self.engine.config.info()
+        try:
+            info = await asyncio.to_thread(self.engine.config.info)
+        except (ValueError, OSError):
+            return fail("无法安全读取配置，请检查凭据索引与权限", 503)
         cfg = info["config"]
         private = {r["identity_id"]:r for r in await self.engine.store.call("private_usage_rows",day_key())}
         access = cfg["access"]

@@ -260,8 +260,7 @@ def normalize_tts_audio(data, progress=None):
             pass
     # Fallback: probe real container/codec with local ffprobe and transcode via ffmpeg.
     ffprobe = tool_path("ffprobe")
-    ffmpeg = tool_path("ffmpeg")
-    if not ffprobe or not ffmpeg:
+    if not ffprobe:
         progress("tts_audio_diagnosed", stage="download", container=diag["container"],
                  codec=diag["codec"], raw_bytes=len(data), status="converter_missing")
         raise ValueError("converter_missing")
@@ -292,6 +291,9 @@ def normalize_tts_audio(data, progress=None):
                      raw_bytes=len(data))
             if not math.isfinite(secs) or not 0 < secs <= 60:
                 raise ValueError("duration_invalid")
+            ffmpeg = tool_path("ffmpeg")
+            if not ffmpeg:
+                raise ValueError("converter_missing")
             subprocess.run(
                 [ffmpeg, "-v", "error", "-nostdin", "-y", "-threads", "1",
                  "-protocol_whitelist", "file,pipe", "-i", str(src),

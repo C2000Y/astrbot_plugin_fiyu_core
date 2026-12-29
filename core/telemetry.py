@@ -17,6 +17,7 @@ from .budget import (POOL_FIELDS, POOL_LABELS, REPLY_MODULES, budget_pool,
 from .diagnostics import (call_trace, public_evidence, public_results, public_source,
                           public_text, traced_call, turn_trace)
 from .embedding import EmbeddingProtocolError, EmbeddingResult, batches, embedding_profile, validated_vectors
+from .credential_protection import redact
 from .util import MAX_REPLY_CHARS, clean, conservative_tokens, day_key, dump, stamp
 
 
@@ -176,15 +177,20 @@ class DailyLog:
         trace = turn_trace.get()
         if not trace or not trace.public_group or not self.config.snapshot()["logs"]["public_web_details"]:
             return
+        try:
+            secrets = getattr(self.config, "credential_values", tuple)()
+        except (ValueError, OSError):
+            self.logger.warning("[Fiyu Core] 凭据保护索引不可用，已阻止写入诊断内容")
+            return
         details = {}
         if query is not None:
-            details["query"] = public_text(query, 240)
+            details["query"] = public_text(query, 240, secrets)
         if url is not None:
-            details["url"] = public_source(url)
+            details["url"] = public_source(url, secrets)
         if rows is not None:
-            details["results"] = public_results(rows)
+            details["results"] = public_results(rows, secrets)
         if evidence is not None:
-            details["evidence"] = public_evidence(evidence)
+            details["evidence"] = public_evidence(evidence, secrets)
         self._emit("WEB", code, "INFO", scope, "", metrics, details)
 
     def _emit(self, module, code, level, scope, reason, metrics, public_details=None):
@@ -194,16 +200,25 @@ class DailyLog:
             logging, cfg["level"], logging.INFO
         ):
             return
+        try:
+            secrets = getattr(self.config, "credential_values", tuple)()
+        except (ValueError, OSError):
+            self.logger.warning("[Fiyu Core] 凭据保护索引不可用，已阻止写入日志内容")
+            return
+
+        def safe_text(text, limit):
+            return clean(redact(str(text or ""), secrets), limit)
+
         entry = {
             "time": stamp(),
             "level": level,
-            "module": clean(module, 35),
-            "code": clean(code, 70),
+            "module": safe_text(module, 35),
+            "code": safe_text(code, 70),
         }
         if scope:
             entry["scope"] = str(scope)[:12]
         if reason:
-            entry["reason"] = clean(reason, 160)
+            entry["reason"] = safe_text(reason, 160)
         if trace := turn_trace.get():
             message = metrics.pop("turn_id", None)
             entry["turn_id"] = trace.message
@@ -247,9 +262,10 @@ class DailyLog:
                        "backend", "media_type", "platform", "session_kind", "container", "codec",
                        "association", "link_state", "mode", "groups", "mention_target", "intent", "unit",
                        "tier", "query_signal"):
-                entry[k] = clean(v, 120)
+                entry[k] = safe_text(v, 120)
         if public_details:
             entry.update(public_details)
+        entry = redact(entry, secrets)
         with self.lock:
             self.recent.append(entry)
             try:
@@ -268,8 +284,8 @@ class DailyLog:
             self.logger.log(
                 getattr(logging, level),
                 "[Fiyu Core][%s] %s %s",
-                module,
-                code,
+                entry["module"],
+                entry["code"],
                 entry.get("exception", entry.get("reason", "")),
             )
 
@@ -339,7 +355,8 @@ class DailyLog:
                     for asset in item.get("asset_ids", []):
                         if isinstance(asset, str) and (match := re.fullmatch(r"img-(\d+)-\d+", asset)):
                             related.add((item.get("scope"), int(match[1])))
-        for item, line in entries():
+        secrets = getattr(self.config, "credential_values", tuple)()
+        for item, _ in entries():
             if turn_id and turn_id not in (item.get("turn_id"), item.get("related_turn_id")):
                 ingress = item.get("code") in ("message_received", "addressing", "image_received", "input_received",
                                                "image_archive") or item.get("code") == "image_download" and item.get("source") == "archive"
@@ -349,10 +366,15 @@ class DailyLog:
                 continue
             if module and item.get("module") != module:
                 continue
-            if q and q.casefold() not in line.casefold():
+            if q:
+                item = redact(item, secrets)
+            if q and q.casefold() not in dump(item).casefold():
                 continue
             result.append(item)
-        return {"days": self.days(), "items": list(result)[::-1]}
+        items = list(result)[::-1]
+        if not q:
+            items = redact(items, secrets)
+        return {"days": self.days(), "items": items}
 
 
 class BudgetExceeded(RuntimeError):

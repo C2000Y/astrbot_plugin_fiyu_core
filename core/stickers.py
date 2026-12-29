@@ -476,8 +476,11 @@ class StickerService:
             return
         record=await asyncio.to_thread(self.history.lookup,meta["scope"],pic.asset_id,cfg)
         path=(record or {}).get("file")
-        if not path:
-            path=await asyncio.wait_for(self.host.image_file(pic.component),12)
+        if path:
+            from .local_media import image_snapshot
+            path = await asyncio.to_thread(image_snapshot, Path(path), (self.history.directory,))
+        else:
+            path = await asyncio.wait_for(self.host.image_file(pic.component), 12)
         cap=cfg["stickers"]["max_image_kb"]*1024
         if Path(path).stat().st_size>cap:
             return

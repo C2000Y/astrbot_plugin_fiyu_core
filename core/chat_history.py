@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .dashscope_media import read_media
+from .local_media import checked_path
 from .diagnostics import emit_ingress
 from .util import clean, now, parse_time, stamp
 
@@ -139,7 +140,12 @@ class ChatHistory:
             return None
         row = dict(row)
         path = self.directory / row["path"]
-        row["file"] = str(path) if row["status"] == "available" and row["path"] and path.is_file() else ""
+        row["file"] = ""
+        if row["status"] == "available" and row["path"]:
+            try:
+                row["file"] = str(checked_path(path, (self.directory,)))
+            except (OSError, ValueError):
+                pass
         return row
 
     def search(self, scope, cfg, *, query="", who="", from_time="", to_time="",

@@ -46,11 +46,14 @@ def read_json(path: Path) -> Any:
         return json.load(f)
 
 
-def atomic_json(path: Path, value: Any) -> None:
+def atomic_json(path: Path, value: Any, *, private=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".fiyu-", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            if private:
+                from .credential_protection import restrict_file
+                restrict_file(name)
             f.write(dump(value, pretty=True) + "\n")
             f.flush()
             os.fsync(f.fileno())

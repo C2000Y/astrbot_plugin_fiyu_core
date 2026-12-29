@@ -226,7 +226,7 @@ class PreparationTests(IsolatedAsyncioTestCase):
         self.work.mkdir()
         self.settings = defaults()["media"]["omni"]
         self.progress = Mock()
-        self.host = SimpleNamespace(media_sources=lambda x: (str(x),))
+        self.host = SimpleNamespace(media_sources=lambda x: (str(x),), media_roots=lambda _: (self.root,))
 
     @skipUnless(HAS_FFMPEG, "requires local ffmpeg and ffprobe")
     async def test_70mb_movie_is_compressed_and_entire_audio_track_retained(self):
@@ -318,7 +318,10 @@ class PreparationTests(IsolatedAsyncioTestCase):
         check_silk_packets(silk, 1)
 
         async def sdk_decode(source, destination):
-            self.assertEqual(source, silk)
+            # The decoder must receive the complete original via the private copy.
+            self.assertEqual(source.parent, self.work)
+            self.assertNotEqual(source, silk)
+            self.assertEqual(source.read_bytes(), silk.read_bytes())
             destination.write_bytes(previous.sound())
 
         self.host.decode_silk = AsyncMock(side_effect=sdk_decode)

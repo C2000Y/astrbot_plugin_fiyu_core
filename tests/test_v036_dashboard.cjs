@@ -109,12 +109,12 @@ const bridge = {
   },
 };
 
-const context = vm.createContext({ document, Node: NodeFixture, window: { AstrBotPluginView: bridge }, console, confirm: () => true });
+const context = vm.createContext({ atob, document, Node: NodeFixture, window: { AstrBotPluginView: bridge }, console, confirm: () => true });
 const source = fs.readFileSync(path.join(__dirname, "../views/dashboard/app.js"), "utf8");
 const beforeBoot = source.indexOf('$("nav").addEventListener("click"');
 vm.runInContext(source.slice(0, beforeBoot) + `
 showDialog = (title, fields, submit, button, options={}) => { $("dialog").open = true; globalThis.dialog = {title, fields:[...(options.pinned||[]),...fields.filter(n=>n!==null&&n!==undefined)], submit, options}; };
-globalThis.ui = { state, pageChange, drawConfig, renderUsers, renderOverview };
+globalThis.ui = { notice, shareConfig, state, pageChange, drawConfig, renderUsers, renderOverview };
 `, context);
 
 function allNodes(node, cond) {
@@ -126,6 +126,17 @@ function findNode(node, cond) {
 
 async function main() {
   const { ui } = context;
+  for(const [source,expected] of require("./credential_cases.json")){
+    assert.deepEqual(JSON.parse(ui.shareConfig(JSON.stringify({source}))),{source:expected});
+  }
+  ui.notice("password='private phrase'", "error");
+  assert.equal(context.document.getElementById("notice").textContent,"[凭据已隐藏]");
+  assert.throws(()=>ui.shareConfig('{"x":brokenfixture}'),e=>!e.message.includes("brokenfixture"));
+  const shared=ui.shareConfig(JSON.stringify({api_key:"fixture-one",persona:{
+    extra_prompt:"Bearer fixture-two",persona_id:"ok"},budget:{daily_tokens:100}}));
+  assert.ok(!shared.includes("fixture-"));
+  assert.equal(JSON.parse(shared).persona.persona_id,"ok");
+  assert.equal(JSON.parse(shared).budget.daily_tokens,100);
   const plugin = path.resolve(__dirname, "..");
   const real = JSON.parse(require("node:child_process").execFileSync(
     process.env.FIYU_TEST_PYTHON || "python", ["-c",
@@ -165,6 +176,30 @@ async function main() {
   for (const required of ["复制 JSON", "导入 JSON", "导出 JSON", "加载默认草稿"]) {
     assert.ok(findNode({children:context.dialog.fields}, n => n.tag === "button" && n.textContent === required), "Missing JSON button: " + required);
   }
+  const editor = findNode({children:context.dialog.fields}, n=>n.id==="jsonEditor");
+  editor.value=JSON.stringify({persona:{extra_prompt:"oldFixture"}});
+  let copied, downloaded;
+  context.navigator={clipboard:{writeText:async value=>{copied=value;}}};
+  vm.runInContext("exportText = value => capture(value)", Object.assign(context,{capture:value=>{downloaded=value;}}));
+  const originalPost=bridge.apiPost;
+  bridge.apiPost=async (p,body)=>{
+    assert.equal(p,"config/share");
+    assert.equal(body.config.persona.extra_prompt,"oldFixture");
+    return {ok:true,config:{persona:{extra_prompt:"[凭据已隐藏]"}}};
+  };
+  const shareButton = name=>findNode({children:context.dialog.fields},n=>n.tag==="button"&&n.textContent===name);
+  await shareButton("复制 JSON").fire("click");
+  await shareButton("导出 JSON").fire("click");
+  assert.equal(JSON.parse(copied).persona.extra_prompt,"[凭据已隐藏]");
+  assert.equal(downloaded,copied);
+  copied=downloaded=null;
+  bridge.apiPost=async ()=>{throw new Error("offline");};
+  await shareButton("复制 JSON").fire("click");
+  await shareButton("导出 JSON").fire("click");
+  assert.equal(copied,null);
+  assert.equal(downloaded,null);
+  assert.ok(editor.value.includes("oldFixture"));
+  bridge.apiPost=originalPost;
   ids.get("dialog").open=false;
 
   // 2. UI-01: Async probe state transitions (yellow未检测 -> blue检测中 -> green连接成功), duplicate click guard, independent FFmpeg/FFprobe badges.

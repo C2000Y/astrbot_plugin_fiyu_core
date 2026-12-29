@@ -6,6 +6,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import sqlite3
 import tempfile
@@ -19,6 +20,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
+from .credential_protection import CredentialHistory
 from .turn_control import cancel_and_join
 from .access import allowed, trusted_features
 from .util import atomic_json, clean, dump, now, read_json, stamp, unsafe_secret
@@ -69,6 +71,13 @@ class WebCredentials:
         except (OSError,ValueError,TypeError):
             self.error="独立密钥文件不可读，在修复前不覆盖原文件"
 
+        try:
+            self.history = CredentialHistory(root)
+            self.protected_values()
+        except (KeyError, TypeError, OSError, ValueError, AttributeError):
+            self.history = None
+            self.error = "凭据保护索引不可用，请检查权限或恢复完整备份"
+
     def set(self,provider,value):
         if provider not in PROVIDERS[:-1]:
             raise ValueError("此供应商不接受独立密钥")
@@ -82,8 +91,28 @@ class WebCredentials:
                 revised[provider]=_key(value)
             else:
                 revised.pop(provider,None)
-            atomic_json(self.path,revised)
+            # Register before publishing. A failed write can only over-mask.
+            self.protected_values()
+            self.history.observe((*revised.values(), *self._environment_keys()))
+            atomic_json(self.path, revised, private=True)
             self.values=revised
+
+    @staticmethod
+    def environment(provider):
+        return _key(os.environ.get(f"FIYU_WEB_{provider.upper()}_KEY"))
+
+    def _environment_keys(self):
+        return tuple(self.environment(p) for p in PROVIDERS[:-1])
+
+    def protected_values(self):
+        with self.lock:
+            if self.history is None:
+                raise ValueError(self.error)
+            try:
+                return self.history.observe((*self.values.values(), *self._environment_keys()))
+            except OSError:
+                self.error = "凭据保护索引写入失败，请检查目录权限"
+                raise
 
     def all(self,settings,umo=None):
         method=getattr(self.host,"web_credentials",None)
@@ -95,6 +124,11 @@ class WebCredentials:
             native={}
         with self.lock:
             local=dict(self.values)
+            if self.history is not None:
+                try:
+                    self.protected_values()
+                except OSError:
+                    self.history = None
         result={}
         for provider,p in settings["providers"].items():
             if provider=="bilibili":
@@ -105,6 +139,8 @@ class WebCredentials:
             choice=p["credential_source"]
             if choice in ("auto","astrbot") and from_host:
                 result[provider]=(from_host,"astrbot")
+            elif choice in ("auto", "local") and (managed := self.environment(provider)):
+                result[provider] = (managed, "environment")
             elif choice in ("auto","local") and own:
                 result[provider]=(own,"local")
             else:
@@ -564,6 +600,8 @@ class WebService:
     def __init__(self,root,host,store,config,log,gateway=None,transport=None):
         self.host,self.store,self.config,self.log,self.gateway=host,store,config,log,gateway
         self.credentials=WebCredentials(root,host)
+        if hasattr(config, "credential_values"):
+            config.credential_values = self.credentials.protected_values
         self.ledger=WebLedger(root)
         self.transport=transport or WebTransport()
         self.cache=OrderedDict()

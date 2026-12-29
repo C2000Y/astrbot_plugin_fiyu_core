@@ -146,7 +146,7 @@ async def inspect_data(data: Path, mode: str) -> dict:
     return result
 
 
-def verify(old: Path, new: Path, root: Path) -> None:
+def verify(old: Path, new: Path, root: Path, *, s1=False) -> None:
     for archive, name in ((old, "old"), (new, "rc")):
         with zipfile.ZipFile(archive) as z:
             assert z.testzip() is None
@@ -154,7 +154,7 @@ def verify(old: Path, new: Path, root: Path) -> None:
 
     def run(name, mode, data="data"):
         return subprocess.check_output(
-            [sys.executable, "-I", "-B", __file__, "--inspect", str(root / data), mode],
+            [sys.executable, "-I", "-B", __file__, "--inspect", str(root / data), mode, *(["--s1"] if s1 else [])],
             cwd=root / name,
         )
 
@@ -178,11 +178,12 @@ if __name__ == "__main__":
         import astrbot_plugin_fiyu_core as plugin
 
         assert Path(plugin.__file__).parent == Path.cwd() / PACKAGE
-        assert plugin.__version__ == ("0.3.13" if Path.cwd().name == "old" else "0.3.14")
+        versions = ("0.3.14", "0.3.15") if sys.argv[4:] == ["--s1"] else ("0.3.13", "0.3.14")
+        assert plugin.__version__ == versions[0 if Path.cwd().name == "old" else 1]
         with patch("time.time", return_value=AT), patch(
             "aiohttp.ClientSession", side_effect=AssertionError("offline")
         ):
             print(json.dumps(asyncio.run(inspect_data(Path(sys.argv[2]), sys.argv[3])), sort_keys=True))
     else:
         with tempfile.TemporaryDirectory() as work:
-            verify(Path(sys.argv[1]), Path(sys.argv[2]), Path(work))
+            verify(Path(sys.argv[1]), Path(sys.argv[2]), Path(work), s1=sys.argv[3:] == ["--s1"])

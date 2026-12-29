@@ -15,6 +15,7 @@ from .billing import BillingError, validate_accounts, legacy_account
 from .media_policy import MEDIA_LABELS, media_defaults, media_fields, valid_origin, validate_media
 from .session_config import OVERRIDE_FIELDS
 from .web_config import QUERY_FIELD_LIMITS, QUERY_LIMITS, ROUTES as WEB_ROUTES, provider_defaults, validate_web
+from .credential_protection import preserve_hidden, redact
 from .util import CN_TZ, MAX_REPLY_CHARS, atomic_json, contains_dsml, dump, read_json, unsafe_secret
 
 
@@ -1225,7 +1226,7 @@ SCHEMA = [
             field("api_origin", "环境变量备用接口地址", "https://dashscope.aliyuncs.com",
                   "仅 FIYU_DASHSCOPE_API_KEY / DASHSCOPE_API_KEY 备用路径使用。已配置 Provider 自动采用其官方域名；千问AI平台使用 https://maas.qianwenaiapi.com。"),
             field("ffmpeg_directory", "FFmpeg / FFprobe 手动目录", "",
-                  "服务器上同时含 ffmpeg、ffprobe（Windows 为 .exe）的可信本地绝对目录。留空依次使用插件安装版和系统 PATH；不会修改系统环境变量。"),
+                  "服务器上同时含 ffmpeg、ffprobe（Windows 为 .exe）的可信本地绝对目录。留空优先使用受管版。手动目录或 PATH 需按 README 配置版本和 SHA-256。"),
             field("max_parallel_jobs", "媒体并行任务数", 2, "独立于聊天模型并行额度，避免绘图长任务阻塞群聊。", low=1, high=4),
             field("acknowledge_long_tasks", "长任务开始前应答", True,
                   "绘图与音视频长任务在权限及额度确认后先回应再执行；自然语言调用由聊天模型组织应答。"),
@@ -1669,6 +1670,7 @@ class ConfigStore:
     """Single authoritative configuration with revision checks and atomic saves."""
 
     def __init__(self, root: Path):
+        self.credential_values = tuple
         self.path = root / "config.json"
         self.ui_path = root / "ui-preferences.json"
         self.instance_id = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:20]
@@ -1701,7 +1703,7 @@ class ConfigStore:
     def info(self) -> dict:
         with self.lock:
             return {
-                "config": self.snapshot(),
+                "config": redact(self.data, self.credential_values()),
                 "revision": self.revision(),
                 "schema": SCHEMA,
                 "error": self.error,
@@ -1737,11 +1739,37 @@ class ConfigStore:
             for p in sorted(self.backup_dir.glob("config-*.json"), reverse=True)[:20]
         ]
 
-    def save(self, raw: Any, expected: str) -> dict:
+    def share(self, raw):
+        secrets = self.credential_values()
+        # Arbitrary pasted JSON may use a credential as an object name.
+        # Refuse to share it instead of renaming keys and risking collisions.
+        pending = [raw]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                if any(redact(key, secrets) != key for key in item):
+                    raise ConfigError("配置字段名包含敏感信息，请检查后再分享")
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return redact(raw, secrets)
+
+    def _validated(self, raw, secrets, restoring=False):
+        try:
+            return validate(raw if restoring else preserve_hidden(raw, self.data, secrets))
+        except ValueError as exc:
+            raise ConfigError(redact(str(exc), secrets)) from None
+
+    def validate_preview(self, raw):
+        with self.lock:
+            secrets = self.credential_values()
+            return redact(self._validated(raw, secrets), secrets)
+
+    def save(self, raw: Any, expected: str, *, restoring=False) -> dict:
         with self.lock:
             if expected != self.revision():
                 raise ConfigError("配置已被修改，请刷新后重新编辑")
-            cfg = validate(raw)
+            cfg = self._validated(raw, self.credential_values(), restoring)
             self.backup_dir.mkdir(parents=True, exist_ok=True)
             tag = datetime.now(CN_TZ).strftime("%Y%m%d-%H%M%S-%f")
             if self.path.exists():
@@ -1760,7 +1788,7 @@ class ConfigStore:
     def restore(self, backup: str, expected: str) -> dict:
         if backup not in self.backups():
             raise ConfigError("配置备份不存在")
-        return self.save(read_config_json(self.backup_dir / backup), expected)
+        return self.save(read_config_json(self.backup_dir / backup), expected, restoring=True)
 
     def save_web_provider(self, provider, changes, expected):
         with self.lock:
