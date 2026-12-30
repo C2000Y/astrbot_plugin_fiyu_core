@@ -213,7 +213,7 @@ class ToolPlan:
         if more_rounds and self.can_expand and missing:
             out.append({
                 "name": "open_tools",
-                "description": "当前工具不足时，展开其他已授权类别：" +
+                "description": "当前工具不足时，补全已授权类别：" +
                     "；".join(g + "=" + self.labels.get(g, g) for g in sorted(missing)),
                 "parameters": {"type": "object", "additionalProperties": False,
                     "properties": {"groups": {"type": "array", "minItems": 1, "maxItems": len(missing),
@@ -223,8 +223,10 @@ class ToolPlan:
         return out
 
     def expand(self, groups, live_specs):
-        live_names = {x["name"] for x in live_specs}
-        granted = {g for g in groups if g in self.available and self.groups[g] & live_names}
+        self.restrict(live_specs)
+        granted = self.missing().intersection(groups) if self.can_expand else set()
+        if not granted:
+            return {"expanded": [], "error": "类别已加载或不再授权，请使用现有证据。"}
         for group in granted:
             self.deferred.difference_update(self.groups[group])
         self.selected.update(granted)

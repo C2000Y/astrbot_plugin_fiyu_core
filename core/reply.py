@@ -103,6 +103,8 @@ class ReplyService:
             live = self.config.snapshot()
             if not is_open() or not still_authorized(live):
                 return ""
+            max_calls = min(max_calls, live["reply"]["max_tool_calls"])
+            max_rounds = min(max_rounds, live["reply"]["max_tool_rounds"])
             if recovering:
                 person = await self.store.call("person", scope, meta["uid"])
                 if not is_open() or (person and person["blocked"]):
@@ -242,10 +244,15 @@ class ReplyService:
             for name, arg, call_id in zip(names, args, call_ids):
                 if not is_open():
                     return ""
+                live = self.config.snapshot()
+                if not still_authorized(live):
+                    return ""
+                max_calls = min(max_calls, live["reply"]["max_tool_calls"])
+                max_rounds = min(max_rounds, live["reply"]["max_tool_rounds"])
                 is_web=name in GROUPS["web"]
                 if is_web and web_used:
                     result=dump({"error":"本轮联网补查已完成，请依据已获资料回答。"})
-                elif used >= max_calls:
+                elif used >= max_calls or rounds >= max_rounds:
                     result = dump({"error": "本轮工具预算已用完，请依据已知结果回答。"})
                 else:
                     used += 1
@@ -262,8 +269,18 @@ class ReplyService:
                             }
                         )
                     elif name == "open_tools":
-                        result = await self.tools.expand(plan, ready, arg, meta, turn.current, turn.batch_rows)
+                        if used >= max_calls or rounds + 1 >= max_rounds:
+                            result = dump({"error": "本轮没有剩余查询次数"})
+                        else:
+                            result = await self.tools.expand(
+                                plan, ready, arg, meta, turn.current, turn.batch_rows,
+                                is_open=is_open, used=used, rounds=rounds + 1,
+                            )
                     else:
+                        if name in GROUPS["memory"] and any(s["name"] == name for s in ready):
+                            # Never reopen public search after private evidence is returned.
+                            plan.restrict([s for s in plan.specs if s["name"] not in GROUPS["web"]])
+                            ready = [s for s in ready if s["name"] not in GROUPS["web"]]
                         if is_web and any(spec["name"]==name for spec in ready):
                             web_used=True
                             meta["_web_main_used"]=True

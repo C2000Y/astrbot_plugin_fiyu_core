@@ -513,7 +513,7 @@ class ToolRouter:
         return {"error": "该工具不可用"}
 
     @traced_call
-    async def expand(self, plan, ready, args, meta, current, batch):
+    async def expand(self, plan, ready, args, meta, current, batch, *, is_open, used, rounds):
         spec = next((s for s in ready if s["name"] == "open_tools"), None)
         live = self.config.snapshot()
         from .access import allowed
@@ -526,9 +526,22 @@ class ToolRouter:
         person = await self.store.call("person", meta["scope"], meta["uid"])
         if person and person["blocked"]:
             return dump({"error": "该用户已被屏蔽"})
-        latest = self.specs(meta, live, any(r["explicit"] and r["ref"] == current for r in batch))
+        # The person lookup yielded. Recheck access, capacity for a real call,
+        # and bindings from the same snapshot before mutating the turn plan.
+        from .access import private_whitelisted
+
+        live = self.config.snapshot()
+        if (not is_open() or live["access"]["mode"] != "active" or not allowed(meta, live)
+                or meta.get("trusted_private") and not private_whitelisted(meta, live)):
+            return dump({"error": "该工具未授权"})
+        if (not live["tools"]["contextual_tools"] or used >= live["reply"]["max_tool_calls"]
+                or rounds >= live["reply"]["max_tool_rounds"]):
+            return dump({"error": "本轮无法继续展开工具"})
+        explicit = any(r["explicit"] and r["ref"] == current for r in batch)
+        latest = self.specs(meta, live, explicit)
         result = plan.expand(args["groups"], latest)
-        self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=",".join(result["expanded"]))
+        if result["expanded"]:
+            self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=",".join(result["expanded"]))
         return dump(result)
 
     @traced_call
