@@ -107,7 +107,7 @@ async def capture(case, root):
     engine.config.snapshot = lambda: cfg
     engine.log.emit = Mock()
     engine.log.public_web = Mock()
-    engine._dota = SimpleNamespace(aliases={})
+    engine._dota = SimpleNamespace(aliases={}, quota=SimpleNamespace(shutdown=AsyncMock()))
     requests, events = [], []
     generate = host.generate
 

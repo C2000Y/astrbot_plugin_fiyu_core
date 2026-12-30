@@ -24,7 +24,7 @@ class InstallCancellation(IsolatedAsyncioTestCase):
         cfg = ConfigStore(root)
         self.manager = deps.DependencyManager(root, cfg, Mock())
         self.manager.root.mkdir()
-        self.engine = SimpleNamespace(config=cfg, running=True, tasks=set(), states={},
+        self.engine = SimpleNamespace(config=cfg, running=True, tasks=set(), states={}, _dota=None,
                                       conversation_media=Mock(), log=Mock())
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as z:

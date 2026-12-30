@@ -22,6 +22,7 @@ from tempfile import TemporaryDirectory
 import aiohttp
 
 from .local_media import checked_path, local_path
+from .util import bounded_io
 
 
 VERSION = "9.0.2"
@@ -61,25 +62,6 @@ def archive_pins(archive, expected):
                 with package.open(entry) as member:
                     pins[name] = hashlib.file_digest(member, "sha256").hexdigest()
         return pins
-
-
-async def bounded_io(function, *args):
-    """Keep staging files alive until the owned, bounded worker has exited."""
-    work = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        # Repeated cancellation must not cancel the wrapper of a running thread.
-        while not work.done():
-            try:
-                await asyncio.shield(work)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not work.cancelled():
-            work.exception()  # Consume worker failure. Caller cancellation takes precedence.
-        raise
 
 
 def binary_digest(path):

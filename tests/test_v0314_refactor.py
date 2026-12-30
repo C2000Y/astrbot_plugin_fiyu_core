@@ -359,6 +359,7 @@ class MaintenanceTests(EngineCase):
         cfg["tools"]["web_enabled"] = False
         engine.start_action = Mock()
         engine._dota = SimpleNamespace(
+            quota=SimpleNamespace(shutdown=AsyncMock()),
             last_sync_attempt=0,
             auto_sync_due=AsyncMock(side_effect=[RuntimeError(), True]),
             knowledge=SimpleNamespace(next_attempt=0, lock=asyncio.Lock()),

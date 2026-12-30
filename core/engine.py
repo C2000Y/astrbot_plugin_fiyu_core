@@ -201,6 +201,8 @@ class Engine:
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if self._dota is not None:
+            await self._dota.quota.shutdown()
         self.tasks.clear()
         self.states.clear()
         self.conversation_media.cache.clear()

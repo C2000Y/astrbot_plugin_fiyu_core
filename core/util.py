@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
@@ -15,6 +16,25 @@ from .clock import app_timezone, clock_day
 
 CN_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 MAX_REPLY_CHARS = 4000
+
+
+async def bounded_io(function, *args):
+    """Wait for a bounded worker to release its files before propagating cancellation."""
+    work = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        # Repeated cancellation must not cancel the wrapper of a running thread.
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()  # Consume worker failure. Caller cancellation takes precedence.
+        raise
 
 
 def now() -> float:

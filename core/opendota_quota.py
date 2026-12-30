@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
 
 from .research_sources import HTTPFailure
-from .util import now
+from .util import bounded_io, now
 
 REQUEST_SCOPE = contextvars.ContextVar("opendota_request_scope", default=None)
 
@@ -120,6 +120,15 @@ class OpenDotaQuota:
             elif status==200:
                 self._set(db,"consecutive_429",0)
 
+    async def shutdown(self) -> None:
+        # A single cancelled waiter must not cancel a shared GET. At engine
+        # shutdown the owner must also reap GETs which have lost every waiter.
+        pending = list(self.inflight.values())
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def fetch(self, url, cfg, request):
         # Coalesce concurrent identical GETs, without sharing request budget objects.
         async with self.lock:
@@ -131,7 +140,7 @@ class OpenDotaQuota:
             owner=task is None
             if owner:
                 async def run():
-                    await asyncio.to_thread(self.reserve,cfg,url)
+                    await bounded_io(self.reserve, cfg, url)
                     if self.log:self.log.emit("DOTA","opendota_http_request","DEBUG")
                     return await request()
                 task=asyncio.create_task(run())
