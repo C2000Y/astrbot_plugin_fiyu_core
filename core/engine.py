@@ -58,7 +58,7 @@ from .media_scheduler import MediaScheduler
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .web import WebService, WebTurn
-from .web_query import QueryService, dota_lookup
+from .web_query import QueryService, dota_lookup, route_sources
 from .util import (
     clean,
     day_key,
@@ -804,9 +804,19 @@ class Engine:
         specs = self.tools.specs(turn_meta, cfg, explicit)
         aliases = self.dota.aliases if cfg["dota"]["enabled"] else {}
         plan = ToolPlan(specs, cfg, focus.topic, focus.text, focus.scene, direct, aliases)
-        if share_index and "web" in plan.available:
+        visual = not image_irrelevant(focus.text) and (
+            any(p.row["image_count"] for p in batch) or wants_ocr(batch)
+            or bool(request_data.get("image_descriptions"))
+        )
+        prefetch = route_sources(
+            plan, focus.text, visual=visual, shares=share_index,
+            signal=target.info.get("query_signal", "none"), explicit=explicit,
+        )
+        if target.replan_depth and "web" in plan.available and turn_meta["_web_turn"].attempts:
             plan.selected.add("web")
-        if "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn):
+        if turn_meta["available_image_assets"] and "vision_read" in plan.available:
+            plan.selected.add("vision_read")
+        if prefetch and "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn):
             query_evidence = await self.web_query.prepare(
                 turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"],
                 target.info.get("query_signal", "none"), focus.requested,
@@ -835,7 +845,7 @@ class Engine:
                 plan.restrict([spec for spec in plan.specs if spec["name"] != name])
         if interrupted(state):
             return None
-        if "media" in plan.available and (intent.kind or direct and any(s["name"] == "plan_media" for s in specs)):
+        if "media" in plan.available and intent.kind:
             plan.selected.add("media")
         self.log.emit(
             "TOOL", "reply_route", scope=turn_meta["scope"], status=focus.intent, direct=direct,

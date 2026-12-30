@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from .routing import TECH
+from .routing import GROUPS, MEMORY, SOCIAL_QUESTION, TECH
 from .util import conservative_tokens, contains_dsml, dump, json_value, unsafe_secret
 from .web_content import fit_web_payload, kind_for, links_from_text
 
@@ -36,6 +36,60 @@ class Lookup:
 
 def safe_query(text):
     return isinstance(text,str) and not (PRIVATE.search(text) or unsafe_secret(text) or links_from_text(text))
+
+
+NO_NETWORK = re.compile(
+    r"(?:不(?:要|用|必|许|准|能|需|允许|可以)?|别|禁止|无需|勿|切勿|避免)"
+    r"(?:再|去|进行|使用|访问|通过|调用|做|主动|任何|从|向|到|在|用)*"
+    r"(?:联[网網]|连网|上网|外网|网络|网页|外部|在线|搜|查网)|"
+    r"仅(?:限|用)?本地|只(?:用|看|查|根据|依据)本地|离线(?:回答|作答|查询)|"
+    r"\b(?:offline only|(?:do not|don't|no|without) (?:use (?:the )?)?(?:web|internet|brows\w*|search\w*))\b", re.I)
+PUBLIC_REQUEST = re.compile(
+    r"联网|上网|网上|网页|网络搜索|外部(?:查证|搜索|核实)|公开来源|搜(?:索|一下|下)|查证|核实|数据来源|出处", re.I)
+EXTERNAL_VISUAL = re.compile(
+    r"联网|上网|网上|网络|网页|外部|公开来源|搜索|搜一下|搜图|查证来源|以图搜图|online|web search", re.I)
+VISUAL = re.compile(r"图中|图里|图上|这张图|两张图|截图|照片|看图|识图|图片|图像|图的|ocr\b", re.I)
+
+
+def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, explicit: bool) -> bool:
+    """Limit both prefetch and subsequent discovery before exposing any schemas."""
+    current_link = bool(links_from_text(text))
+    reference = current_link or bool(shares and READ.search(text) and REFERENCE.search(text))
+    visual = visual or bool(VISUAL.search(text) and not reference)
+    public = reference or PUBLIC_REQUEST.search(text) or REDDIT.search(text)
+    if visual and not (current_link or REDDIT.search(text) or EXTERNAL_VISUAL.search(text)):
+        # A request to verify a detail on the image is still a local inspection.
+        public = False
+    memory = explicit or bool(MEMORY.search(text) and (
+        not reference or re.search(r"记忆|记得|回忆|约定|说过|聊天记录|历史消息", text)))
+    offline = NO_NETWORK.search(re.sub(r"\s+", "", text)) or NO_NETWORK.search(text)
+    sensitive = PRIVATE.search(text) or unsafe_secret(text)
+    local = "knowledge" in plan.selected and not public and (TECH.search(text) or "知识库" in text)
+    if offline or sensitive or memory or (visual and not public):
+        blocked = set(GROUPS["web"])
+        if offline:
+            # Only the lane sample is guaranteed not to refresh remotely.
+            blocked.update(GROUPS["dota_info"] | GROUPS["dota_stats"])
+            blocked.discard("query_dota_lane_sample")
+        plan.restrict([s for s in plan.specs if s["name"] not in blocked])
+    social = SOCIAL_QUESTION.search(text) and not (public or signal == "required" or LOOKUP.search(text))
+    if not plan.enabled:
+        return not social
+    if visual and "vision_read" in plan.available:
+        plan.selected.add("vision_read")
+    if social:
+        plan.selected.discard("web")
+    if reference and not memory:
+        plan.selected.discard("memory")
+        plan.selected.discard("media")
+        if not TECH.search(re.sub(r"https?://\S+", "", text)):
+            plan.selected.discard("knowledge")
+    if (visual or memory) and not public:
+        plan.selected.difference_update(("dota_info", "dota_stats"))
+    lookup = plan.uncertain and LOOKUP.search(text)
+    if "web" in plan.available and (public or lookup or signal == "required"):
+        plan.selected.add("web")
+    return not social and (not local or signal == "required")
 
 
 def dota_lookup(text):
