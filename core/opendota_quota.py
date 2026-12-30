@@ -5,7 +5,7 @@ import asyncio
 import contextvars
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from email.utils import parsedate_to_datetime
 
 from .research_sources import HTTPFailure
@@ -33,7 +33,7 @@ class OpenDotaQuota:
     def __init__(self, root, log=None):
         self.path = root / "opendota-quota.sqlite3"
         self.log=log
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""CREATE TABLE IF NOT EXISTS requests(ts REAL,background INTEGER,url TEXT);
                 CREATE INDEX IF NOT EXISTS request_ts ON requests(ts);
                 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY,value TEXT);""")
@@ -44,7 +44,7 @@ class OpenDotaQuota:
     def reserve(self, cfg, url):
         t=now()
         scope=REQUEST_SCOPE.get()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             state={k:json.loads(v) for k,v in db.execute("SELECT key,value FROM state")}
             if state.get("paused_until",0)>t:
@@ -83,7 +83,7 @@ class OpenDotaQuota:
     def observe(self, status, headers):
         t=now()
         headers={k.lower():v for k,v in headers.items()}
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             for name,seconds in (("minute",60),("hour",3600),("day",86400)):
                 try:
                     remaining=max(0,int(headers["x-rate-limit-remaining-"+name]))
@@ -158,7 +158,7 @@ class OpenDotaQuota:
 
     def status(self, cfg):
         t=now()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             counts={name:{"used":db.execute("SELECT COUNT(*) FROM requests WHERE ts>?",(t-seconds,)).fetchone()[0],
                           "limit":cfg["api_"+name+"_limit"]}
                     for name,seconds in (("minute",60),("hour",3600),("day",86400))}

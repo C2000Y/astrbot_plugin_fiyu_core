@@ -16,6 +16,7 @@ import sqlite3
 import tempfile
 import threading
 import uuid
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .access import allowed
@@ -173,10 +174,11 @@ class StickerLibrary:
             db.execute("UPDATE sends SET state='unknown' WHERE state='pending'")
         self.cleanup()
 
+    @contextmanager
     def connection(self):
-        db=sqlite3.connect(self.path,timeout=10)
-        db.row_factory=sqlite3.Row
-        return db
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
 
     def blob(self,row):
         if not re.fullmatch("[0-9a-f]{64}",row["digest"]) or row["mime"] not in EXTENSIONS:

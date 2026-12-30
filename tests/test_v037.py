@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -216,7 +217,7 @@ class HistoryTests(IsolatedAsyncioTestCase):
         upgraded=Store(self.store.path)
         self.assertEqual(upgraded.context(self.meta["scope"],10)[0]["text"],"升级前记录")
         backup=next(self.store.path.parent.glob("upgrade_backups/*/fiyu-before-v0.3.7.sqlite3"))
-        with sqlite3.connect(backup) as db:
+        with closing(sqlite3.connect(backup)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],6)
             self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0],"ok")
 
