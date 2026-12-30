@@ -91,6 +91,7 @@ flowchart TD
     T -->|账户读取与通知| U["AstrHost"]
     V["Engine.start / stop"] -->|恢复余额| T
     V -->|创建与取消任务| W["维护、学习、外部检查和表情收录"]
+    V -->|停机时收回共享请求| OD["已创建的 OpenDotaQuota.shutdown"]
     W --> X["MaintenanceService 的三个循环"]
     W --> Y["StickerService.loop"]
     X -->|维护| N
@@ -99,7 +100,7 @@ flowchart TD
     Z -->|余额检查| T
 ```
 
-[FiyuCore.initialize](../main.py) 在初始化锁内取宿主分配的数据目录，用后台线程构造 [Engine](../core/engine.py)，启动服务后注册管理路由。重复初始化会检查运行状态。适配器差异集中于 [AstrHost](../host.py)。Dota 服务按需获取。并发初始化的防重入口在 FiyuCore.initialize。Engine.start 先启动媒体服务，置 running，再恢复余额，依次派发 maintenance、learning、external 和 sticker_collection。Engine.spawn 绑定插件时钟、登记任务并观察结束异常。Engine.stop 先清除运行标志，取消并等待所有受管任务，再清空任务集、会话和会话媒体缓存。动作去重、取消状态和历史记录仍由 Engine.start_action 维护。
+[FiyuCore.initialize](../main.py) 在初始化锁内取宿主分配的数据目录，用后台线程构造 [Engine](../core/engine.py)，启动服务后注册管理路由。重复初始化会检查运行状态。适配器差异集中于 [AstrHost](../host.py)。Dota 服务按需获取。并发初始化的防重入口在 FiyuCore.initialize。Engine.start 先启动媒体服务，置 running，再恢复余额，依次派发 maintenance、learning、external 和 sticker_collection。Engine.spawn 绑定插件时钟、登记任务并观察结束异常。Engine.stop 先清除运行标志，取消并等待所有受管任务，再取消并等待已创建的 OpenDota 共享请求，最后清空任务集、会话和会话媒体缓存。动作去重、取消状态和历史记录仍由 Engine.start_action 维护。
 
 ### 后台周期与所有权
 
@@ -374,6 +375,7 @@ flowchart TD
     F -->|Valve| V["_request · 固定地址和响应校验"]
     F -->|OpenDota| O["OpenDotaQuota · 缓存、合并、预留与退避"]
     O --> V
+    O -->|预留与响应观察| IO["bounded_io · 等待账本线程收尾"]
     S -->|校验通过后写入| D["各来源快照与同步状态"]
 ```
 
@@ -381,6 +383,7 @@ flowchart TD
 - **口径。** dota_aliases 按 ID、内部名、中英文及 assets/dota-aliases.json 建索引，歧义返回候选。dota_snapshots 校验名单与日期，分别计算 Valve 对抗矩阵的 rank、OpenDota 总体或 bracket、Valve 周统计的 rank_chunk 与 week。缺失配对和无样本保留缺失含义。dota_query 处理字段可用性、筛选、排序与趋势。fit_stats_payload 留在工具出口。分路与装备样本另走 PublicSamples，职业对局与购买汇总走 DotaMatches。
 - **同步与恢复。** sync_lock 串行化后台和手动同步。stats_lock 保护读取、选取与发布，前台仅刷新 heroStats 并复用轮内结果。统计写入取消时先等正在执行的原子写结束。stats_sync_state.json 按来源保存尝试、失败和退避。自动检查跳过今日已有快照的来源并遵循 retry_after，手动重试有 60 秒间隔，force 保留原语义。普通失败从 900 秒起最多 2 小时，结构失败从 4 小时起最多 24 小时。
 - **目录与缓存。** snapshots、partial_matchups、public_stats、weekly_stats 保留 YYYYMMDD.json。外部旧对阵目录只读。同日优先完整快照，部分结果按有效配对比较。读取缓存键含来源、解析路径、纳秒修改时间与大小，最多 15 项。仅清理成功同步的来源，部分对阵更新保留完整历史。catalog_lock 与 detail_lock 分别保护 catalog.json 和 detail，对应版本知识保存在 knowledge 下的 snapshots、staging、announcements。
+- **请求收尾。** [OpenDotaQuota.fetch](../core/opendota_quota.py) 持有每个 URL 的共享任务。单个等待者取消时由 shield 保护请求，其余等待者仍可取得结果。停机时 shutdown 对在途任务取快照、取消并等待，完成回调按身份移除。预留和响应头观察复用从安装器移至 [util](../core/util.py) 的 bounded_io，取消时等待已交给线程的操作结束。[_request](../core/dota.py) 按响应、会话的顺序退出上下文，会话持有连接器。未启用 Dota 的停机路径不会创建服务。
 - **配额与样本。** OpenDotaQuota 使用 opendota-quota.sqlite3 和实例内锁，按 URL 合并在途请求并缓存成功响应 30 秒。实际发起前按请求上下文扣减，后台小时上限保留前台空间，429 根据响应和本地状态暂停。公开采样使用 public-samples.json，职业样本、健康和装备缓存沿用 open_dota_pro_sample.json、opendota_sample_health.json、opendota-item-catalog.json。
 
 ### 大型模块评估
@@ -483,6 +486,7 @@ flowchart TD
     U --> T
     H["ChatHistory、MediaLedger、PersonaMerge"] --> T
     T --> D["每次打开一个 SQLite 连接"]
+    D -->|连接设置失败| R
     D -->|首次构造| S["store_schema.initialize · 备份、升级、重启恢复"]
     D -->|运行时| W["调用方选定的读写与同连接助手"]
     S --> R["正常提交或异常回滚，关闭连接"]
@@ -490,7 +494,7 @@ flowchart TD
     R -->|仅成功接入且有 seq| F["ingest 外层锁内公布 seq"]
 ```
 
-Store 持有 path 与实例级 RLock。三个无状态混入类只通过 Store 的 connection 和同组方法访问数据库。调用方继续使用 Store 上的原方法名，不另建仓库对象或线程池。连接启用外键，超时 10 秒，busy_timeout 为 10000 毫秒。连接上下文捕获 BaseException，回滚后原样抛出，最终关闭。取消等待 to_thread 的协程可能早于写线程结束，不能据此认定事务已回滚。
+Store 持有 path 与实例级 RLock。三个无状态混入类只通过 Store 的 connection 和同组方法访问数据库。调用方继续使用 Store 上的原方法名，不另建仓库对象或线程池。连接启用外键，超时 10 秒，busy_timeout 为 10000 毫秒。从设置 row_factory 和 PRAGMA 起，连接上下文捕获 BaseException，回滚后原样抛出，最终关闭。取消等待 to_thread 的协程可能早于写线程结束，不能据此认定事务已回滚。
 
 | 边界 | 不可分开的操作及外部调用 |
 |---|---|
@@ -504,7 +508,9 @@ Store 持有 path 与实例级 RLock。三个无状态混入类只通过 Store �
 
 ### 配置与独立账本
 
-ConfigStore 管 config.json、ui-preferences.json 和 timezone-state.json。session_config.py 限定可覆盖项，presets.py 保存可复用设置。Web 请求另有 web_usage.sqlite3 账本。配置、历史附件、数据库与日志的生命周期不同，停机备份应覆盖整个数据目录。
+ConfigStore 管 config.json、ui-preferences.json 和 timezone-state.json。session_config.py 限定可覆盖项，presets.py 保存可复用设置。保存配置时先复制旧文件，再对同目录临时文件写入、刷新、fsync、关闭并替换。恢复复用保存入口。配置、历史附件、数据库与日志的生命周期不同，停机备份应覆盖整个数据目录。
+
+[WebLedger.db](../core/web.py)、[StickerLibrary.connection](../core/stickers.py) 与 [OpenDotaQuota](../core/opendota_quota.py) 分别短开 web_usage.sqlite3、stickers.sqlite3、opendota-quota.sqlite3。内层连接上下文负责事务退出，外层 closing 负责关闭连接。Web 和表情的原有实例锁覆盖关闭过程。配额与 Web 预留保留 BEGIN IMMEDIATE，事务内读写仍共用同一连接。主库升级快照由 initialize 另开目标连接，校验后显式关闭。
 
 [页面入口](../views/dashboard/index.html) 加载 [样式](../views/dashboard/style.css) 与 app.js。页面通过 AstrBotPluginView 或 AstrBotPluginPage 的 apiGet / apiPost 调用 main.py 注册的路由。检查供应商保存时区分单项提交和整页草稿，连接测试和实际剩余额度分别显示。预览由 [构建脚本](../tests/build_webui_preview.py) 注入合成数据与模拟桥接，不连接线上服务。
 

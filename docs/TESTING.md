@@ -16,6 +16,33 @@ node astrbot_plugin_fiyu_core/tests/test_preview.cjs
 
 在 Launcher 隔离 4.29.3 或 4.29.4 测试实例、数据目录和测试账号。先核对调用上限，使用合成身份与授权媒体。未经明确授权不触发真实付费调用或外发。记录版本、提交、日期与插件时区、平台、测试编号、前置配置、预期与实际、可复测的脱敏标识。不要上传原始日志、签名地址和身份数据。
 
+### Windows 资源与离线回归
+
+在上节的 SDK 环境中，从插件父目录运行。每轮使用新目录。安装包在各自解包父目录执行，先从同一审查版本复制外部 tests。测试进程专用的 [sitecustomize](../tests/offline/sitecustomize.py) 只加到该进程的 PYTHONPATH，勿写入 Launcher 或系统设置。以下示例沿用已配置好的 Python、FFmpeg 和 FFprobe。
+
+```powershell
+$root = (Get-Location).Path
+$tests = Join-Path $root 'astrbot_plugin_fiyu_core/tests'
+$env:PYTHONPATH = "$tests/offline;$root"
+$env:PYTHONUTF8 = '1'
+foreach ($round in 1, 2) {
+    $work = New-Item -ItemType Directory -Path (Join-Path $root ([guid]::NewGuid().ToString()))
+    $env:TMP = $env:TEMP = $env:TMPDIR = $work.FullName
+    $env:ASTRBOT_ROOT = Join-Path $work 'astrbot'
+    $log = Join-Path $work 'discover.log'
+    python -B -m unittest discover -s $tests -p 'test_*.py' -v *> $log
+    $code = $LASTEXITCODE
+    "exit=$code" | Add-Content $log
+    $audit = Select-String -Path $log -Pattern '^offline audit mock=6 loopback=\d+ blocked=0$'
+    $issues = Select-String -Path $log -Pattern 'offline blocked|ResourceWarning|unclosed |never awaited|Task was destroyed|skipped='
+    if ($code -or !$audit -or $issues) { throw "检查第 $round 轮日志 $log" }
+}
+```
+
+- **TEST-02**　先跑 [连接与配置专项](../tests/test_resource_lifecycle.py)。保留真实连接强引用，离开上下文后执行 SQL 必须报告已关闭。另开连接检查提交、拒绝、异常回滚和取消。核对初始化失败、快照读取和原始临时目录清理。写入与恢复分别注入失败，保留配置原字节、修订和备份。成功恢复后重读配置比较内容。按下节执行旧库、整包升级及回退。
+- **TEST-03**　先跑 [网络与停机专项](../tests/test_offline_network.py) 和 [媒体生命周期](../tests/test_media_lifecycle.py)。重启用例将当日检查设为已到期，保留 Engine 调度。仅六个指定 GET 经[测试传输](../tests/offline_http.py)转到本地临时端口。空样本成功，其他来源受控返回 503。检查请求集合、服务端接收、响应、会话、连接器、配额线程和共享任务。回放时保持相同隔离路径，核对每轮六个模拟请求。
+- **计数边界**　mock 只计上述路由转发，其他内存桩不计。loopback 为 Python 回环连接事件，含事件循环自身通信。blocked 为非回环解析或连接等拦截事件，含 Windows 异步直连检查。即使业务捕获错误，出现拦截、缺少汇总或资源告警也须核查。隔离自测用独立计数器模拟拒绝，不触网。该钩子只覆盖启用它的解释器，不能证明浏览器、独立子进程或原生库的全机流量。检查警告可对小范围追加 `-W always::ResourceWarning -X tracemalloc=5`，另存证据，不替代原始 discover。历史警告需依据分配栈归因。
+
 ### RC1 冻结验收复现
 
 先对照 [Windows 实机单](WINDOWS-RC1.md)，离线只在隔离目录执行。普通磁盘先独占运行一次完整 discover，指定全新 TMPDIR，记录挂载类型、可用字节、时间、CPU 配额、Python、SQLite、SDK、首个退出码和失败堆栈。不要用管道最后一项替代测试进程退出码。内存文件系统用独立 tmpfs 临时目录，沿用同一解释器和真实 SQLite。两个 SDK 各自在临时目录用 _PluginUpdater.validate_plugin_archive 校验副本、_extract_plugin_archive 解包，加入外部 tests 副本，从临时父目录 discover，核对实际导入路径。没有 SDK 跳过项才算通过。另跑本页 WebUI 全组、专项和 TEST-01。
