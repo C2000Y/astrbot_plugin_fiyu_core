@@ -21,6 +21,7 @@ from .opendota_quota import OpenDotaQuota
 from .research_sources import HTTPFailure, PRO_LIST
 from .util import (
     atomic_json,
+    bounded_io,
     clean,
     day_key,
     dump,
@@ -149,7 +150,7 @@ class DotaService(StatsSyncMixin):
                 headers={"User-Agent": "FiyuCore/0.1 (Dota data reader)"},
             ) as response:
                 if url.startswith("https://api.opendota.com/api/"):
-                    await asyncio.to_thread(self.quota.observe, response.status, dict(getattr(response,"headers",{})))
+                    await bounded_io(self.quota.observe, response.status, dict(getattr(response, "headers", {})))
                 if response.status != 200:
                     raise HTTPFailure(response.status)
                 data = bytearray()

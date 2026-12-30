@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -387,10 +387,11 @@ class WebLedger:
             db.execute("UPDATE web_requests SET status='unconfirmed' WHERE status='pending'")
             db.execute("DELETE FROM web_requests WHERE ts<?",(now()-90*86400,))
 
+    @contextmanager
     def db(self):
-        db=sqlite3.connect(self.path,timeout=5)
-        db.row_factory=sqlite3.Row
-        return db
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
 
     def _windows(self,db,provider,account,p,operation,ts):
         where="provider=? AND account=? AND operation IN ('search','read','redirect','image')"

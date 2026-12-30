@@ -11,6 +11,7 @@ from astrbot_plugin_fiyu_core.core.tool_contracts import DeferredAction
 from astrbot_plugin_fiyu_core.core.turn_control import active_turn, interrupt
 from astrbot_plugin_fiyu_core.core.util import now
 from astrbot_plugin_fiyu_core.core.vision import RecentImage
+from offline_http import local_responses
 from test_chat10 import LateSupplementFixture
 from test_core import add_message, event, metadata
 from test_turn_control import Gate, TurnFixture
@@ -186,11 +187,34 @@ class CleanupTests(JobFixture):
     async def test_restart(self):
         old = await self.schedule()
         await self.engine.stop()
-        await self.engine.start()
-        self.engine.states[self.meta["scope"]] = SessionState()
-        new = await self.schedule()
-        self.assertIsNot(new, old)
-        await new.task
+        # Make the first maintenance pass due at any local hour.
+        dota = self.cfg["dota"]
+        dota["sync_hour"] = 0
+        routes = {
+            "https://www.dota2.com/datafeed/patchnoteslist?language=english": (503, {}),
+            "https://www.dota2.com/datafeed/herolist?language=schinese": (503, {}),
+            "https://www.dota2.com/webapi/IDOTA2Plus/GetPlusStatsData/v001": (503, {}),
+            "https://www.dota2.com/webapi/IDOTA2Plus/GetPlusHeroAllyAndEnemyData/v001": (503, {}),
+            "https://api.opendota.com/api/heroStats": (503, {}),
+            f"https://api.opendota.com/api/publicMatches?min_rank={dota['sample_min_rank']}": (200, []),
+        }
+        async with local_responses(self, routes) as ready:
+            try:
+                await self.engine.start()
+                loops = set(self.engine.tasks)
+                self.engine.states[self.meta["scope"]] = SessionState()
+                new = await self.schedule()
+                self.assertIsNot(new, old)
+                await new.task
+                await asyncio.wait_for(ready.wait(), 5)
+                actions = [t for t in self.engine.tasks if t.get_name().startswith("fiyu:dota_")]
+                await asyncio.gather(*actions)
+                self.assertEqual(self.engine.actions["dota_public_collect"]["state"], "done")
+                self.assertEqual(self.engine.dota.public_samples.data["last_error"], "")
+            finally:
+                await self.engine.stop()
+            self.assertTrue(all(task.done() for task in loops))
+            self.assertFalse(self.engine.dota.quota.inflight)
         self.draw.assert_awaited_once()
         self.host.send_media.assert_awaited_once()
         self.assertEqual(len(self.jobs.recent), 2)
