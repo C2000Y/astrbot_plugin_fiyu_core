@@ -310,7 +310,7 @@ flowchart TD
     D --> E["绑定工具权限、网页等待回调及实际媒体输入"]
     E --> F["reply_context · 参与者、时间与历史消息"]
     F --> G["行为、反例、补充提示、研究笔记及媒体上下文"]
-    G --> H["Engine._reply_plan · 预取证据、打断检查与能力清单"]
+    G --> H["Engine._reply_plan · 选取工具、限制来源、预取、打断检查与能力清单"]
     H --> I["授权私聊事实、审核画像及表情候选"]
     I --> J["dump 数据与 reply_prompt.system_prompt"]
     J --> K["ReplyTurn → ReplyService.run"]
@@ -328,7 +328,9 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["授权工具清单与 ToolPlan"] --> B{"本轮允许公开预取？"}
+    A["ToolRouter.specs · 本轮授权上限"] --> A1["ToolPlan · 场景与首批规格"]
+    A1 --> A2["route_sources · 限制预取和可发现范围"]
+    A2 --> B{"本轮允许公开预取？"}
     B -->|否| C["主回复及已授权工具"]
     B -->|是| D["链接、站点、query_signal 和 Dota 偏好"]
     D --> E{"规则形成计划？"}
@@ -346,6 +348,9 @@ flowchart TD
     L --> N["解析与缺项检查，必要时跟读或辅助复核"]
     N --> J
     J --> C
+    C --> E1{"需要扩展且有后续轮次和次数？"}
+    E1 -->|调用 open_tools| E2["复核权限与取消状态，限本轮缺少的能力"]
+    E2 -->|回填展开结果| C
     C --> O["本地资料、知识库或 Dota 专用工具"]
     C --> P["至多一次主模型网页补查，共用原预算"]
     C --> Q["形成回复或返回媒体动作"]
@@ -354,6 +359,13 @@ flowchart TD
 1. **规则与权限。** [Engine._reply_plan](../core/engine.py) 先构造工具规格和 [ToolPlan](../core/routing.py)。公开网页能力可用且不属于排除的媒体、显式动作或表情轮时才调用 [QueryService.prepare](../core/web_query.py)。规则先识别分享对象、站点和字段。none、possible、required 是判断信号，不能授权工具。prefer_dota 抑制通用辅助规划。Dota 通过自己的工具读取资料、比赛和统计，OpenDota 有独立额度。
 2. **辅助规划与复核。** 规则没有计划时，安全检查、意图、models.web_query_provider 与 web.query_helper_calls 共同决定能否调用辅助模型。返回关键词仍需校验。要求评论等字段时可预留读页请求，先搜再跟读；部分搜索结果可触发辅助复核。没有可用计划则回到主回复流程。
 3. **主回复。** 证据按档位裁剪后进入 public_evidence。[ReplyService.run](../core/reply.py) 结合上下文、原生工具协议和当前授权执行多轮调用。[ToolRouter](../core/tools.py) 负责实际分发，工具发现可扩展已授权的集合。主模型网页补查至多一次，仍共享请求数与截止时间。调用失败、覆盖不足、原文缺失都不能视作验证成功。
+
+### 工具按需加载
+
+- [ToolRouter.specs](../core/tools.py) 仍按当前身份和配置生成完整授权清单。优化落在交给模型的规格与领域指令，未缓存或跨会话共享可变 Schema。[ToolPlan](../core/routing.py) 使用当次文本、作用域内的短前文、场景、别名和工具自带的提示选择类别。未知问题有余量时仅留发现入口。没有可执行的后续轮次时，未解析的明确查找仍可看到完整授权清单。关闭 contextual_tools 沿用全量模式，零调用或零轮次不提供工具。
+- 直接回复本身不再加载媒体规划。明确意图、自然创作请求、补充任务和真实素材继续沿用媒体授权。当前图片、OCR、细节问题或有可回看资产时提供 inspect_image。Dota 先提供相关规格，deferred 只保存本轮延后的名称，原领域规则仍按已选类别追加。授权能力说明与当前可执行列表分离。
+- [route_sources](../core/web_query.py) 在调用 prepare 前把禁网、敏感、回忆和未请求外查的纯图片问题从公开查询路径移出，收窄同一计划的发现范围。禁网还移除可能在线刷新的 Dota 规格，保留本地分路样本。授权知识库优先、普通社交问句跳过无关预取。已知链接继续走 rule_lookup，补充轮可以根据已有 WebTurn 的尝试继续查证。query_signal 仍来自原判断结果。没有新增路由模型。原查询辅助仅使用当前短消息和信号，证据复核沿用原裁剪结果。
+- [ReplyService](../core/reply.py) 只执行当前请求实际提供的规格。open_tools 计入原轮次与次数，下一轮才提供新增或补全的组。等待用户屏蔽检查后复核存活、授权、剩余次数和轮次，按初始规格与实时绑定取交集，重复类别不重新加载。已请求会话记忆时收回后续网页工具。实际查询继续由 ToolRouter 校验。每次模型请求仍由 ModelGateway 单独预留与结算。没有引入新的预算池或重试。
 
 ### Dota 数据流
 
