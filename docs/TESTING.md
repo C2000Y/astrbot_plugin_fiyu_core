@@ -281,6 +281,21 @@ if ($LASTEXITCODE) { throw $tag }
 - 新专项覆盖上下文开关、强制查询信号、伪造调用、扩展、失败回退、空记忆、补充轮、撤权与取消。私人及禁网问题要求传输与网页辅助均为空。明确混合查询只接受可独立核对的目标，逐个检查回退参数。合成标记不得进入查询辅助或网页传输。仅有工具列表或最终回答不足以证明无外发。
 - 保留原始失败输出。反向运行旧实现预期触发断言，按样本分析，不能作为候选通过证据。逐进程核对 offline audit 和未关闭资源告警，回环数含事件循环自唤醒。视频基础字段与置顶评论分别按配置中的基础和深度路线核对。
 
+#### TOOL-02 独立表达和参数来源
+
+在修改生产代码前固定 [已知与未见两组预期](../tests/replay_admission.py)。使用同一测试目录，依次将上节 $root 指向各自独立的旧树和候选树，每个进程重建临时目录、ASTRBOT_ROOT 和离线审计环境。
+
+```powershell
+$env:PYTHONPATH = "$tests/offline;$root;$tests"
+python -P -B "$tests/replay_admission.py" > "$out/$tag-admission.jsonl" 2> "$out/$tag-admission.err"
+if ($LASTEXITCODE) { throw $tag }
+python -P -B "$tests/test_admission.py" 2> "$out/$tag-admission-tests.err"
+if ($LASTEXITCODE) { throw $tag }
+```
+
+- 探针本身输出观测值，退出零不能替代断言。分开汇总 known 与 unseen 的 ok、exposed、http 和 aux，核对所有 provider、operation、参数、回退顺序、helper_inputs、offered、discoverable、executed 与 expanded。随机标记先检查再替换成占位符。普通网页桩缺项应按配置使用同一 URL 连续读页，视频基础信息走专用读取。
+- [定向回归](../tests/test_admission.py) 同时检查短片段、空格、标点、改写、截断、历史字段、混合顺序、同用户撤权和换人、重排、超时、取消、缓存时效、工具开关、预算、信号与领域工具。发出一次后撤权，后续请求应为零，首次调用仍计入传输。重跑原来源、成本、发现、主模型请求和多人领域追问用例。单独核对合成授权边界和实际出站，普通回复模型看到本地上下文不等于搜索外发。
+
 ### REF-06 接入与合批边界
 
 从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_v0314_ingress.py' -v`。将同一份[接入特征测试](../tests/test_v0314_ingress.py)用于前后两版，保留真实临时 SQLite、on_event、worker 和 _run_batch。在 _handle_batch 处记录取批结果，目标选择与模型调用另用决策回放及 TEST-01 核对。
