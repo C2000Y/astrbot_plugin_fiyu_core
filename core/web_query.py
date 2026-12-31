@@ -11,7 +11,7 @@ from .routing import DOTA, GROUPS, MEMORY, SOCIAL_QUESTION, TECH
 from .util import conservative_tokens, contains_dsml, dump, json_value, unsafe_secret
 from .web_admission import (
     ACTION, SECTION, clauses, generic_request, named_object, normalized, patch_reference,
-    public_object, unresolved,
+    public_object, terms, unresolved,
 )
 from .web_content import fit_web_payload, kind_for, links_from_text
 
@@ -178,9 +178,14 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
         turn.offline = offline
     # Do not inherit a search object from focus.topic, a model signal, or
     # contextual_tools=False. A separate request may still use isolated().
-    uncertain = (not reference and not visual and not DOTA.search(text)
-                 and not TECH.search(text) and unresolved(text)
-                 and not patch_reference(text))
+    unknown = not reference and not visual and unresolved(text) and not patch_reference(text)
+    # An object-free confirmation can keep an already selected specialist.
+    # It still cannot search the topic or send it to the web planner.
+    follow_up = unknown and all(
+        not terms(part) or re.fullmatch(r"真的假的|真的[吗么]?|对吗|是吗|是这样吗|没错吧", part)
+        for part in clauses(text)
+    )
+    uncertain = unknown and not (DOTA.search(text) or TECH.search(text) or follow_up)
     if memory or private_data(text) or (uncertain and not offline):
         if turn:
             turn.private_context = True
@@ -192,8 +197,7 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
     if offline:
         plan.local_only()
         return False
-    if ("@" in text or visual and not public
-            or not reference and (DOTA.search(text) or TECH.search(text)) and unresolved(text)):
+    if "@" in text or visual and not public or unknown:
         plan.restrict([s for s in plan.specs if s["name"] not in GROUPS["web"]])
     social = SOCIAL_QUESTION.search(text) and not (public or signal == "required" or LOOKUP.search(text))
     if not plan.enabled:
