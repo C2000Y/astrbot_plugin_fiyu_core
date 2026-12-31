@@ -9,6 +9,7 @@ from .dota_details import EFFECTS, fit_knowledge_payload
 from .dota_query import RANK_METRICS, TREND_METRICS
 from .diagnostics import traced_call
 from .memory import fit_recall_payload, normalize_proposals
+from .routing import GROUPS
 from .chat_history import ChatHistory
 from .vision import image_irrelevant
 from .opendota_quota import request_scope
@@ -513,7 +514,7 @@ class ToolRouter:
         return {"error": "该工具不可用"}
 
     @traced_call
-    async def expand(self, plan, ready, args, meta, current, batch):
+    async def expand(self, plan, ready, args, meta, current, batch, *, is_open, used, rounds):
         spec = next((s for s in ready if s["name"] == "open_tools"), None)
         live = self.config.snapshot()
         from .access import allowed
@@ -526,9 +527,22 @@ class ToolRouter:
         person = await self.store.call("person", meta["scope"], meta["uid"])
         if person and person["blocked"]:
             return dump({"error": "该用户已被屏蔽"})
-        latest = self.specs(meta, live, any(r["explicit"] and r["ref"] == current for r in batch))
+        # The person lookup yielded. Recheck access, capacity for a real call,
+        # and bindings from the same snapshot before mutating the turn plan.
+        from .access import private_whitelisted
+
+        live = self.config.snapshot()
+        if (not is_open() or live["access"]["mode"] != "active" or not allowed(meta, live)
+                or meta.get("trusted_private") and not private_whitelisted(meta, live)):
+            return dump({"error": "该工具未授权"})
+        if (not live["tools"]["contextual_tools"] or used >= live["reply"]["max_tool_calls"]
+                or rounds >= live["reply"]["max_tool_rounds"]):
+            return dump({"error": "本轮无法继续展开工具"})
+        explicit = any(r["explicit"] and r["ref"] == current for r in batch)
+        latest = self.specs(meta, live, explicit)
         result = plan.expand(args["groups"], latest)
-        self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=",".join(result["expanded"]))
+        if result["expanded"]:
+            self.log.emit("TOOL", "expanded", scope=meta["scope"], groups=",".join(result["expanded"]))
         return dump(result)
 
     @traced_call
@@ -560,6 +574,11 @@ class ToolRouter:
         person = await self.store.call("person", meta["scope"], meta["uid"])
         if person and person["blocked"]:
             return dump({"error": "该用户已被屏蔽"})
+        if name == "search_web" and "_web_context" in meta:
+            from .web_query import model_query_allowed
+
+            if not model_query_allowed(args["query"], meta.pop("_web_context")):
+                return dump({"error": "请只查询明确的公开对象，不要提交私人上下文"})
         if self.actions and self.actions.handles(name):
             outcome = self.actions.action(name, args, meta, live)
             self.log.emit("TOOL", "action_planned" if isinstance(outcome, DeferredAction) else "action_rejected",
@@ -568,6 +587,17 @@ class ToolRouter:
         try:
             # No arbitrary functions, filesystem paths or network endpoints are accepted from the model.
             async def invoke():
+                # The person check and task scheduling both yield before dispatch.
+                if name in GROUPS["web"] | GROUPS["dota_info"] | GROUPS["dota_stats"]:
+                    current_cfg = self.config.snapshot()
+                    active = meta.get("_web_live")
+                    source = meta.get("_web_turn")
+                    if (active and not active() or not allowed(meta, current_cfg)
+                            or current_cfg["access"]["mode"] != "active"
+                            or source and (source.offline or source.private_context)
+                            and name != "query_dota_lane_sample"
+                            or not any(s["name"] == name for s in self.specs(meta, current_cfg))):
+                        return {"error": "本轮不允许该查询"}
                 with request_scope(live["dota"]["query_request_limit"]):
                     return await self._call(name, args, meta, live, event, current, batch)
             data = await asyncio.wait_for(

@@ -39,7 +39,7 @@ REQUEST = re.compile(r"怎么样|能不能|可不可以|有没有|如何|怎么|
 LOOKUP = re.compile(r"查(?:一下|下|找|询|证)?|搜(?:一下|下|索)?|核实|确认一下|数据|资料|百科|统计|具体数值|是多少|多少钱|最新消息|帮我看看|解释",re.I)
 SOCIAL_QUESTION = re.compile(r"(?:吃[了过]?饭[了没嘛吗]?|吃了没|吃[的了]?啥|吃什么|饿[了不吗没]|在[干忙]嘛|干嘛呢|你在吗|睡[了没吗]|困[了不吗]|下班了[没吗]|你呢|怎么啦|咋啦|你喜欢|要不要一起|来不来|打不打|开黑吗|哈哈.*[？?])",re.I)
 DEICTIC = re.compile(r"这个|那个|这种|上面|刚才|前面|之前|他说|她说|他们说|它|其|帮我看看|帮我查|查一下|查下|看下|看看|真的假的|再查|再看看|那呢|那[他她]呢|[呢嘛]$", re.I)
-MEMORY = re.compile(r"记得|记忆|回忆|生日|约定|说过|上次|以前|我们.*认识|我的昵称|我.*叫|什么时候下班|几点到家|聊天记录|历史消息|(?:上午|下午|昨天|刚才).{0,12}(?:图|说)", re.I)
+MEMORY = re.compile(r"记不记得|咱们.{0,10}(?:聊|起名|取名)|我们.{0,10}(?:聊过|起的|取的)|记得|记忆|回忆|生日|约定|说过|上次|以前|我们.*认识|我的昵称|我.*叫|什么时候下班|几点到家|聊天记录|历史消息|(?:上午|下午|昨天|刚才).{0,12}(?:图|说)", re.I)
 CURRENT = re.compile(r"今天|最新|最近|现在|目前|新闻|发布日期|价格|天气|实时|查证|核实|真假|真的假的|数据来源", re.I)
 RESEARCH = re.compile(r"见闻|读过|学了什么|看过.*(?:比赛|文章)|自己.*(?:查|研究|学习)|职业比赛|hltv|cs2", re.I)
 def focus_text(text, rows, target, batch_ids=()):
@@ -100,8 +100,8 @@ def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
         if not is_stats or DOTA_PATCH.search(focus) or re.search(r"技能|装备|机制|天赋|版本|改动|补丁|神杖|魔晶|控制|眩晕|驱散|伤害|治疗|沉默", focus):
             wanted.add("dota_info")
     if ask and is_tech:
-        wanted.update(("knowledge", "web"))
-    if MEMORY.search(focus):
+        wanted.add("knowledge")
+    if MEMORY.search(text):
         wanted.add("memory")
     if RESEARCH.search(focus) and ask:
         wanted.update(("research", "web"))
@@ -117,6 +117,35 @@ def interests(focus, text, scene, direct, aliases, *, dota_enabled=True):
     # A specific unresolved lookup must not get stuck behind only a memory tool.
     uncertain = not wanted and (ask or direct and bool(REQUEST.search(text)))
     return wanted, ask, uncertain
+
+
+MEDIA_REQUEST = re.compile(
+    r"(?:给我|为我|替我|来|想要|帮我|做|整|变成|创作).{0,36}(?:插画|海报|头像|壁纸|配音|一幅画)"
+)
+
+
+def dota_choices(focus, text):
+    """Prefer the current request over the subject of an elliptical follow-up."""
+    choices = set()
+    if ITEM_BUILD.search(text) or DOTA_SAMPLES.search(text):
+        choices.update(("query_dota_item_builds", "query_dota_lane_sample"))
+        if re.search(r"职业|战队|战绩|阵容|比赛", text):
+            choices.add("query_dota_pro_matches")
+    if STATS.search(text):
+        choices.update(("get_hero_stats", "rank_hero_stats", "compare_hero_stats"))
+    if MATCHUP.search(text) or re.search(r"克制|counter", text, re.I):
+        choices.update(("get_dota_matchups", "compare_hero_stats"))
+    if PATCH_IMPACT.search(text) or re.search(r"趋势|涨幅|跌幅", text):
+        choices.add("get_dota_trends")
+    if DOTA_PATCH.search(text) or re.search(r"改动|补丁|版本更新", text):
+        choices.add("query_dota_patch")
+    if re.search(r"技能|英雄|天赋|神杖|魔晶|大招|先天", text):
+        choices.update(("query_dota_hero", "search_dota_mechanics"))
+    if re.search(r"装备|物品|出装", text):
+        choices.add("query_dota_item")
+    if not choices and ITEM_BUILD.search(focus):
+        choices.update(("query_dota_item_builds", "query_dota_lane_sample", "query_dota_item"))
+    return choices
 
 
 class ToolPlan:
@@ -136,8 +165,12 @@ class ToolPlan:
         # Additional tool families can declare a cheap contextual hint.
         for spec in specs:
             if (direct or ask) and spec.get("group") and spec.get("routing_hint"):
-                if re.search(spec["routing_hint"], focus, re.I):
+                if re.search(spec["routing_hint"], text, re.I):
                     wanted.add(spec["group"])
+        if direct and MEDIA_REQUEST.search(text):
+            wanted.add("media")
+        if "knowledge" in wanted and "knowledge" not in self.available and TECH.search(text):
+            wanted.add("web")
         if wanted:
             uncertain = False
         self.enabled = cfg["tools"]["contextual_tools"]
@@ -145,30 +178,48 @@ class ToolPlan:
         if not cfg["reply"]["max_tool_rounds"] or not cfg["reply"]["max_tool_calls"]:
             self.selected = set()
             self.available = set()
-        elif not self.enabled or uncertain or (not can_expand and ask):
+        elif not self.enabled or (uncertain and not can_expand and LOOKUP.search(text)):
             self.selected = set(self.available)
         else:
             self.selected = wanted & self.available
             if "remember" in self.available:
                 self.selected.add("remember")
-            if "vision_read" in self.available:
-                self.selected.add("vision_read")
+
         self.can_expand = self.enabled and can_expand
+        self.deferred = set()
+        if self.can_expand:
+            choices = dota_choices(focus, text)
+            for group in self.selected & {"dota_info", "dota_stats"}:
+                family = self.groups[group] & names
+                if choices & family:
+                    self.deferred.update(family - choices)
+        self.uncertain = uncertain
         self.ask = ask
         self.item_lookup = bool(direct and "dota_stats" in self.selected and dota_lookup_intent(focus,text,aliases) and
                                 "dota_stats" in self.available)
 
     def visible(self):
         names = set().union(*(self.groups[g] for g in self.selected)) if self.selected else set()
+        names -= self.deferred
         return [x for x in self.specs if x["name"] in names]
+
+    def local_only(self):
+        """A turn can give up live sources, never acquire them again."""
+        blocked = GROUPS["web"] | GROUPS["dota_info"] | GROUPS["dota_stats"]
+        self.restrict([s for s in self.specs
+                       if s["name"] not in blocked or s["name"] == "query_dota_lane_sample"])
+
+    def missing(self):
+        partial = {g for g in self.selected if self.groups[g] & self.deferred}
+        return (self.available - self.selected) | partial
 
     def ready(self, more_rounds=True):
         out = self.visible()
-        missing = self.available - self.selected
+        missing = self.missing()
         if more_rounds and self.can_expand and missing:
             out.append({
                 "name": "open_tools",
-                "description": "当前工具不足时，展开其他已授权类别：" +
+                "description": "当前工具不足时，补全已授权类别：" +
                     "；".join(g + "=" + self.labels.get(g, g) for g in sorted(missing)),
                 "parameters": {"type": "object", "additionalProperties": False,
                     "properties": {"groups": {"type": "array", "minItems": 1, "maxItems": len(missing),
@@ -178,8 +229,12 @@ class ToolPlan:
         return out
 
     def expand(self, groups, live_specs):
-        live_names = {x["name"] for x in live_specs}
-        granted = {g for g in groups if g in self.available and self.groups[g] & live_names}
+        self.restrict(live_specs)
+        granted = self.missing().intersection(groups) if self.can_expand else set()
+        if not granted:
+            return {"expanded": [], "error": "类别已加载或不再授权，请使用现有证据。"}
+        for group in granted:
+            self.deferred.difference_update(self.groups[group])
         self.selected.update(granted)
         return {"expanded": sorted(granted), "note": "下一轮可用相应工具。请根据真实问题选择；未查询实际资料。"}
 
@@ -216,6 +271,8 @@ class ToolPlan:
         names = {s["name"] for s in kept}
         self.available &= {g for g, tools in self.groups.items() if tools & names}
         self.selected &= self.available
+        self.deferred.intersection_update(names)
+        self.selected = {g for g in self.selected if self.groups[g] & (names - self.deferred)}
 
 
 # Separate tool selection/parameters from interpreting real evidence. The final

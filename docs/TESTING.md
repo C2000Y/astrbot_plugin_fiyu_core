@@ -239,6 +239,63 @@ PYTHONPATH="$out/HEAD" python -B -m unittest discover -s tests -p 'test_reply_re
 - 每行一个场景，按原键顺序写紧凑 UTF-8 JSON。Prompt 和 System 保持字符串原样，不排序、不去空白、不替换分隔符。逐字节比较 Provider、两段正文、示例角色和次序、工具定义、历史结果、图像参数、强制工具标志以及模拟输出和计量事件。差异先按 case 和请求序号定位，再核对权限、历史截断、默认分支和重试路径。
 - 同时重跑决策回放与 CHAT-08 连续会话测试。R3 对合并后的 CHAT-08 要求零差异。实际宿主协议、外部服务和账单按 R-05、R-06、Q01～03 另验。
 
+### TOOL-02 成本与发现回放
+
+用同一版[场景](../tests/s2scenarios.py)、[回放器](../tests/replay_tool_cost.py)及[合并脚本](../tests/compare_tool_cost.py)比较两个部署树。基线取 `5281002`，候选取本次审查头。各树放在独立目录下的 astrbot_plugin_fiyu_core。不要把两份插件父目录同时放进搜索路径。Windows 从候选插件父目录运行，`$before` 和 `$after` 指向各自的插件父目录。使用上文相同 SDK 和隔离环境。
+
+```powershell
+$tests = Join-Path $after 'astrbot_plugin_fiyu_core/tests'
+$env:PYTHONUTF8 = '1'
+$env:PYTHONHASHSEED = '31405'
+$out = (New-Item -ItemType Directory -Path ([guid]::NewGuid().ToString())).FullName
+foreach ($run in 'old1','new1','new2','old2','old3','new3') {
+    $root = if ($run.StartsWith('old')) { $before } else { $after }
+    $env:PYTHONPATH = "$tests/offline;$root;$tests"
+    $env:TEMP = $env:TMP = $env:TMPDIR = (New-Item -ItemType Directory "$out/$run").FullName
+    $env:ASTRBOT_ROOT = "$env:TEMP/astrbot"
+    python -P -B "$tests/replay_tool_cost.py" > "$out/$run.csv" 2> "$out/$run.err"
+    if ($LASTEXITCODE -or !(Select-String -Quiet -Path "$out/$run.err" -Pattern '^offline audit mock=0 loopback=\d+ blocked=0$')) { throw $run }
+}
+python -P -B "$tests/compare_tool_cost.py" $out "$out/old1.csv" "$out/old2.csv" "$out/old3.csv" --after "$out/new1.csv" "$out/new2.csv" "$out/new3.csv"
+```
+
+- requests.csv 按版本、场景、请求序号列出授权后实际送给 FakeHost 的规格。scenarios.csv 对同场景求和，first_tools 只看首个主请求。request=0 为预算拒绝，无模型输入。整轮执行数、展开数、模拟出站、网页缓存及耗时仅在首行登记。executed 统计通过 Router 校验并进入 _call 的调用，含专用预查。expanded 统计成功发现事件。mock_http 在 WebTransport.request 计数，含超时和回退。cache_miss 按未命中的逻辑读页或搜索计数，未调用为零。缓存预热不计入追问，跨域、跨会话、屏蔽及预算另验 R-05、R-06。
+- 输入按字段独立估算。每个 U+2E80～U+9FFF 码位权重 2，其他码位合计除 3 向上取整，沿用 util.conservative_tokens 的权重，不给各字段重复加预留常数。system 从 CHAT_RULES 开始含系统行为和领域规则。persona 包含此前的人格、额外约束、示例和行为数据。history 含原 chat 中的当前消息，question 另计重复的目标字段。memory 含关系、事实、表达和研究。tools 含参数 Schema，results 含视觉、预取和多轮结果。其余为 fixed。以紧凑 JSON 逐字段计，协议包装有误差。repeat_subset 仅计同轮中同名且整段完全相同的字段，已含在输入中。output_est 基于脚本回复及工具调用对象。reserve_attempt 为 Gateway 给 _reserve 的数值，含输出余量和拒绝尝试。供应商 Token、前缀缓存和实付金额均未知。
+- 测量范围为 _model_reply 入口到首个模拟文本应答、方法返回。计时取三次中位数，任何非时间字段不一致即失败。固定目标、历史及模拟数据，真实运行 Prompt、发现、参数校验、查询、网页缓存和请求组装。跳过接话及真实视觉、知识、记忆、Dota 后端，生成、用量和预留结果均为桩。测试不衡量自然语言正确率、视觉模型费用、QQ 首条或 SDK 最终序列化字节。安全隔离以原始 discover 和网络审计为准。
+- 对照 Q01 的 gpu、steam、reddit、video、opus、pin 和[第三轮](archive/releases/RELEASE-0.3.14.md)的 build、farm、patch、versus、source。各题独立注入前文或缓存，属于等价场景。pin 在视频后插入图文，cached、incomplete、conflict 分别检查域名、缺项和多个候选。含协议的 URL 可能在正文被替换为占位符，须核实域名和候选上下文是否真的可见。不能仅据命中判定答案正确。
+- 对照 [成本特征](../tests/test_tool_cost.py)和[路由专项](../tests/test_tool_routing.py)。普通聊天只见发现入口，无额外模型或 HTTP。未授权、记忆、纯图片与禁网时检查预取、规格、可展开枚举和执行四层。检查错误类别、重复、取消、预算、超时和授权收窄。原 REF-05 快照保留全工具模式，另用本回放核对按需路径。
+
+#### TOOL-02 外查准入与禁网
+
+在上述离线环境中使用相同的候选测试目录和三个隔离插件父目录。先分别跑 [来源探针](../tests/replay_source_limits.py) 和 [专项](../tests/test_source_limits.py)。探针只改变合成输入，不把新题加入原始成本集合。Windows 示例沿用本节的 $tests 和 $out，$root 每次只指向一棵待验证树，$tag 取唯一标签。为每个解释器另设独立的临时目录和 ASTRBOT_ROOT。
+
+```powershell
+$env:PYTHONPATH = "$tests/offline;$root;$tests"
+python -P -B "$tests/replay_source_limits.py" > "$out/$tag.jsonl" 2> "$out/$tag.err"
+if ($LASTEXITCODE) { throw $tag }
+python -P -B "$tests/test_source_limits.py" 2> "$out/$tag-tests.err"
+if ($LASTEXITCODE) { throw $tag }
+```
+
+- 对照原始 46 题时分别对每树的三次记录调用 compare_tool_cost.load 及 by_case，按 case 连接。检查每树的非时间字段稳定，普通聊天只留发现入口，不为准入增加往返。新探针另按 case 比较 http 中的供应商、操作、完整合成查询词或网址与辅助次数。trace.prefer_dota 缺失表示未进入普通 prepare。
+- 新专项覆盖上下文开关、强制查询信号、伪造调用、扩展、失败回退、空记忆、补充轮、撤权与取消。私人及禁网问题要求传输与网页辅助均为空。明确混合查询只接受可独立核对的目标，逐个检查回退参数。合成标记不得进入查询辅助或网页传输。仅有工具列表或最终回答不足以证明无外发。
+- 保留原始失败输出。反向运行旧实现预期触发断言，按样本分析，不能作为候选通过证据。逐进程核对 offline audit 和未关闭资源告警，回环数含事件循环自唤醒。视频基础字段与置顶评论分别按配置中的基础和深度路线核对。
+
+#### TOOL-02 独立表达和参数来源
+
+在修改生产代码前固定 [已知与未见两组预期](../tests/replay_admission.py)。使用同一测试目录，依次将上节 $root 指向各自独立的旧树和候选树，每个进程重建临时目录、ASTRBOT_ROOT 和离线审计环境。
+
+```powershell
+$env:PYTHONPATH = "$tests/offline;$root;$tests"
+python -P -B "$tests/replay_admission.py" > "$out/$tag-admission.jsonl" 2> "$out/$tag-admission.err"
+if ($LASTEXITCODE) { throw $tag }
+python -P -B "$tests/test_admission.py" 2> "$out/$tag-admission-tests.err"
+if ($LASTEXITCODE) { throw $tag }
+```
+
+- 探针本身输出观测值，退出零不能替代断言。分开汇总 known 与 unseen 的 ok、exposed、http 和 aux，核对所有 provider、operation、参数、回退顺序、helper_inputs、offered、discoverable、executed 与 expanded。随机标记先检查再替换成占位符。普通网页桩缺项应按配置使用同一 URL 连续读页，视频基础信息走专用读取。
+- [定向回归](../tests/test_admission.py) 同时检查短片段、空格、标点、改写、截断、历史字段、混合顺序、同用户撤权和换人、重排、超时、取消、缓存时效、工具开关、预算、信号与领域工具。发出一次后撤权，后续请求应为零，首次调用仍计入传输。重跑原来源、成本、发现、主模型请求和多人领域追问用例。单独核对合成授权边界和实际出站，普通回复模型看到本地上下文不等于搜索外发。
+
 ### REF-06 接入与合批边界
 
 从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_v0314_ingress.py' -v`。将同一份[接入特征测试](../tests/test_v0314_ingress.py)用于前后两版，保留真实临时 SQLite、on_event、worker 和 _run_batch。在 _handle_batch 处记录取批结果，目标选择与模型调用另用决策回放及 TEST-01 核对。

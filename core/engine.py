@@ -58,7 +58,7 @@ from .media_scheduler import MediaScheduler
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .web import WebService, WebTurn
-from .web_query import QueryService, dota_lookup
+from .web_query import QueryService, bind_sources, dota_lookup, route_sources
 from .util import (
     clean,
     day_key,
@@ -752,13 +752,20 @@ class Engine:
             "media_pending_request": pending_task.request if pending_task else "",
         }
 
+    @staticmethod
+    def _source_turn(state, batch, target):
+        inherited = next((p.info["_web_turn"] for p in batch if p.replan_depth
+                          and p.row["uid"] == target.row["uid"] and "_web_turn" in p.info), None)
+        turn = target.info.setdefault("_web_turn", inherited or WebTurn())
+        bind_sources(turn, batch, target)
+        if state.turn:
+            state.turn.web_turn = turn
+
     def _bind_reply_web(
         self, turn_meta, meta, cfg, state, target, share_index, recent_bot, cooldown, *, allow_notice,
     ):
         """Share cancellation, link provenance and a deferred notice across web calls."""
-        turn_meta["_web_turn"] = target.info.setdefault("_web_turn", WebTurn())
-        if state.turn:
-            state.turn.web_turn = turn_meta["_web_turn"]
+        turn_meta["_web_turn"] = target.info["_web_turn"]
         turn_meta["_web_live"] = lambda: self.running and not interrupted(state)
         turn_meta["_web_stop_event"] = state.turn.event if state.turn else None
         turn_meta["shared_links"] = [s["url"] for s in share_index]
@@ -804,16 +811,39 @@ class Engine:
         specs = self.tools.specs(turn_meta, cfg, explicit)
         aliases = self.dota.aliases if cfg["dota"]["enabled"] else {}
         plan = ToolPlan(specs, cfg, focus.topic, focus.text, focus.scene, direct, aliases)
-        if share_index and "web" in plan.available:
+        visual = not image_irrelevant(focus.text) and (
+            any(p.row["image_count"] for p in batch) or wants_ocr(batch)
+            or bool(request_data.get("image_descriptions"))
+        )
+        web_turn = target.info["_web_turn"]
+        turn_meta.setdefault("_web_turn", web_turn)
+        turn_meta.setdefault("_web_live", lambda: self.running and not interrupted(state))
+        can_query = "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn)
+        prefetch = route_sources(
+            plan, focus.text, visual=visual, shares=share_index,
+            signal=target.info.get("query_signal", "none"), explicit=explicit, turn=web_turn,
+        )
+        if target.replan_depth and "web" in plan.available and turn_meta["_web_turn"].attempts:
             plan.selected.add("web")
-        if "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn):
-            query_evidence = await self.web_query.prepare(
-                turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"],
-                target.info.get("query_signal", "none"), focus.requested,
-                prefer_dota=bool({"dota_stats", "dota_info"} & plan.selected),
-            )
+        if turn_meta["available_image_assets"] and "vision_read" in plan.available:
+            plan.selected.add("vision_read")
+        if can_query and web_turn:
+            args = turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"]
+            query_evidence = None
+            if web_turn.offline:
+                if focus.requested and not web_turn.private_context:
+                    query_evidence = await self.web_query.cached(*args)
+            elif web_turn.private_context:
+                if focus.requested:
+                    query_evidence = await self.web_query.isolated(*args)
+            elif prefetch and "web" in plan.available:
+                query_evidence = await self.web_query.prepare(
+                    *args, target.info.get("query_signal", "none"), focus.requested,
+                    prefer_dota=bool({"dota_stats", "dota_info"} & plan.selected),
+                )
             if query_evidence:
-                plan.selected.add("web")
+                if "web" in plan.available:
+                    plan.selected.add("web")
                 for source in [query_evidence.get("page") or {}, *query_evidence.get("results", [])[:3]]:
                     url = source.get("url")
                     if url and url in turn_meta["_web_turn"].links:
@@ -835,7 +865,7 @@ class Engine:
                 plan.restrict([spec for spec in plan.specs if spec["name"] != name])
         if interrupted(state):
             return None
-        if "media" in plan.available and (intent.kind or direct and any(s["name"] == "plan_media" for s in specs)):
+        if "media" in plan.available and intent.kind:
             plan.selected.add("media")
         self.log.emit(
             "TOOL", "reply_route", scope=turn_meta["scope"], status=focus.intent, direct=direct,
@@ -865,6 +895,7 @@ class Engine:
     async def _model_reply(self, meta, cfg, state, batch, target, rows, people, direct=True,
                            *, media_observations=None, allow_media_actions=True):
         sticker_turn = sticker_requested(target.row["text"])
+        self._source_turn(state, batch, target)
         focus = reply_context.select_focus(batch, target, rows, direct)
         target.scene, target.detail = focus.scene, focus.detail
         social = cfg["social"]
@@ -1194,6 +1225,8 @@ class Engine:
         return False
 
     async def _respond(self,meta,state,batch,target,cfg,rows,people,direct):
+        # Attach live state only to an actual response, before any supplement can interrupt it.
+        self._source_turn(state, batch, target)
         scope=meta["scope"]
         if target.info["poke"] and cfg["decision"]["poke_reply_text"].strip():
             await self._send(
