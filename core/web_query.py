@@ -39,7 +39,7 @@ class Lookup:
 PERSONAL = re.compile(
     r"(?:(?<![帮给替为])我(?:们|俩)?|咱(?:们|俩)?|咱家|你我|群里|群内|私聊|跟你|和你|向你|"
     r"昨天|昨日|前天|上周|上个月|之前|刚才|曾经|前几天|那天)"
-    r".{0,16}?(?:讨论|商量|聊(?:天|过|的|到|起)?|谈过|谈到|提到|说过|说的|讲过|"
+    r".{0,16}?(?:讨论|商量|聊(?:天|过|的|到|起)?|谈过|谈到|提到|说过|说的(?!是)|讲过|"
     r"告[诉知]|透露|交代|提过|约好|约了|约定|决定|定下|安排的|一起|发给|给你发|分享给你|"
     r"(?:取|起|定|改).{0,6}名|叫[做啥什]|命名|给.{0,12}起的|给.{0,12}取的)|"
     r"(?:我的|我家|我司|我们(?:的|公司|组|团队)|咱们的|我自己|私人|私下|内部|本群|群聊|私聊)|"
@@ -47,6 +47,12 @@ PERSONAL = re.compile(
     r"(?:之前|昨晚|上周|刚才|曾经|当时|此前).{0,12}(?:给.{1,10}(?:起|取)的|留给|交给|告诉|发过|定的名字)|"
     r"\b(?:my|our|we (?:discussed|agreed)|i told you)\b", re.I)
 RECALL = re.compile(r"记忆|记得|回忆|约定|说过|聊天记录|历史消息")
+
+
+def private_data(text):
+    # A group mention bars forwarding that text to search. It need not
+    # disable a structured Dota lookup that carries no addressing text.
+    return bool(PRIVATE.search(text.replace("@", "")) or unsafe_secret(text))
 
 
 def private_question(text, reference=False):
@@ -66,8 +72,8 @@ def bind_sources(turn, batch, target):
             continue
         text = item.row["text"]
         turn.offline |= local_request(text)
-        if (PERSONAL.search(text) or RECALL.search(text) or PRIVATE.search(text)
-                or unsafe_secret(text) or item.row["explicit"]):
+        if (PERSONAL.search(text) or RECALL.search(text) or private_data(text)
+                or item.row.get("explicit")):
             turn.private_context = True
 
 
@@ -131,8 +137,7 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
     offline = local_request(text) or bool(turn and turn.offline)
     if turn:
         turn.offline = offline
-    sensitive = PRIVATE.search(text) or unsafe_secret(text)
-    if memory or sensitive:
+    if memory or private_data(text):
         if turn:
             turn.private_context = True
         plan.local_only()
@@ -143,7 +148,7 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
     if offline:
         plan.local_only()
         return False
-    if visual and not public:
+    if "@" in text or visual and not public:
         plan.restrict([s for s in plan.specs if s["name"] not in GROUPS["web"]])
     social = SOCIAL_QUESTION.search(text) and not (public or signal == "required" or LOOKUP.search(text))
     if not plan.enabled:
