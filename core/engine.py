@@ -1089,8 +1089,6 @@ class Engine:
         with active_turn(state, batch, target, cfg, self.log):
             if interrupted(state):
                 return
-            # A supplement can interrupt before the first model or web await.
-            self._source_turn(state, batch, target)
             await self._respond(meta, state, batch, target, cfg, rows, people, direct)
 
     async def _reply_from_observation(self, meta, state, target, item, observation, cfg, ordinary, interrupt):
@@ -1227,6 +1225,8 @@ class Engine:
         return False
 
     async def _respond(self,meta,state,batch,target,cfg,rows,people,direct):
+        # Attach live state only to an actual response, before any supplement can interrupt it.
+        self._source_turn(state, batch, target)
         scope=meta["scope"]
         if target.info["poke"] and cfg["decision"]["poke_reply_text"].strip():
             await self._send(
