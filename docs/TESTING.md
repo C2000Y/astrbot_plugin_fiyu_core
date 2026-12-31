@@ -265,6 +265,22 @@ python -P -B "$tests/compare_tool_cost.py" $out "$out/old1.csv" "$out/old2.csv" 
 - 对照 Q01 的 gpu、steam、reddit、video、opus、pin 和[第三轮](archive/releases/RELEASE-0.3.14.md)的 build、farm、patch、versus、source。各题独立注入前文或缓存，属于等价场景。pin 在视频后插入图文，cached、incomplete、conflict 分别检查域名、缺项和多个候选。含协议的 URL 可能在正文被替换为占位符，须核实域名和候选上下文是否真的可见。不能仅据命中判定答案正确。
 - 对照 [成本特征](../tests/test_tool_cost.py)和[路由专项](../tests/test_tool_routing.py)。普通聊天只见发现入口，无额外模型或 HTTP。未授权、记忆、纯图片与禁网时检查预取、规格、可展开枚举和执行四层。检查错误类别、重复、取消、预算、超时和授权收窄。原 REF-05 快照保留全工具模式，另用本回放核对按需路径。
 
+#### TOOL-02 外查准入与禁网
+
+在上述离线环境中使用相同的候选测试目录和三个隔离插件父目录。先分别跑 [来源探针](../tests/replay_source_limits.py) 和 [专项](../tests/test_source_limits.py)。探针只改变合成输入，不把新题加入原始成本集合。Windows 示例沿用本节的 $tests 和 $out，$root 每次只指向一棵待验证树，$tag 取唯一标签。为每个解释器另设独立的临时目录和 ASTRBOT_ROOT。
+
+```powershell
+$env:PYTHONPATH = "$tests/offline;$root;$tests"
+python -P -B "$tests/replay_source_limits.py" > "$out/$tag.jsonl" 2> "$out/$tag.err"
+if ($LASTEXITCODE) { throw $tag }
+python -P -B "$tests/test_source_limits.py" 2> "$out/$tag-tests.err"
+if ($LASTEXITCODE) { throw $tag }
+```
+
+- 对照原始 46 题时分别对每树的三次记录调用 compare_tool_cost.load 及 by_case，按 case 连接。检查每树的非时间字段稳定，普通聊天只留发现入口，不为准入增加往返。新探针另按 case 比较 http 中的供应商、操作、完整合成查询词或网址与辅助次数。trace.prefer_dota 缺失表示未进入普通 prepare。
+- 新专项覆盖上下文开关、强制查询信号、伪造调用、扩展、失败回退、空记忆、补充轮、撤权与取消。私人及禁网问题要求传输与网页辅助均为空。明确混合查询只接受可独立核对的目标，逐个检查回退参数。合成标记不得进入查询辅助或网页传输。仅有工具列表或最终回答不足以证明无外发。
+- 保留原始失败输出。反向运行旧实现预期触发断言，按样本分析，不能作为候选通过证据。逐进程核对 offline audit 和未关闭资源告警，回环数含事件循环自唤醒。视频基础字段与置顶评论分别按配置中的基础和深度路线核对。
+
 ### REF-06 接入与合批边界
 
 从插件父目录运行 `python -B -m unittest discover -s astrbot_plugin_fiyu_core/tests -p 'test_v0314_ingress.py' -v`。将同一份[接入特征测试](../tests/test_v0314_ingress.py)用于前后两版，保留真实临时 SQLite、on_event、worker 和 _run_batch。在 _handle_batch 处记录取批结果，目标选择与模型调用另用决策回放及 TEST-01 核对。
