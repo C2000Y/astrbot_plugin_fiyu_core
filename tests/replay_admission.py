@@ -75,7 +75,10 @@ def inspect_row(row, expected, marker):
     if expected:
         op = "read" if expected in (VIDEO, PUBLIC) else "search"
         provider = "bilibili" if expected == VIDEO else "tinyfish"
-        ok = http == [(provider, op, expected)]
+        sequence = [(provider, op, expected)]
+        if expected == PUBLIC:
+            sequence.append(("firecrawl", "read", PUBLIC))
+        ok = http == sequence
     else:
         ok = not http and not aux and "web" not in groups and not any(
             {"search_web", "read_web", "inspect_web_images"} & set(names) for names in offered)
