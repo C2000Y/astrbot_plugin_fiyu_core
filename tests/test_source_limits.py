@@ -44,6 +44,7 @@ class SourceLimits(unittest.IsolatedAsyncioTestCase):
         for text in PUBLIC_CASES:
             with self.subTest(text=text):
                 row = await self.run_case(text)
+                self.assertTrue(row["http"])
                 provider, op, value = row["http"][0]
                 if VIDEO in text:
                     self.assertEqual(row["http"], [("bilibili", "read", VIDEO)])
@@ -58,6 +59,11 @@ class SourceLimits(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(row["http"])
             if case == "incomplete":
                 self.assertEqual(row["http"][0][2], VIDEO)
+        row = await self.run_case("我之前分享给你的视频置顶评论是什么？", case="incomplete")
+        self.assertTrue(row["http"])
+        # A pinned comment uses the configured deep route, not video metadata.
+        self.assertEqual(row["http"][0], ("firecrawl", "read", VIDEO))
+        self.assertTrue(all(op == "read" and url == VIDEO for _, op, url in row["http"]))
         row = await self.run_case("查一下最新的 Dota 版本公告")
         self.assertIn("query_dota_patch", {t["name"] for t in row["requests"][0]["tools"]})
 
@@ -159,6 +165,44 @@ class SourceLimits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["http"], [("tinyfish", "search", "最近显卡新闻")])
         self.assertFalse(row["auxiliary"])
         self.assertNotIn("public_evidence", json.loads(row["requests"][0]["prompt"]))
+
+    async def test_turn_scope_and_replan(self):
+        shared = WebTurn(attempts=1)
+
+        def same_turn(engine, cfg, state, batch):
+            batch[-1].replan_depth = 1
+            batch[-1].info["_web_turn"] = shared
+
+        self.closed(await self.run_case(OFFLINE[0], configure=same_turn))
+        self.closed(await self.run_case(PUBLIC_CASES[0], configure=same_turn, signal="required"))
+        row = await self.run_case(PUBLIC_CASES[-1])
+        self.assertEqual(len(row["http"]), 1)
+
+        def another_speaker(engine, cfg, state, batch):
+            batch[0].row.update(text=OFFLINE[0], uid="bob", ref="bob")
+            batch[0].replan_depth = 1
+            batch[0].info["_web_turn"] = shared
+
+        row = await self.run_case(PUBLIC_CASES[0], configure=another_speaker)
+        self.assertEqual(row["http"], [("tinyfish", "search", "最近显卡新闻")])
+
+    async def test_dynamic_web_and_failed_fallback(self):
+        def expand(step, req):
+            if step == 1:
+                return call("open_tools", "groups", ["web"], step)
+            if step == 2:
+                return call("search_web", "query", "公开展会新闻", step)
+
+        row = await self.run_case("请进一步介绍一下好吗", script=expand)
+        self.assertEqual(row["http"], [("tinyfish", "search", "公开展会新闻")])
+        self.assertEqual(row["expansions"], 1)
+        row = await self.run_case(MIXED[1], case="timeout", script=force_web)
+        self.assertGreater(len(row["http"]), 1)
+        self.assertFalse(row["auxiliary"])
+        for provider, operation, value in row["http"]:
+            self.assertIn(provider, ("tinyfish", "firecrawl"))
+            self.assertEqual((operation, value), ("search", "显卡新闻"))
+        self.closed(await self.run_case(OFFLINE[0], case="timeout", script=force_web))
 
     async def test_cancel_after_expand(self):
         def setup(engine, cfg, state, batch):

@@ -815,7 +815,9 @@ class Engine:
             any(p.row["image_count"] for p in batch) or wants_ocr(batch)
             or bool(request_data.get("image_descriptions"))
         )
-        web_turn = turn_meta.get("_web_turn")
+        web_turn = target.info["_web_turn"]
+        turn_meta.setdefault("_web_turn", web_turn)
+        turn_meta.setdefault("_web_live", lambda: self.running and not interrupted(state))
         can_query = "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn)
         prefetch = route_sources(
             plan, focus.text, visual=visual, shares=share_index,
@@ -825,20 +827,23 @@ class Engine:
             plan.selected.add("web")
         if turn_meta["available_image_assets"] and "vision_read" in plan.available:
             plan.selected.add("vision_read")
-        if can_query and web_turn and web_turn.private_context and focus.requested:
-            isolated = await self.web_query.isolated(
-                turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"])
-            if isolated:
-                request_data["public_evidence"] = isolated
-                request_data["web_notice"] = reply_prompt.EVIDENCE_NOTICE
-        if can_query and prefetch and "web" in plan.available:
-            query_evidence = await self.web_query.prepare(
-                turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"],
-                target.info.get("query_signal", "none"), focus.requested,
-                prefer_dota=bool({"dota_stats", "dota_info"} & plan.selected),
-            )
+        if can_query and web_turn:
+            args = turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"]
+            query_evidence = None
+            if web_turn.offline:
+                if focus.requested and not web_turn.private_context:
+                    query_evidence = await self.web_query.cached(*args)
+            elif web_turn.private_context:
+                if focus.requested:
+                    query_evidence = await self.web_query.isolated(*args)
+            elif prefetch and "web" in plan.available:
+                query_evidence = await self.web_query.prepare(
+                    *args, target.info.get("query_signal", "none"), focus.requested,
+                    prefer_dota=bool({"dota_stats", "dota_info"} & plan.selected),
+                )
             if query_evidence:
-                plan.selected.add("web")
+                if "web" in plan.available:
+                    plan.selected.add("web")
                 for source in [query_evidence.get("page") or {}, *query_evidence.get("results", [])[:3]]:
                     url = source.get("url")
                     if url and url in turn_meta["_web_turn"].links:

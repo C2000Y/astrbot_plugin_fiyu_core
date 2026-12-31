@@ -11,7 +11,7 @@ from .util import conservative_tokens, contains_dsml, dump, json_value, unsafe_s
 from .web_content import fit_web_payload, kind_for, links_from_text
 
 
-READ = re.compile(r"看[看下]|看一下|读[读下]|讲(?:了)?什么|介绍|总结|简介|封面|评论|弹幕|画面|图里|正文|置顶|分析")
+READ = re.compile(r"看[看下]|看一下|读[读下]|讲(?:了)?什么|介绍|总结|简介|标题|作者|封面|评论|弹幕|画面|图里|正文|置顶|分析")
 LOOKUP = re.compile(r"搜(?:一下|下|索)?|查(?:一下|下|找|询|证)?|找一[篇条个]|核实|帮我找")
 REDDIT = re.compile(r"\breddit\b|红迪", re.I)
 FRESH = re.compile(r"最近|最新|今天|本周|刚发布|新发布|近期|过去\s*\d+\s*天")
@@ -41,9 +41,10 @@ PERSONAL = re.compile(
     r"昨天|昨日|前天|上周|上个月|之前|刚才|曾经|前几天|那天)"
     r".{0,16}?(?:讨论|商量|聊(?:天|过|的|到|起)?|谈过|谈到|提到|说过|说的|讲过|"
     r"告[诉知]|透露|交代|提过|约好|约了|约定|决定|定下|安排的|一起|发给|给你发|分享给你|"
-    r"取.{0,6}名|起.{0,6}名|叫[做啥什]|命名|给.{0,12}起的|给.{0,12}取的)|"
+    r"(?:取|起|定|改).{0,6}名|叫[做啥什]|命名|给.{0,12}起的|给.{0,12}取的)|"
     r"(?:我的|我家|我司|我们(?:的|公司|组|团队)|咱们的|我自己|私人|私下|内部|本群|群聊|私聊)|"
     r"(?:给你|跟你|和你|对你|向你)(?:说|讲|提|聊|谈|发)|"
+    r"(?:之前|昨晚|上周|刚才|曾经|当时|此前).{0,12}(?:给.{1,10}(?:起|取)的|留给|交给|告诉|发过|定的名字)|"
     r"\b(?:my|our|we (?:discussed|agreed)|i told you)\b", re.I)
 RECALL = re.compile(r"记忆|记得|回忆|约定|说过|聊天记录|历史消息")
 
@@ -64,6 +65,7 @@ def bind_sources(turn, batch, target):
         if item.row["uid"] != target.row["uid"]:
             continue
         text = item.row["text"]
+        turn.offline |= local_request(text)
         if (PERSONAL.search(text) or RECALL.search(text) or PRIVATE.search(text)
                 or unsafe_secret(text) or item.row["explicit"]):
             turn.private_context = True
@@ -71,7 +73,7 @@ def bind_sources(turn, batch, target):
 
 def model_query_allowed(query, context):
     """Don't copy fragments of private prompt fields into a model follow-up."""
-    if not safe_query(query):
+    if not safe_query(query) or local_request(query):
         return False
     current = context.get("target_text", "").casefold()
     value = query.casefold()
@@ -85,12 +87,29 @@ def model_query_allowed(query, context):
                    for i in range(len(value) - size + 1))
 
 
+# Match a prohibition + optional means/modifier + network action, or an
+# exclusive local source. Whitespace is insignificant, including mixed scripts.
 NO_NETWORK = re.compile(
-    r"(?:不(?:要|用|必|许|准|能|需|允许|可以)?|别|禁止|无需|勿|切勿|避免)"
-    r"(?:再|去|进行|使用|访问|通过|调用|做|主动|任何|从|向|到|在|用)*"
-    r"(?:联[网網]|连网|上网|外网|网络|网页|外部|在线|搜|查网)|"
-    r"仅(?:限|用)?本地|只(?:用|看|查|根据|依据)本地|离线(?:回答|作答|查询)|"
-    r"\b(?:offline only|(?:do not|don't|no|without) (?:use (?:the )?)?(?:web|internet|brows\w*|search\w*))\b", re.I)
+    r"(?:不(?:需要|允许|可以|想|要|用|必|许|准|能|需|得)?|别|禁止|无需|勿|切勿|避免|杜绝)"
+    r"(?:再|去|进行|使用|访问|通过|调用|做|主动|任何|形式的?|方式的?|对外|从|向|到|在|用|开|启用|借助|连接|[，,:：、])*"
+    r"(?:联[网網]|连网|上网|外网|网上|网络|网页|网站|外部|在线|搜|查网|web|internet|online|search|browse)|"
+    r"(?:仅|只)(?:限|允许|需|能|可|用|看|查|根据|依据|基于|凭|使用|参考|依靠|利用|从|你|的)*"
+    r"(?:本地|缓存|离线|(?:现有|已有|已知|自身|当前|原有)(?:的)?(?:知识|信息|资料|内容|上下文|缓存|记忆))|"
+    r"离线(?:回答|作答|查询)|"
+    r"(?<![a-z])(?:offlineonly|(?:donot|don['’]t|no|without)(?:use|using|go|access|accessing)?"
+    r"(?:the)?(?:web|internet|network|online|brows[a-z]*|search[a-z]*))(?![a-z])", re.I)
+MENTION = re.compile(r"^(?:是(?:什么|啥)意思|的(?:含义|意思|定义|概念)|(?:也|就)?(?:可以|能|可)玩|的游戏)")
+
+
+def local_request(text):
+    compact = re.sub(r"\s+", "", text)
+    for match in NO_NETWORK.finditer(compact):
+        # An object of a search can describe offline functionality.
+        if not MENTION.match(compact[match.end():]):
+            return True
+    return False
+
+
 PUBLIC_REQUEST = re.compile(
     r"联网|上网|网上|网页|网络搜索|外部(?:查证|搜索|核实)|公开来源|搜(?:索|一下|下)|查证|核实|数据来源|出处", re.I)
 EXTERNAL_VISUAL = re.compile(
@@ -109,7 +128,9 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
         # A request to verify a detail on the image is still a local inspection.
         public = False
     memory = explicit or private_question(text, reference) or bool(turn and turn.private_context)
-    offline = NO_NETWORK.search(re.sub(r"\s+", "", text)) or NO_NETWORK.search(text)
+    offline = local_request(text) or bool(turn and turn.offline)
+    if turn:
+        turn.offline = offline
     sensitive = PRIVATE.search(text) or unsafe_secret(text)
     if memory or sensitive:
         if turn:
@@ -119,13 +140,11 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
             plan.selected.add("memory")
         return False
     local = "knowledge" in plan.selected and not public and (TECH.search(text) or "知识库" in text)
-    if offline or (visual and not public):
-        blocked = set(GROUPS["web"])
-        if offline:
-            # Only the lane sample is guaranteed not to refresh remotely.
-            blocked.update(GROUPS["dota_info"] | GROUPS["dota_stats"])
-            blocked.discard("query_dota_lane_sample")
-        plan.restrict([s for s in plan.specs if s["name"] not in blocked])
+    if offline:
+        plan.local_only()
+        return False
+    if visual and not public:
+        plan.restrict([s for s in plan.specs if s["name"] not in GROUPS["web"]])
     social = SOCIAL_QUESTION.search(text) and not (public or signal == "required" or LOOKUP.search(text))
     if not plan.enabled:
         return not social
@@ -247,21 +266,44 @@ class QueryService:
             self.log.emit("WEB","query_helper_unavailable","DEBUG",scope=meta["scope"],exception=type(exc).__name__)
             return {}
 
+    async def cached(self, meta, cfg, event, text, shares, seq):
+        """Read a known local match only. A miss cannot trigger planning or fallback."""
+        stripped = NO_NETWORK.sub("", text).strip(" ，。！？：,;!?:")
+        lookup = rule_lookup(stripped, shares, seq, True, "none", False)
+        if not lookup:
+            return None
+        local = dict(meta, _cache_only=True)
+        async with self.web.query(local) as state:
+            if lookup.operation == "read":
+                result = await self.web.read(local, cfg, lookup.value, lookup.mode)
+            else:
+                result = await self.web.search(local, cfg, event, lookup.value, lookup.site)
+            if (result.get("page") or result.get("results")) and await self.web.authorized(local):
+                limits = state.limits or cfg["web"]["query_limits"]["quick"]
+                return evidence(result, limits["evidence_tokens"])
+
     async def isolated(self, meta, cfg, event, text, shares, seq):
         """One independently specified public object, never a whole mixed prompt."""
-        parts = re.split(r"[。！？；，,;\n]", text)
-        if len(parts) < 2 or unsafe_secret(text) or PRIVATE.search(text) or NO_NETWORK.search(text):
+        parts = re.split(r"[。！？；，,;\n]", text.rstrip("。！？?!；; \n"))
+        if unsafe_secret(text) or PRIVATE.search(text) or local_request(text):
             return None
         part = parts[-1].strip()
-        if private_question(part):
+        # A known share plus a public field is a read, never a search for
+        # the words of a personal reference.
+        historical = (REFERENCE.search(part) and re.search(r"视频|图文|链接|网页", part)
+                      and re.search(r"作者|简介|标题|置顶|评论|正文", part)
+                      and not links_from_text(part))
+        if not historical and (len(parts) < 2 or private_question(part)):
             return None
         match = re.fullmatch(
             r"(?:另外|另请|同时|再|并|然后)?(?:请|帮我)?(?:联网|上网|在网上|从公开资料)"
             r"(?:查证|查询|查|搜索|搜)(?:一下|下)?[：:]?\s*[「“\"]([^「」“”\"]{2,80})[」”\"]", part)
-        lookup = rule_lookup(part, [s for s in shares if s["message"] == seq], seq, True, "none", False)
-        if match and safe_query(match[1]) and match[1] not in text[:-len(part)]:
+        candidates = shares if historical else [s for s in shares if s["message"] == seq]
+        lookup = rule_lookup(part, candidates, seq, True, "none", False)
+        prefix = text[:text.rfind(part)]
+        if match and model_query_allowed(match[1], {"chat": prefix}):
             lookup = Lookup("search", match[1])
-        elif not (lookup and lookup.operation == "read" and links_from_text(part)):
+        elif not (lookup and lookup.operation == "read" and (historical or links_from_text(part))):
             return None
         safe_meta = dict(meta, _isolated_lookup=True)
         async with self.web.query(safe_meta) as state:

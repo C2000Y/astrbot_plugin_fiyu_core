@@ -9,6 +9,7 @@ from .dota_details import EFFECTS, fit_knowledge_payload
 from .dota_query import RANK_METRICS, TREND_METRICS
 from .diagnostics import traced_call
 from .memory import fit_recall_payload, normalize_proposals
+from .routing import GROUPS
 from .chat_history import ChatHistory
 from .vision import image_irrelevant
 from .opendota_quota import request_scope
@@ -586,6 +587,17 @@ class ToolRouter:
         try:
             # No arbitrary functions, filesystem paths or network endpoints are accepted from the model.
             async def invoke():
+                # The person check and task scheduling both yield before dispatch.
+                if name in GROUPS["web"] | GROUPS["dota_info"] | GROUPS["dota_stats"]:
+                    current_cfg = self.config.snapshot()
+                    active = meta.get("_web_live")
+                    source = meta.get("_web_turn")
+                    if (active and not active() or not allowed(meta, current_cfg)
+                            or current_cfg["access"]["mode"] != "active"
+                            or source and (source.offline or source.private_context)
+                            and name != "query_dota_lane_sample"
+                            or not any(s["name"] == name for s in self.specs(meta, current_cfg))):
+                        return {"error": "本轮不允许该查询"}
                 with request_scope(live["dota"]["query_request_limit"]):
                     return await self._call(name, args, meta, live, event, current, batch)
             data = await asyncio.wait_for(

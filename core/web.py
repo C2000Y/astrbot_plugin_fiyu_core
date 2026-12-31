@@ -570,6 +570,7 @@ class WebLedger:
 @dataclass
 class WebTurn:
     private_context: bool = False
+    offline: bool = False
     attempts:int=0
     started:float=0
     ack_sent:bool=False
@@ -621,6 +622,8 @@ class WebService:
 
     def _active(self, meta):
         state = meta.get("_web_turn")
+        if state and state.offline and not meta.get("_cache_only"):
+            return False
         if state and state.private_context and not meta.get("_isolated_lookup"):
             return False
         callback=meta.get("_web_live")
@@ -741,6 +744,8 @@ class WebService:
 
     @traced_call
     async def _attempt(self,provider,operation,value,key,meta,state,cfg,*,event=None,scene=None):
+        if state.offline or meta.get("_cache_only"):
+            return None, "access_changed"
         # Live source and quota settings are checked again before every fallback.
         live=self.config.snapshot()
         settings=live["web"]
@@ -888,6 +893,8 @@ class WebService:
             state.links.update(cached.get("links",[]))
             self.log.emit("WEB","cache_hit",scope=meta["scope"],task="search",source="session")
             return cached
+        if state.offline:
+            return {"results": []}
         if state.searches>=state.limits.get("searches",12):
             return {"error":"本轮搜索上限已到","results":[]}
         state.searches+=1
@@ -1021,6 +1028,8 @@ class WebService:
             if cached:
                 self.log.emit("WEB", "cache_hit", scope=meta["scope"], task="redirect", source="session")
                 url=cached["url"]
+            elif state.offline:
+                return {}
             else:
                 visited={url}
                 for _ in range(2):
@@ -1057,6 +1066,8 @@ class WebService:
             self._expose_images(cached,state)
             self.log.emit("WEB","cache_hit",scope=meta["scope"],task="read",source="session",mode=mode)
             return cached
+        if state.offline:
+            return {}
         if state.reads>=state.limits.get("reads",12):
             return {"error":"本轮页面读取上限已到","source_url":source}
         state.reads+=1
