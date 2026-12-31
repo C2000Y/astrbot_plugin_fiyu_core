@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from .routing import DOTA, GROUPS, MEMORY, SOCIAL_QUESTION, TECH
 from .util import conservative_tokens, contains_dsml, dump, json_value, unsafe_secret
 from .web_admission import (
-    ACTION, TITLE, clauses, generic_request, normalized, public_object, terms, unresolved,
+    ACTION, SECTION, clauses, generic_request, named_object, normalized, patch_reference,
+    public_object, unresolved,
 )
 from .web_content import fit_web_payload, kind_for, links_from_text
 
@@ -58,7 +60,7 @@ def private_data(text):
 
 
 def private_question(text, reference=False):
-    if TITLE.fullmatch(public_object(text)):
+    if named_object(text):
         return False
     return bool(PERSONAL.search(text) or RECALL.search(text)
                 or not reference and MEMORY.search(text))
@@ -84,54 +86,73 @@ def bind_sources(turn, batch, target):
 def model_query_allowed(query: str, context: dict) -> bool:
     """Bind a follow-up to a complete current object, never an arbitrary substring."""
     current = context.get("target_text", "")
-    if not current or not safe_query(query) or local_request(query) or local_request(current):
+    if (not current or not safe_query(query) or local_request(query) or local_request(current)
+            or private_data(current) or private_question(current) or links_from_text(current)):
         return False
+    patch = patch_reference(current)
+    if patch:
+        return query in (patch, "公开" + patch)
     subject = public_object(current)
     if subject:
         return query.strip() == subject
-    if private_question(current) or private_data(current) or links_from_text(current):
-        return False
-    # Short correction of a public patch lookup. No history text is needed.
-    patch = re.fullmatch(r"(?:等等[，,])?(?:我说的是)?([新旧]补丁)", terms(current))
-    if patch:
-        return query in (patch[1], "公开" + patch[1])
-
     # Discovery without a named subject supports only generic public catalog
     # requests. Reject fragments even across spacing and punctuation changes.
-    catalog = re.fullmatch(r"公开[\u3400-\u9fff]{2,4}(?:新闻|资讯)", query)
-    if not catalog or unresolved(current):
-        if not generic_request(current) or not re.fullmatch(
-                r"[\u3400-\u9fff]{2,10}(?:地图|补丁|百科)资料|[a-zA-Z]{3,15}(?: [a-zA-Z]{3,15}){2,4}", query):
-            return False
-    fields = ("chat", "related_memories", "bound_personal_facts", "participants",
-              "reviewed_speaker_profile", "style_examples", "image_descriptions",
-              "public_research_notes", "media_observations")
-    private = normalized(dump([context.get(k) for k in fields]))
+    if SECTION.fullmatch(query):
+        return not unresolved(current)
+    # A bare reference request has no user-supplied keywords. Retain the
+    # legacy single-message tool protocol only without contextual material.
+    fields = ("related_memories", "bound_personal_facts", "reviewed_speaker_profile",
+              "style_examples", "image_descriptions", "public_research_notes", "media_observations")
+    chat = context.get("chat")
+    if (not generic_request(current) or "资料" not in current or any(context.get(k) for k in fields)
+            or not isinstance(chat, list) or len(chat) != 1 or not isinstance(chat[0], dict)
+            or chat[0].get("text") != current
+            or not re.fullmatch(r"[\u3400-\u9fff]{2,10}(?:地图|补丁|百科)资料|"
+                                r"[a-zA-Z]{3,15}(?: [a-zA-Z]{3,15}){2,4}", query)):
+        return False
+
+    # Compare values separately. Joining JSON field names creates accidental
+    # matches with protocol words and with values from unrelated records.
+    def strings(data):
+        if isinstance(data, str):
+            yield normalized(data)
+        elif isinstance(data, (dict, list)):
+            for entry in data.values() if isinstance(data, dict) else data:
+                yield from strings(entry)
+
+    private = " ".join(strings(context.get("participants", [])))
     value = normalized(query)
-    return not any(value[i:i+3] in private for i in range(len(value) - 2))
+    return not any(value[i:i+2] in private for i in range(len(value) - 1))
 
 
-# Match a prohibition + optional means/modifier + network action, or an
-# exclusive local source. Whitespace is insignificant, including mixed scripts.
+# Keep word boundaries for English. Only collapse spacing between CJK
+# characters (and at a CJK/Latin boundary) for the Chinese grammar.
 NO_NETWORK = re.compile(
     r"(?:不(?:需要|允许|可以|想|要|用|必|许|准|能|需|得)?|别|禁止|无需|勿|切勿|避免|杜绝)"
-    r"(?:再|去|进行|使用|访问|通过|调用|做|主动|任何|形式的?|方式的?|对外|从|向|到|在|用|开|启用|借助|连接|[，,:：、])*"
-    r"(?:联[网網]|连网|上网|外网|网上|网络|网页|网站|外部|在线|搜|查网|web|internet|online|search|browse)|"
-    r"(?:仅|只)(?:限|允许|需|能|可|用|看|查|根据|依据|基于|凭|使用|参考|依靠|利用|从|你|的)*"
-    r"(?:本地|缓存|离线|(?:现有|已有|已知|自身|当前|原有)(?:的)?(?:知识|信息|资料|内容|上下文|缓存|记忆))|"
-    r"离线(?:回答|作答|查询)|"
-    r"(?<![a-z])(?:offlineonly|(?:donot|don['’]t|no|without)(?:use|using|go|access|accessing)?"
-    r"(?:the)?(?:web|internet|network|online|brows[a-z]*|search[a-z]*))(?![a-z])", re.I)
-MENTION = re.compile(r"^(?:是(?:什么|啥)意思|的(?:含义|意思|定义|概念)|(?:也|就)?(?:可以|能|可)玩|的游戏)")
+    r"(?:再|去|进行|使用|访问|通过|调用|做|主动|任何|形式的?|方式的?|对外|从|向|到|在|用|开|启用|"
+    r"借助|连接?|接入|查阅|参考|利用|借用|依赖|打开|检索|向外|[，,:：、])*"
+    r"(?:互联网|互联網|联[网網]|连网|上网|外网|网上|网络|网页|网站|外部|在线|搜|查网|web|internet|online|search|browse)|"
+    r"(?:仅|只)(?:限|允许|需|能|可|用|看|查|根据|依据|基于|凭|使用|参考|依靠|利用|从|你|自己|的|靠|结合|考虑)*"
+    r"(?:本地|缓存|离线|(?:现有|已有|已知|自身|当前|原有|本次|本|这次|这段|上文)?的?"
+    r"(?:知识|信息|资料|内容|上下文|对话|聊天|缓存|记忆))|离线(?:回答|作答|查询)", re.I)
+ENGLISH_LIMIT = re.compile(
+    r"(?<![a-z])(?:offline\s+only|(?:do\s+not|don['’]t|never|no|without|avoid|must\s+not)\s+"
+    r"(?:(?:use|using|go|going|access|accessing|connect(?:ing)?|to|the|any|external|on|via|consult|"
+    r"look\s+up|perform|run|a|an)\s+){0,8}"
+    r"(?:web|internet|network|online|brows[a-z]*|search[a-z]*|external\s+(?:sources|resources|tools))|"
+    r"(?:only\s+(?:use|rely on|refer to)|(?:use|using|from|with|based on)\s+only)\s+"
+    r"(?:(?:your|the|our|own|this|existing|current|internal|prior|local|provided)\s+){0,6}"
+    r"(?:knowledge|context|conversation|chat|data|sources|information|memory)|"
+    r"(?:local (?:sources|data)|existing knowledge|this chat|current context|your (?:own )?knowledge)\s+only)(?![a-z])", re.I)
+MENTION = re.compile(r'^[”」"]?(?:是(?:什么|啥)意思|的(?:含义|意思|定义|概念)|(?:也|就)?(?:可以|能|可)玩|的游戏)')
 
 
-def local_request(text):
-    compact = re.sub(r"\s+", "", text)
-    for match in NO_NETWORK.finditer(compact):
-        # An object of a search can describe offline functionality.
-        if not MENTION.match(compact[match.end():]):
-            return True
-    return False
+def local_request(text: str) -> bool:
+    value = unicodedata.normalize("NFKC", text)
+    if ENGLISH_LIMIT.search(" ".join(value.split())):
+        return True
+    compact = re.sub(r"(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])", "", value)
+    return any(not MENTION.match(compact[match.end():]) for match in NO_NETWORK.finditer(compact))
 
 
 PUBLIC_REQUEST = re.compile(
@@ -159,8 +180,8 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
     # contextual_tools=False. A separate request may still use isolated().
     uncertain = (not reference and not visual and not DOTA.search(text)
                  and not TECH.search(text) and unresolved(text)
-                 and not re.fullmatch(r"(?:我说的是)?[新旧]补丁", terms(text)))
-    if memory or private_data(text) or uncertain:
+                 and not patch_reference(text))
+    if memory or private_data(text) or (uncertain and not offline):
         if turn:
             turn.private_context = True
         plan.local_only()
@@ -171,7 +192,8 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
     if offline:
         plan.local_only()
         return False
-    if "@" in text or visual and not public:
+    if ("@" in text or visual and not public
+            or not reference and (DOTA.search(text) or TECH.search(text)) and unresolved(text)):
         plan.restrict([s for s in plan.specs if s["name"] not in GROUPS["web"]])
     social = SOCIAL_QUESTION.search(text) and not (public or signal == "required" or LOOKUP.search(text))
     if not plan.enabled:
@@ -262,7 +284,7 @@ def rule_lookup(text, shares, seq, requested, signal, prefer_dota):
             or prefer_dota and not REDDIT.search(text)):
         return None
     subject = public_object(text)
-    if subject and (requested or signal == "required"):
+    if subject and not patch_reference(text) and (requested or signal == "required"):
         follow = bool(COMMENTS.search(text) or READ.search(text) and REDDIT.search(text))
         return Lookup("search", subject, "comments" if COMMENTS.search(text) else "body",
                       "reddit" if REDDIT.search(text) else "auto", bool(FRESH.search(text)), follow)
@@ -293,7 +315,7 @@ class QueryService:
 
     async def cached(self, meta, cfg, event, text, shares, seq):
         """Read a known local match only. A miss cannot trigger planning or fallback."""
-        stripped = NO_NETWORK.sub("", text).strip(" ，。！？：,;!?:")
+        stripped = NO_NETWORK.sub("", ENGLISH_LIMIT.sub("", text)).strip(" ，。！？：,;!?:")
         lookup = rule_lookup(stripped, shares, seq, True, "none", False)
         if not lookup:
             return None
@@ -367,7 +389,7 @@ class QueryService:
                     "无需查询、信息不足或有个人/群聊/业务隐私时返回 needed=false。"
                     "不能扩写用户没有提供的对象，不输出 URL。site 可为 auto 或 reddit。")
                 keywords=choice.get("keywords")
-                if (choice.get("needed") is not True or not safe_query(keywords)
+                if ("资料" not in text or choice.get("needed") is not True or not safe_query(keywords)
                         or not re.fullmatch(r"公开[\u3400-\u9fff]{2,10}(?:资料|新闻|资讯)", keywords)):
                     self.log.emit("WEB", "query_no_plan", scope=meta["scope"], tier=tier, source=source,
                                   query_signal=signal)
