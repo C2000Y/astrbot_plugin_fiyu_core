@@ -58,7 +58,7 @@ from .media_scheduler import MediaScheduler
 from .vision import (RecentImage, VisionService, VisionTurn, needs_description,
                      recent_participant_images, related_images, wants_ocr, image_irrelevant)
 from .web import WebService, WebTurn
-from .web_query import QueryService, dota_lookup, route_sources
+from .web_query import QueryService, bind_sources, dota_lookup, route_sources
 from .util import (
     clean,
     day_key,
@@ -752,13 +752,20 @@ class Engine:
             "media_pending_request": pending_task.request if pending_task else "",
         }
 
+    @staticmethod
+    def _source_turn(state, batch, target):
+        inherited = next((p.info["_web_turn"] for p in batch if p.replan_depth
+                          and p.row["uid"] == target.row["uid"] and "_web_turn" in p.info), None)
+        turn = target.info.setdefault("_web_turn", inherited or WebTurn())
+        bind_sources(turn, batch, target)
+        if state.turn:
+            state.turn.web_turn = turn
+
     def _bind_reply_web(
         self, turn_meta, meta, cfg, state, target, share_index, recent_bot, cooldown, *, allow_notice,
     ):
         """Share cancellation, link provenance and a deferred notice across web calls."""
-        turn_meta["_web_turn"] = target.info.setdefault("_web_turn", WebTurn())
-        if state.turn:
-            state.turn.web_turn = turn_meta["_web_turn"]
+        turn_meta["_web_turn"] = target.info["_web_turn"]
         turn_meta["_web_live"] = lambda: self.running and not interrupted(state)
         turn_meta["_web_stop_event"] = state.turn.event if state.turn else None
         turn_meta["shared_links"] = [s["url"] for s in share_index]
@@ -808,15 +815,23 @@ class Engine:
             any(p.row["image_count"] for p in batch) or wants_ocr(batch)
             or bool(request_data.get("image_descriptions"))
         )
+        web_turn = turn_meta.get("_web_turn")
+        can_query = "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn)
         prefetch = route_sources(
             plan, focus.text, visual=visual, shares=share_index,
-            signal=target.info.get("query_signal", "none"), explicit=explicit,
+            signal=target.info.get("query_signal", "none"), explicit=explicit, turn=web_turn,
         )
         if target.replan_depth and "web" in plan.available and turn_meta["_web_turn"].attempts:
             plan.selected.add("web")
         if turn_meta["available_image_assets"] and "vision_read" in plan.available:
             plan.selected.add("vision_read")
-        if prefetch and "web" in plan.available and not (intent.kind or intent.inquiry or explicit or sticker_turn):
+        if can_query and web_turn and web_turn.private_context and focus.requested:
+            isolated = await self.web_query.isolated(
+                turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"])
+            if isolated:
+                request_data["public_evidence"] = isolated
+                request_data["web_notice"] = reply_prompt.EVIDENCE_NOTICE
+        if can_query and prefetch and "web" in plan.available:
             query_evidence = await self.web_query.prepare(
                 turn_meta, cfg, target.event, focus.text, share_index, target.row["seq"],
                 target.info.get("query_signal", "none"), focus.requested,
@@ -875,6 +890,7 @@ class Engine:
     async def _model_reply(self, meta, cfg, state, batch, target, rows, people, direct=True,
                            *, media_observations=None, allow_media_actions=True):
         sticker_turn = sticker_requested(target.row["text"])
+        self._source_turn(state, batch, target)
         focus = reply_context.select_focus(batch, target, rows, direct)
         target.scene, target.detail = focus.scene, focus.detail
         social = cfg["social"]
@@ -1068,6 +1084,8 @@ class Engine:
         with active_turn(state, batch, target, cfg, self.log):
             if interrupted(state):
                 return
+            # A supplement can interrupt before the first model or web await.
+            self._source_turn(state, batch, target)
             await self._respond(meta, state, batch, target, cfg, rows, people, direct)
 
     async def _reply_from_observation(self, meta, state, target, item, observation, cfg, ordinary, interrupt):

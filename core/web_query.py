@@ -34,8 +34,55 @@ class Lookup:
     follow_page: bool = False
 
 
+# Relate a participant/time to a private event. Lookup verbs alone say nothing
+# about whether the object can be sent outside this conversation.
+PERSONAL = re.compile(
+    r"(?:(?<![帮给替为])我(?:们|俩)?|咱(?:们|俩)?|咱家|你我|群里|群内|私聊|跟你|和你|向你|"
+    r"昨天|昨日|前天|上周|上个月|之前|刚才|曾经|前几天|那天)"
+    r".{0,16}?(?:讨论|商量|聊(?:天|过|的|到|起)?|谈过|谈到|提到|说过|说的|讲过|"
+    r"告[诉知]|透露|交代|提过|约好|约了|约定|决定|定下|安排的|一起|发给|给你发|分享给你|"
+    r"取.{0,6}名|起.{0,6}名|叫[做啥什]|命名|给.{0,12}起的|给.{0,12}取的)|"
+    r"(?:我的|我家|我司|我们(?:的|公司|组|团队)|咱们的|我自己|私人|私下|内部|本群|群聊|私聊)|"
+    r"(?:给你|跟你|和你|对你|向你)(?:说|讲|提|聊|谈|发)|"
+    r"\b(?:my|our|we (?:discussed|agreed)|i told you)\b", re.I)
+RECALL = re.compile(r"记忆|记得|回忆|约定|说过|聊天记录|历史消息")
+
+
+def private_question(text, reference=False):
+    return bool(PERSONAL.search(text) or RECALL.search(text)
+                or not reference and MEMORY.search(text))
+
+
 def safe_query(text):
-    return isinstance(text,str) and not (PRIVATE.search(text) or unsafe_secret(text) or links_from_text(text))
+    return (isinstance(text, str) and not private_question(text)
+            and not (PRIVATE.search(text) or unsafe_secret(text) or links_from_text(text)))
+
+
+def bind_sources(turn, batch, target):
+    """Only the selected speaker's current batch or actual replan may narrow this turn."""
+    for item in batch:
+        if item.row["uid"] != target.row["uid"]:
+            continue
+        text = item.row["text"]
+        if (PERSONAL.search(text) or RECALL.search(text) or PRIVATE.search(text)
+                or unsafe_secret(text) or item.row["explicit"]):
+            turn.private_context = True
+
+
+def model_query_allowed(query, context):
+    """Don't copy fragments of private prompt fields into a model follow-up."""
+    if not safe_query(query):
+        return False
+    current = context.get("target_text", "").casefold()
+    value = query.casefold()
+    if not value.strip() or value in current:
+        return bool(value.strip())
+    fields = ("chat", "related_memories", "bound_personal_facts", "participants",
+              "reviewed_speaker_profile", "style_examples", "image_descriptions")
+    private = dump([context.get(k) for k in fields]).casefold()
+    size = min(4, len(value))
+    return not any(value[i:i+size] in private and value[i:i+size] not in current
+                   for i in range(len(value) - size + 1))
 
 
 NO_NETWORK = re.compile(
@@ -51,7 +98,8 @@ EXTERNAL_VISUAL = re.compile(
 VISUAL = re.compile(r"图中|图里|图上|这张图|两张图|截图|照片|看图|识图|图片|图像|图的|ocr\b", re.I)
 
 
-def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, explicit: bool) -> bool:
+def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, explicit: bool,
+                  turn=None) -> bool:
     """Limit both prefetch and subsequent discovery before exposing any schemas."""
     current_link = bool(links_from_text(text))
     reference = current_link or bool(shares and READ.search(text) and REFERENCE.search(text))
@@ -60,12 +108,18 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
     if visual and not (current_link or REDDIT.search(text) or EXTERNAL_VISUAL.search(text)):
         # A request to verify a detail on the image is still a local inspection.
         public = False
-    memory = explicit or bool(MEMORY.search(text) and (
-        not reference or re.search(r"记忆|记得|回忆|约定|说过|聊天记录|历史消息", text)))
+    memory = explicit or private_question(text, reference) or bool(turn and turn.private_context)
     offline = NO_NETWORK.search(re.sub(r"\s+", "", text)) or NO_NETWORK.search(text)
     sensitive = PRIVATE.search(text) or unsafe_secret(text)
+    if memory or sensitive:
+        if turn:
+            turn.private_context = True
+        plan.local_only()
+        if "memory" in plan.available:
+            plan.selected.add("memory")
+        return False
     local = "knowledge" in plan.selected and not public and (TECH.search(text) or "知识库" in text)
-    if offline or sensitive or memory or (visual and not public):
+    if offline or (visual and not public):
         blocked = set(GROUPS["web"])
         if offline:
             # Only the lane sample is guaranteed not to refresh remotely.
@@ -79,12 +133,12 @@ def route_sources(plan, text: str, *, visual: bool, shares: list, signal: str, e
         plan.selected.add("vision_read")
     if social:
         plan.selected.discard("web")
-    if reference and not memory:
+    if reference:
         plan.selected.discard("memory")
         plan.selected.discard("media")
         if not TECH.search(re.sub(r"https?://\S+", "", text)):
             plan.selected.discard("knowledge")
-    if (visual or memory) and not public:
+    if visual and not public:
         plan.selected.difference_update(("dota_info", "dota_stats"))
     lookup = plan.uncertain and LOOKUP.search(text)
     if "web" in plan.available and (public or lookup or signal == "required"):
@@ -192,6 +246,33 @@ class QueryService:
         except Exception as exc:
             self.log.emit("WEB","query_helper_unavailable","DEBUG",scope=meta["scope"],exception=type(exc).__name__)
             return {}
+
+    async def isolated(self, meta, cfg, event, text, shares, seq):
+        """One independently specified public object, never a whole mixed prompt."""
+        parts = re.split(r"[。！？；，,;\n]", text)
+        if len(parts) < 2 or unsafe_secret(text) or PRIVATE.search(text) or NO_NETWORK.search(text):
+            return None
+        part = parts[-1].strip()
+        if private_question(part):
+            return None
+        match = re.fullmatch(
+            r"(?:另外|另请|同时|再|并|然后)?(?:请|帮我)?(?:联网|上网|在网上|从公开资料)"
+            r"(?:查证|查询|查|搜索|搜)(?:一下|下)?[：:]?\s*[「“\"]([^「」“”\"]{2,80})[」”\"]", part)
+        lookup = rule_lookup(part, [s for s in shares if s["message"] == seq], seq, True, "none", False)
+        if match and safe_query(match[1]) and match[1] not in text[:-len(part)]:
+            lookup = Lookup("search", match[1])
+        elif not (lookup and lookup.operation == "read" and links_from_text(part)):
+            return None
+        safe_meta = dict(meta, _isolated_lookup=True)
+        async with self.web.query(safe_meta) as state:
+            if not state.limits:
+                state.limits = dict(cfg["web"]["query_limits"]["quick"])
+            if lookup.operation == "read":
+                result = await self.web.read(safe_meta, cfg, lookup.value, lookup.mode)
+            else:
+                result = await self.web.search(safe_meta, cfg, event, lookup.value)
+            if await self.web.authorized(safe_meta):
+                return evidence(result, state.limits["evidence_tokens"])
 
     async def prepare(self,meta,cfg,event,text,shares,seq,signal,requested,*,prefer_dota=False):
         if not await self.web.authorized(meta):

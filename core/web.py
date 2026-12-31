@@ -569,6 +569,7 @@ class WebLedger:
 
 @dataclass
 class WebTurn:
+    private_context: bool = False
     attempts:int=0
     started:float=0
     ack_sent:bool=False
@@ -618,7 +619,10 @@ class WebService:
         state.links.update(u for url in meta.get("shared_links",()) if (u:=public_url(url)))
         return state
 
-    async def authorized(self,meta):
+    def _active(self, meta):
+        state = meta.get("_web_turn")
+        if state and state.private_context and not meta.get("_isolated_lookup"):
+            return False
         callback=meta.get("_web_live")
         if callback and not callback():
             return False
@@ -626,8 +630,13 @@ class WebService:
         if not (live["tools"]["web_enabled"] and live["access"]["mode"]=="active"
                 and allowed(meta,live) and trusted_features(meta,live)):
             return False
-        person=await self.store.call("person",meta["scope"],meta["uid"])
-        return not (person and person["blocked"])
+        return True
+
+    async def authorized(self, meta):
+        if not self._active(meta):
+            return False
+        person = await self.store.call("person", meta["scope"], meta["uid"])
+        return self._active(meta) and not (person and person["blocked"])
 
     def _credential_map(self,cfg,meta):
         if meta.get("umo"):

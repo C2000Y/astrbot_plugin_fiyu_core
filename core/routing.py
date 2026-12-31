@@ -203,6 +203,12 @@ class ToolPlan:
         names -= self.deferred
         return [x for x in self.specs if x["name"] in names]
 
+    def local_only(self):
+        """A turn can give up live sources, never acquire them again."""
+        blocked = GROUPS["web"] | GROUPS["dota_info"] | GROUPS["dota_stats"]
+        self.restrict([s for s in self.specs
+                       if s["name"] not in blocked or s["name"] == "query_dota_lane_sample"])
+
     def missing(self):
         partial = {g for g in self.selected if self.groups[g] & self.deferred}
         return (self.available - self.selected) | partial

@@ -573,6 +573,11 @@ class ToolRouter:
         person = await self.store.call("person", meta["scope"], meta["uid"])
         if person and person["blocked"]:
             return dump({"error": "该用户已被屏蔽"})
+        if name == "search_web" and "_web_context" in meta:
+            from .web_query import model_query_allowed
+
+            if not model_query_allowed(args["query"], meta.pop("_web_context")):
+                return dump({"error": "请只查询明确的公开对象，不要提交私人上下文"})
         if self.actions and self.actions.handles(name):
             outcome = self.actions.action(name, args, meta, live)
             self.log.emit("TOOL", "action_planned" if isinstance(outcome, DeferredAction) else "action_rejected",

@@ -279,8 +279,11 @@ class ReplyService:
                     else:
                         if name in GROUPS["memory"] and any(s["name"] == name for s in ready):
                             # Never reopen public search after private evidence is returned.
-                            plan.restrict([s for s in plan.specs if s["name"] not in GROUPS["web"]])
-                            ready = [s for s in ready if s["name"] not in GROUPS["web"]]
+                            if meta.get("_web_turn"):
+                                meta["_web_turn"].private_context = True
+                            plan.local_only()
+                            remaining = {s["name"] for s in plan.specs} | {"open_tools"}
+                            ready = [s for s in ready if s["name"] in remaining]
                         if is_web and any(spec["name"]==name for spec in ready):
                             web_used=True
                             meta["_web_main_used"]=True
@@ -294,7 +297,7 @@ class ReplyService:
                             ready,
                             name,
                             arg,
-                            meta,
+                            dict(meta, _web_context=json.loads(turn.prompt)) if name == "search_web" else meta,
                             cfg,
                             turn.event,
                             turn.current,
