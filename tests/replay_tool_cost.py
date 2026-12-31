@@ -76,7 +76,7 @@ class Transport:
         return {"results": [{"url": value, "title": "公开资料", "text": "合成原文用于核对字段。"}]}
 
 
-async def replay(case, root):
+async def replay(case, root, *, question=None, setup=None, script=None):
     cfg, meta, direct, rows, batch, people = fixture(
         "private" if case == "private" else "join" if case == "group" else "group")
     cfg["tools"].update(web_enabled=case != "disabled", contextual_tools=True)
@@ -104,7 +104,7 @@ async def replay(case, root):
         engine.web.credentials.set(name, "fixture-only-" + name)
     target = batch[-1]
     state = SessionState(turn=TurnControl("alice", 4))
-    text = CASES[case]
+    text = CASES[case] if question is None else question
     if case != "named":
         rows[1]["text"] = "好呀"
     rows[-1]["text"] = text
@@ -166,6 +166,8 @@ async def replay(case, root):
         response = "模拟回复"
         if provider == "aux":
             response = '{"needed":false}'
+        elif script:
+            response = script(step, req) or response
         elif case == "cancel":
             state.turn.event.set()
         elif case in CALLS and (step == 1 or case == "repeat" and step == 2):
@@ -191,6 +193,8 @@ async def replay(case, root):
     engine.tools._call = invoke
     host.generate = model
     try:
+        if setup:
+            setup(engine, cfg, state, batch)
         with patch("time.time", return_value=NOW), patch("random.choice", random.Random(31405).choice):
             if case in WARM:
                 state.web_links.append(dict(uid="alice", message=2, ts=NOW-20, url=VIDEO))
